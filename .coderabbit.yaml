@@ -1,0 +1,71 @@
+# yaml-language-server: $schema=https://docs.coderabbit.ai/schema/schema.v3.json
+# CodeRabbit configuration (V3). Reference: https://docs.coderabbit.ai/reference/configuration-v3
+#
+# Claudalyst is a Claude Code plugin (Python 3.9+, standard library only) that learns rules and
+# skills from session transcripts. Its guarantees are stated in README.md, SECURITY.md and
+# CODING_GUIDELINES.md and pinned by the test suite and Pyright (see .github/workflows/ci.yml).
+# Review guidance lives in .coderabbit/instructions/; there are no custom checks in this file.
+version: 3
+language: en-US
+reviews:
+  auto_review:
+    pause_after_reviewed_commits: 0
+  behavior:
+    status:
+      fail_on_error: true
+    code_guidelines:
+      enabled: true
+      filePatterns:
+        - files: CODING_GUIDELINES.md
+          applyTo: "claudalyst/**,hooks/**,tests/**"
+        - files: SECURITY.md
+          applyTo: "claudalyst/**,hooks/**"
+    merge_risk_instructions: >-
+      Rate merge risk higher for changes to: which transcript text counts as typed
+      (claudalyst/transcript.py, claudalyst/condense.py); validation of model answers
+      (claudalyst/validate.py, claudalyst/schemas.py); writes and deletions in repositories
+      (claudalyst/safedir.py, claudalyst/sync.py, claudalyst/edits.py, claudalyst/materialized.py);
+      the database schema and migrations (claudalyst/db.py); the prompts (claudalyst/prompts/);
+      and hooks, which run inside every session (claudalyst/hook.py, hooks/).
+  output:
+    review_details: true
+    summary:
+      placement: walkthrough
+    chat:
+      allow_non_org_members: false
+    metadata:
+      labels:
+        mode: apply
+        instructions:
+          - label: transcript
+            instructions: Changes to reading transcripts or deciding what was typed (transcript.py, condense.py, census.py, scrub.py).
+          - label: learning
+            instructions: Changes to the learning path after condensing (gate.py, pipeline.py, schemas.py, operations.py, validate.py, apply.py, sharing.py, trigger.py, knowledge.py).
+          - label: prompts
+            instructions: Changes under claudalyst/prompts/.
+          - label: data
+            instructions: Changes to the store, its schema or item lifecycle (db.py, items.py, review.py, upkeep.py, upkeep_due.py).
+          - label: sync
+            instructions: Changes to delivering skills into repositories or importing edits (deliver.py, sync.py, edits.py, materialized.py, safedir.py, skillfile.py, rules.py).
+          - label: worker
+            instructions: Changes to hooks, the worker, the job queue, locks, accounts or the model runner (hooks/, hook.py, worker.py, jobs.py, locks.py, lifetime.py, spawn.py, runner.py, accounts.py, identity.py, paths.py).
+          - label: cli
+            instructions: Changes to commands, settings or the learn skill (cli.py, settings.py, config.py, skills/).
+          - label: tests
+            instructions: Changes under tests/.
+          - label: docs
+            instructions: Changes to Markdown documentation, assets or spikes/.
+          - label: infra
+            instructions: Changes to .github/, CI, packaging (.claude-plugin/) or repository configuration.
+          - label: dependencies
+            instructions: Changes that only update a pinned version of a tool or action.
+          - label: security
+            instructions: Changes that affect a guarantee in SECURITY.md or a trust boundary in CODING_GUIDELINES.md.
+          - label: breaking-change
+            instructions: Changes that alter a command, a setting, the store layout or schema, or the hook contract in a way existing users notice.
+fun:
+  tone_instructions: >-
+    Write in US English. Be concise and technical. No praise or filler.
+    Prefer behavior and security over style.
+  in_progress_fortune: false
+  art: false

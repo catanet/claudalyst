@@ -1,0 +1,3 @@
+# Python bytecode (embeds absolute machine paths)
+__pycache__/
+*.py[cod]

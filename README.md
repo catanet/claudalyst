@@ -1,0 +1,265 @@
+<p>
+  <a id="readme-top"></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
+    <img src="assets/hero-light.svg" alt="Claudalyst: an open loop around a red point. A Claude Code plugin: you corrected Claude, the next session forgot, and now the correction comes back as a rule" width="100%">
+  </picture>
+</p>
+
+<p>
+  <a href="./README.md"><img src="https://img.shields.io/badge/Claudalyst-v0.1.0%20%C2%B7%20Claude%20Code%20plugin%20%C2%B7%20Python%203.9%2B%20%C2%B7%20Standard%20library%20%C2%B7%20MIT-C1121F?style=for-the-badge&labelColor=0B0B0B" alt="Claudalyst v0.1.0 · Claude Code plugin · Python 3.9+ · Standard library · MIT"></a>
+</p>
+
+<p>
+  <img src="https://img.shields.io/badge/Claude%20Code-%230B0B0B.svg?style=for-the-badge&logo=claude&logoColor=C1121F" height="22" alt="Claude Code"/>
+  <img src="https://img.shields.io/badge/Python-%230B0B0B.svg?style=for-the-badge&logo=python&logoColor=C1121F" height="22" alt="Python"/>
+  <img src="https://img.shields.io/badge/SQLite-%230B0B0B.svg?style=for-the-badge&logo=sqlite&logoColor=C1121F" height="22" alt="SQLite"/>
+  <img src="https://img.shields.io/badge/Git-%230B0B0B.svg?style=for-the-badge&logo=git&logoColor=C1121F" height="22" alt="Git"/>
+  <img src="https://img.shields.io/badge/Linux-%230B0B0B.svg?style=for-the-badge&logo=linux&logoColor=C1121F" height="22" alt="Linux"/>
+</p>
+
+<p>
+  <a href="#see-it-run"><b>Demo</b></a> ·
+  <a href="#why-claudalyst"><b>Why Claudalyst</b></a> ·
+  <a href="#how-it-works"><b>How it works</b></a> ·
+  <a href="#quick-start"><b>Quick start</b></a> ·
+  <a href="#settings"><b>Settings</b></a> ·
+  <a href="#commands"><b>Commands</b></a> ·
+  <a href="#safety-guarantees"><b>Safety</b></a> ·
+  <a href="#contributing"><b>Contributing</b></a> ·
+  <a href="#license"><b>License</b></a>
+</p>
+
+Claudalyst is a Claude Code plugin that learns from your sessions. A correction you type, such as telling Claude never to edit a merged migration, becomes a short rule that later sessions in that repository start with. A procedure you work out by trial and error becomes a small skill that Claude Code loads on demand.
+
+> [!IMPORTANT]
+> A lesson needs evidence in words you typed yourself: pasted text, tool output and Claude's own replies never count as that evidence. The lesson's wording is written by a model, so every new item starts unconfirmed, and you can confirm, correct or remove it.
+
+## See it run
+
+<p>
+  <img src="assets/terminal.svg" alt="In a first session Claude edits a merged migration, the user types a correction (never edit those, add a new one) and confirms the batched procedure that added NOT NULL without a lock. After the session ends Claudalyst writes one rule and one skill in the background; the next session starts with the rule and Claude writes a new migration instead, and claudalyst review lists both items as unconfirmed until the user confirms the rule" width="100%">
+</p>
+
+## Why Claudalyst
+
+| Where sessions go wrong                   | What Claudalyst does                                                                                                                                                                                       |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **The same correction, every week.**      | A correction you type becomes one imperative rule with its reason. The rule is printed at the start of every later session in that repository. A rule about you applies everywhere once you confirm it, or once a second repository's sessions show the same lesson (the `personal_rules` setting can make it immediate). |
+| **Hard-won procedures get lost.**         | A procedure that took trial and error becomes a skill with *When to use*, *Steps*, *Pitfalls* and *Verification*. Claudalyst writes it into the repository, where Claude Code loads it on demand. |
+| **Notes pile up and crowd the context.**  | Rules fit fixed budgets of 4,000 characters for rules about you and 4,000 for the repository's rules. A weekly upkeep merges near-duplicates, archives unconfirmed skills nobody loads, and flags items that went stale. |
+| **Transcripts are untrusted input.**      | A lesson must cite words you typed, checked in code. Text pasted into the session, tool output, files and Claude's replies never count as that evidence, however they are phrased. |
+| **A lesson stays stuck in one repository.** | A repository's item reaches another repository only after that repository's own sessions give evidence for it. A lesson about you goes everywhere once it is earned, as above. A session in one repository never changes what another repository learned. |
+
+## How it works
+
+```mermaid
+flowchart LR
+  subgraph capture [Capture]
+    direction TB
+    hooks["Session end, compaction,<br/>session start"] --> queue[(Job queue)]
+  end
+  subgraph learn [Learn in the background]
+    direction TB
+    condense[Condense and scrub] --> gate[Gate] --> screen["Screen<br/>Sonnet, low effort"] --> write["Write<br/>Opus, medium effort"] --> validate[Validate in code]
+  end
+  subgraph deliver [Deliver]
+    direction TB
+    store[(Store)] --> rules[Rules at session start]
+    store --> skills["Skills in<br/>.claude/skills/learned-*"]
+    store --> review[Your review]
+  end
+  capture --> learn --> deliver
+
+  classDef step fill:#0B0B0B,stroke:#C1121F,stroke-width:2px,color:#F5F5F5
+  classDef data fill:#C1121F,stroke:#C1121F,stroke-width:2px,color:#FFFFFF
+  class hooks,condense,gate,screen,write,validate,rules,skills,review step
+  class queue,store data
+  style capture fill:none,stroke:#C1121F,stroke-width:1.5px,stroke-dasharray:4 3,color:#C1121F
+  style learn fill:none,stroke:#C1121F,stroke-width:1.5px,stroke-dasharray:4 3,color:#C1121F
+  style deliver fill:none,stroke:#C1121F,stroke-width:1.5px,stroke-dasharray:4 3,color:#C1121F
+  linkStyle default stroke:#C1121F,stroke-width:2px
+```
+
+1. **Capture.** At the end of a session and before a compaction, a hook queues the new part of the transcript. At the next session start, it also catches up recent sessions that grew after they were queued. Hooks never call a model and never block your session.
+2. **Condense.** A detached worker turns the transcript into a compact text. Each line says who wrote it: words you typed, pastes, tool output, Claude's replies. Secrets and home paths are scrubbed before any model sees the text.
+3. **Gate.** A segment with no turn you typed is skipped. So is a short one with no tool errors and no skill loads. Neither costs a model call.
+4. **Screen and write.** A small model proposes at most five candidate lessons per segment, and a stronger model writes them as rules or skills. Both run through your own `claude` login, in print mode, with no tools.
+5. **Validate.** Code checks every answer: the quote against your typed words, the shape, size and form, secrets and home paths, your earlier removals, and a trigger test for each new skill. Anything that fails is dropped.
+6. **Deliver.** Rules are printed at session start. Skills are written to `.claude/skills/learned-*/` in the repository. They are brought up to date at each session start and after each background job, so a skill learned at a compaction is usable in the same session.
+
+## Quick start
+
+### Install
+
+Claudalyst is built and tested on Linux and WSL.
+
+| Requirement                         | Why Claudalyst needs it                                                                                                 | Get it                                                                                      |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| Claude Code, logged in              | Runs the hooks, and the background worker uses its `claude` command for the model calls.                                | [Claude Code](https://docs.anthropic.com/en/docs/claude-code)                               |
+| Python 3.9 or newer on `PATH`       | Runs Claudalyst, with the standard library only. The launcher finds `python3`, `python` or the `py` launcher.           | Your distribution's `python3` package.                                                      |
+| SQLite 3.24 or newer                | Holds the store. It is the version built into Python's `sqlite3` module.                                                | Check with `python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'`.                    |
+| Git (optional)                      | Tells repositories and their checkouts apart, read-only. A folder without git still works, identified by its path.      | Your distribution's `git` package.                                                          |
+
+Add this repository as a marketplace and install the plugin:
+
+```text
+/plugin marketplace add <path or URL of this repository>
+/plugin install claudalyst@claudalyst
+```
+
+Restart Claude Code. The hooks start working at your next session.
+
+> [!TIP]
+> Once installed, Claudalyst learns in every repository you open. Run `pause` in a repository it should leave alone, or set `CLAUDALYST_DISABLE=1` to switch everything off.
+
+### First steps
+
+1. **Work as usual.** Correct Claude when it gets something wrong, in your own words. When something took several tries, say what finally worked.
+2. **Start the next session.** Its context opens with the new rules and a one-line notice of how many items changed since your last review.
+3. **Review.** Run `/claudalyst:learn` and ask for a review. Confirm what is right, correct what is close, and remove what is wrong. A removed item is never learned again in that repository unless you restore it.
+4. **Optional:** run `backfill` to learn from the sessions of the last 30 days in this repository.
+
+<details>
+<summary><b>Pacing and cost</b></summary>
+
+<br>
+
+Every model call runs through your own `claude` login and counts toward your plan's usage. By default, each account runs at most 6 background jobs per hour, and a backfill is spread over as many hours as it needs. The screen step uses Sonnet at low effort and the write step uses Opus at medium effort. Segments that cannot hold a lesson are skipped before any model call. A job stopped by a usage limit waits until the limit resets and is never dropped. A network or server failure is retried with backoff, up to six times, without using up the job's retries.
+
+</details>
+
+<details>
+<summary><b>Configuration</b></summary>
+
+<br>
+
+Claudalyst runs on built-in defaults. To change one, put its key in `config.json` in the store folder. Each key overrides one default, and a value of the wrong type is ignored. The common ones:
+
+| Key                                                  | Default            | What it sets                                                       |
+| ---------------------------------------------------- | ------------------ | ------------------------------------------------------------------ |
+| `screen_model`, `screen_effort`                      | `sonnet`, `low`    | The model and effort that propose candidates.                      |
+| `write_model`, `write_effort`                        | `opus`, `medium`   | The model and effort that write rules and skills.                  |
+| `hourly_job_budget`                                  | `6`                | Background jobs per account per hour.                              |
+| `user_rule_budget`, `repo_rule_budget`               | `4000`, `4000`     | Characters of rules printed at session start, per section.         |
+| `max_skills_per_repo`                                | `30`               | Learned skills written into one repository.                        |
+| `prefix`                                             | `learned-`         | The folder prefix of learned skills.                               |
+| `upkeep_interval_days`                               | `7`                | Days between upkeep passes.                                        |
+
+</details>
+
+<details>
+<summary><b>Where things live</b></summary>
+
+<br>
+
+There is one store per OS user, whatever the Claude Code configuration folder:
+
+- **Linux and WSL:** `$XDG_DATA_HOME/claudalyst`, or `~/.local/share/claudalyst`.
+- **macOS:** `~/Library/Application Support/claudalyst`.
+- **Windows:** `%LOCALAPPDATA%\claudalyst`.
+
+The store holds `state.db`, the item files, `config.json`, `logs/` and the job queue. `CLAUDALYST_HOME` moves it, and `status` prints its location. The store folder is private to you (mode 0700, files 0600), and logs hold reason codes only, never transcript text.
+
+In a repository, Claudalyst writes only `.claude/skills/learned-*/` and, unless `git_exclude` is `off`, adds one line, `/.claude/skills/learned-*/`, to the local `.git/info/exclude`, so git does not show the skills. When a repository cannot be written to, the session start lists the skills as an index that points to the store's copies.
+
+</details>
+
+## Settings
+
+Four choices decide how far Claudalyst acts on its own. Run `init` (or ask `/claudalyst:learn` to set Claudalyst up) to pick them; until you do, the defaults below apply and each session start carries a one-line reminder. Change one later with `config set KEY VALUE`, and see them all with `config`.
+
+| Setting | Default | Choices |
+| --- | --- | --- |
+| `shared_edits` | `local` | When you edit a learned skill that is also used elsewhere: `local` makes the edit a copy for this repository only; `global` changes the shared skill everywhere. |
+| `edits_confirm` | `yes` | What an edit in a learned skill folder does: `yes` imports it as your confirmation; `no` imports it unconfirmed until you review it; `propose` holds it as a pending proposal you `accept` or `reject` in review: the proposal is saved in the private store, and the skill itself does not change until you accept it. |
+| `personal_rules` | `hold` | When a rule about you applies everywhere: `hold` waits until you confirm it or a second repository shows the same lesson; `immediate` applies it at once, unconfirmed. |
+| `git_exclude` | `on` | Whether Claudalyst adds `/.claude/skills/learned-*/` to the repository's local `info/exclude`; with `off`, add it yourself or the skills show in `git status`. |
+
+Nothing in a file proves whether you or Claude edited it, which is why the edit settings are yours to choose.
+
+## Commands
+
+Inside Claude Code, run `/claudalyst:learn` and say what you want; the skill runs these commands for you. From a shell, run the same commands as `sh <plugin folder>/hooks/launch.sh <command>`.
+
+| Command                                | What it does                                                                                                                              |
+| -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `review [--page N]`                    | Shows what changed since the last review, grouped by repository, with pending proposals and the checkout each came from. `--page` reaches older proposals. |
+| `proposal ID`                          | Prints the change a pending proposal would make, before you accept or reject it. |
+| `confirm --all [--receipt R]`, `confirm ID...` | Marks items as confirmed. `--all` confirms only the items a review showed, at the revision it showed: the review whose receipt `R` it names, or the only review waiting. |
+| `remove ID...`, `forget ID...`         | Removes items and remembers the removal. `--repo R` limits it to one repository.                                                          |
+| `restore ID...`                        | Brings a removed item back. `--repo R` limits it to one repository.                                                                       |
+| `edit ID`, `save ID --file PATH`       | Corrects an item. `edit` prints its fields with a `revision`, and `save` takes the corrected fields back.                                 |
+| `capture [--session ID] [--hint TEXT]` | Queues a session's recent part now, with a note on what to look at. With `--session`, that session, refused when it is not this repository's on this account; without it, the most recently started session of this repository on the shell's account. A shell whose account cannot be told needs `--session`. |
+| `init`, `config`, `config set KEY VALUE` | Chooses, shows or changes the settings above. |
+| `accept ID`, `reject ID`              | With `edits_confirm` set to `propose`: imports a proposed folder edit, or drops it and restores the stored version at the next session start there. |
+| `status`                               | Prints counts per repository, recent runs and failures, sync conflicts, and where the files are, as JSON.                                  |
+| `pause`, `resume`                      | Stops or restarts learning for the current repository or folder. Work written before the pause is still learned, and session work written while paused is skipped. An edit you make to a learned folder while paused is kept and imported when you resume. |
+| `backfill [--days N] [--session ID]`   | Queues this repository's sessions from the last 30 days (or N) on the current account, oldest first. `--session` names the account, as for `capture`. |
+| `purge --yes`                          | Removes everything Claudalyst wrote (see [Uninstall](#uninstall)). The skill never offers it.                                             |
+
+You can also edit a learned skill's folder in the repository directly. At the next sync, your edit is imported into the store. An edit to a skill that is also used in other repositories follows the `shared_edits` setting: by default it becomes this repository's own copy, and the original stays unchanged everywhere else. While a repository is paused, edits wait and are imported when you resume. With `edits_confirm` at `yes` (the default), an imported edit confirms the skill, and deleting the line that says it is not yet confirmed confirms it; with `no`, that line comes back until you confirm the skill in review; with `propose`, the edit waits in review for you to accept or reject it. Deleting the folder removes the skill from this repository. When every learned folder of a checkout is gone at once, as in a fresh clone, Claudalyst treats it as a wipe and writes them all again. To remove your only learned skill, use `remove`.
+
+## Safety guarantees
+
+- **Only your typed words count as evidence.** A correction must quote words you typed in that session, and every lesson must cite a line you typed. A pasted block, a tool result, a file, an accepted prompt suggestion and Claude's replies never count as evidence: the condenser fences them, and the check compares quotes against your typed text in code. The wording of the lesson is the model's (see Known limits).
+- **Scrubbed before any model sees it.** Secrets and home paths are removed before any model sees a transcript, and every item is scanned for them again before it is stored.
+- **Model output is untrusted.** Every answer must match a strict schema. Sizes, forms and quotes are checked in code, and an answer that fails is dropped, never repaired by guesswork.
+- **Model calls run without tools.** Each call runs `claude -p` in single-turn print mode with no tools, no MCP servers and no saved session. The worker marks its own runs, so its sessions are never learned from.
+- **Repositories are written narrowly.** Claudalyst writes only `.claude/skills/learned-*/`, through directory descriptors that never follow a symbolic link. It removes only a folder whose `SKILL.md` carries the id it recorded, and only files it wrote. Folders you made yourself are never touched.
+- **Git commands are read-only.** Claudalyst never commits and never edits `.gitignore`. Its one write to git metadata is the fixed line `/.claude/skills/learned-*/` in the local `info/exclude`, appended once, refused when that file is a link, and skipped when `git_exclude` is `off`.
+- **Your decisions hold.** A removed item stays removed in that repository, and no later patch or merge brings it back. A pause stops learning from sessions there; edits you make meanwhile wait until you resume. A repository's sessions never change another repository's items, and its folder edits do not either unless you set `shared_edits` to `global`.
+- **Hooks stay out of your way.** They never call a model and never block your session: when the store is busy, they skip their work. They always exit 0 and print nothing except the session-start context.
+- **Concurrent use is safe.** Several sessions, accounts and workers can run at once. Jobs are claimed atomically, and each write to an item checks the revision it read.
+
+> [!NOTE]
+> Nothing leaves your machine except the model calls made through your own `claude` login. Claudalyst has no server, no telemetry and no network code of its own.
+
+## Known limits
+
+- Linux and WSL only for now. macOS and native Windows come later and are not verified yet.
+- Lessons come from sessions in Claude Code. Other tools' histories are not read.
+- Code verifies that a correction quotes words you typed, but the rule's wording is the model's: it can say more than the quote does. A procedure is judged by the model against the steps it saw, and code cannot verify that it is right. Review new items before you rely on them.
+- Learning costs model usage on your plan. The pacing above keeps it bounded, not free.
+
+> [!WARNING]
+> A learned item is a suggestion from your own history, not a verified fact. Unconfirmed items say so in every session. Claude is told to follow you and the repository when an item conflicts with either.
+
+## Documentation
+
+| Guide                                            | Read it for                                                                                                 |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
+| [The learn skill](skills/learn/SKILL.md)         | What `/claudalyst:learn` does in a session, and the commands it runs.                                        |
+| [Contributing](CONTRIBUTING.md)                  | Setting up, running the tests and the type check, and how a change gets reviewed and merged.                 |
+| [Coding guidelines](CODING_GUIDELINES.md)        | The rules the code follows: trust boundaries, portability, tests, types and writing style.                  |
+| [Security policy](SECURITY.md)                   | The threat model, and how to report a vulnerability privately.                                             |
+| [Platform checks](spikes/)                       | Hands-on checks that only a live Claude Code session can confirm, per platform.                             |
+
+## Uninstall
+
+1. **Optional:** run `purge --yes` first.
+   - **Which store it acts on:** the folder `CLAUDALYST_HOME` points to, or the default store folder. A relative `CLAUDALYST_HOME` is ignored, and the default location is used. Check that `status` shows the store you mean.
+   - **When it refuses:** on a folder that is not a Claudalyst store, and while anything is using the store: a worker, upkeep, another command or a session start. Try again a moment later.
+   - **Stores it never purges:** a store gets its marker file only when Claudalyst creates the folder or finds it empty. A store made before the marker existed, or a folder that already held other files, keeps working but is never purged automatically. Check such a folder and delete it by hand.
+   - **What it removes:** the learned skill folders it wrote in every checkout it knows, then the store.
+   - **What stays:** the line in each repository's `.git/info/exclude`, and a small lock folder named `.<store folder name>.lifetime` next to the store, which keeps concurrent commands safe. Both are harmless, and you can delete them by hand.
+2. Run `/plugin uninstall claudalyst@claudalyst`.
+
+Uninstalling alone leaves the store and the learned skill folders in place.
+
+## Contributing
+
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) before you open a pull request, and [CODING_GUIDELINES.md](CODING_GUIDELINES.md) before you write code. Report security problems privately, as [SECURITY.md](SECURITY.md) describes, never in a public issue.
+
+## License
+
+MIT. Copyright (c) 2026 Catalyst. See [LICENSE](LICENSE).
+
+<p>
+  <a href="https://github.com/catanet"><img src="https://img.shields.io/badge/GitHub-catanet-C1121F?style=for-the-badge&labelColor=0B0B0B&logo=github&logoColor=white" height="22" alt="GitHub"/></a>
+  <a href="mailto:catanet@pm.me"><img src="https://img.shields.io/badge/Contact-catanet%40pm.me-C1121F?style=for-the-badge&labelColor=0B0B0B&logo=protonmail&logoColor=white" height="22" alt="Contact"/></a>
+  <a href="CONTRIBUTING.md"><img src="https://img.shields.io/badge/Guide-Contributing-C1121F?style=for-the-badge&labelColor=0B0B0B&logo=readthedocs&logoColor=white" height="22" alt="Contributing"/></a>
+</p>
+
+<p><sub><a href="#readme-top">Back to top</a></sub></p>

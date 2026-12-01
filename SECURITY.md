@@ -1,0 +1,56 @@
+# Security policy
+
+Claudalyst reads private session transcripts, sends condensed parts of them to a model through your own `claude` login, and writes files into your repositories. A flaw in any of those steps can leak private text, plant instructions in future sessions, or damage files. Reports are taken seriously and handled privately.
+
+## Reporting a vulnerability
+
+Report it privately, by either of these routes:
+
+- a GitHub private vulnerability report ("Report a vulnerability" under the repository's Security tab), when it is enabled;
+- e-mail to **catanet@pm.me**, with `Claudalyst security` in the subject.
+
+Never open a public issue, pull request or discussion for a security problem.
+
+Include:
+
+- what an attacker controls: a transcript line, a pasted block, a file in a repository, a cloned repository's configuration, model output, or another local process;
+- what they gain: text that leaks, an item or skill they planted, a write outside the learned skill folders, or a removal that does not hold;
+- the smallest synthetic reproduction you can make, and the Claudalyst, Claude Code, Python and OS versions.
+
+Do not include real transcript content or real secrets. If a real secret was exposed, rotate it first.
+
+You can expect:
+
+- an acknowledgment within 5 working days;
+- an assessment, with a plan or a reasoned answer, within 14 days;
+- a fix and an advisory that credits you, unless you ask not to be named.
+
+Please give the fix a reasonable time before you disclose; we will agree on a date with you.
+
+## Supported versions
+
+Only the latest release receives security fixes.
+
+## Threat model
+
+### In scope
+
+| Threat | What should hold |
+| --- | --- |
+| Text in a transcript that is not the person's typed words (a paste, a file, tool output, a web page, Claude's reply) tries to become a lesson. | It never counts as evidence: a lesson must cite, and a correction must quote, the person's typed words, checked in code. The lesson's wording remains the model's (see Out of scope). |
+| Model output tries to write an oversized, malformed or secret-bearing item, or to touch an item it should not. | It is refused by schema and validation checks in code. |
+| A repository's files, symbolic links, hard links or git configuration try to redirect a write. | Writes stay inside the learned skill folders, through directory descriptors, and never follow a link. Git commands are read-only; the one write to git metadata is a fixed line appended to `info/exclude`, refused when that file is a link. |
+| A secret or home path in a session reaches a prompt, a stored item or a log. | It is scrubbed before a prompt, scanned for before storage, and never logged. |
+| A removal, pause or edit by the person is undone by a later job. | It holds until the person reverses it. |
+| Concurrent sessions, accounts and workers corrupt the store or each other's work. | Transactions, revision checks, atomic job claims and lock files prevent it. |
+
+### Out of scope
+
+- **A process already running as your user.** It can read and change the store and your repositories directly, so Claudalyst cannot protect against it. The remaining check-then-act windows against such a process are documented in `claudalyst/safedir.py`.
+- **The model provider and Claude Code themselves.** Claudalyst trusts your `claude` login to run the calls it makes.
+- **A procedure that is wrong but plausible, or a rule that says more than its quote.** Code verifies that a correction quotes your words, but not that the rule's wording says only that, nor that a procedure works. Review new items before you rely on them. Unconfirmed items say so in every session.
+- **Bugs that need you to run a command with hostile arguments yourself.**
+
+## Hardening already in place
+
+The README's [safety guarantees](README.md#safety-guarantees) list them, and the [coding guidelines](CODING_GUIDELINES.md#1-know-which-inputs-you-cannot-trust) describe how each one is kept. A report that shows one of them failing is in scope.
