@@ -1,3 +1,4 @@
+import errno
 import io
 import json
 import os
@@ -27,10 +28,31 @@ from claudalyst.paths import ensure_dirs
 from claudalyst.skillfile import content_hash, parse_skill_md, render_skill_md
 from claudalyst.transcript import complete_size, parse, split_at_compactions
 from tests.fixtures.sessions import CORRECTION, SessionBuilder
-from tests.helpers import ROOT, STUB, ScriptedRunner, fake_repo, fake_worktree, temp_env
+from tests.helpers import (ROOT, STUB, ScriptedRunner, fake_repo, fake_worktree, make_dir,
+                           temp_env)
 
 DAY = 86400.0
 HINT = "the release steps we just worked out"
+
+
+def _user_xattrs() -> bool:
+    """Whether the temporary folder's file system keeps user extended attributes, which a
+    purge retry needs to recognize the store root it was removing (`cli._root_is_recorded`)."""
+    setxattr = getattr(os, "setxattr", None)
+    if setxattr is None:
+        return False
+    probe = make_dir("claudalyst-xattr-")
+    try:
+        setxattr(str(probe), "user.claudalyst-probe", b"1")
+        return True
+    except OSError:
+        return False
+    finally:
+        os.rmdir(str(probe))
+
+
+needs_user_xattrs = unittest.skipUnless(
+    _user_xattrs(), "the temporary folder's file system keeps no user extended attributes")
 
 
 def fresh_session(cwd: str) -> SessionBuilder:
@@ -1043,20 +1065,25 @@ class PauseTest(MoreCase):
         real = db.pause_end
         waiting = []  # type: List[Tuple[Any, ...]]
         nested = []  # type: List[int]
+        still_open = []  # type: List[bool]
 
         def end(*args: Any) -> None:
             if not waiting:
                 # The first resume committed and waits for the lock to end its pause while
-                # the repository is paused again, typed in and resumed.
+                # the repository is paused again. It gets the lock before anything is typed
+                # in, and the later pause stays open until its own resume.
                 waiting.append(args)
                 clock[0] += 100.0
                 nested.append(self.run_cli("pause")[0])
+                clock[0] += 50.0
+                real(*args)
+                with closing(self.te.conn()) as conn:
+                    still_open.append(db.pause_intervals(conn, [repo_id], None)[-1][1] is None)
                 clock[0] += 50.0
                 self.timed_turns(path, builder.session_id, str(repo), "qqpaused", clock[0])
                 clock[0] += 50.0
                 nested.append(self.run_cli("resume")[0])
                 return
-            real(*waiting[0])  # the waiting one gets the lock first
             real(*args)
 
         with self.pause_clock(lambda: clock[0]), mock.patch.object(db, "pause_end", end):
@@ -1064,7 +1091,7 @@ class PauseTest(MoreCase):
             self.seen_during_pause(builder, path, repo_id)
             clock[0] += 100.0
             self.assertEqual(self.run_cli("resume")[0], 0)
-        self.assertEqual((len(waiting), nested), (1, [0, 0]))
+        self.assertEqual((len(waiting), nested, still_open), (1, [0, 0], [True]))
         with closing(self.te.conn()) as conn:  # as a shrink reset that read its floor too early
             db.ledger_reset(conn, builder.session_id, 0)
         self.timed_turns(path, builder.session_id, str(repo), "qqlater")
@@ -1152,15 +1179,16 @@ class PauseTest(MoreCase):
 
     def test_the_newest_folder_is_read_from_a_whole_record_but_not_a_cut_one(self):
         sid = str(uuid.uuid4())
-        older, newest = ((json.dumps({"sessionId": sid, "cwd": cwd}) + "\n").encode()
-                         for cwd in ("/w/older", "/w/newest"))
+        # A space opens the newest record, so what is left of it once cut is still JSON.
+        older, newest = ((lead + json.dumps({"sessionId": sid, "cwd": cwd}) + "\n").encode()
+                         for lead, cwd in (("", "/w/older"), (" ", "/w/newest")))
         path = self.te.home / "tail.jsonl"
-        for cut, expected in ((0, "/w/newest"), (1, None)):
-            with self.subTest(cut=cut):
+        for head, cut in [(h, c) for h in (older, b"") for c in (0, 1)]:  # b"": the first line
+            with self.subTest(first=not head, cut=cut):
                 # A record without a folder, too long to read, fills the rest of the tail read.
                 pad = cli.HEAD_BYTES - len(newest) + cut - len(b'{"pad": ""}\n')
-                path.write_bytes(older + newest + b'{"pad": "' + b"x" * pad + b'"}\n')
-                self.assertEqual(cli._latest_cwd(path, sid), expected)
+                path.write_bytes(head + newest + b'{"pad": "' + b"x" * pad + b'"}\n')
+                self.assertEqual(cli._latest_cwd(path, sid), None if cut else "/w/newest")
 
     def hooked(self, event: str, folder: Path, builder: SessionBuilder, path: Path) -> None:
         """Run a hook of the session (a session start as a compaction's) in `folder`."""
@@ -1848,6 +1876,7 @@ class PurgeTest(MoreCase):
                 shutil.rmtree(str(kept.parent.parent.parent))
                 ensure_dirs(self.te.paths)
 
+    @needs_user_xattrs
     def test_a_purge_killed_after_its_database_went_is_finished_by_its_retry(self):
         for stop in ("killed", "unrecorded"):
             with self.subTest(stop=stop):
@@ -1905,6 +1934,7 @@ class PurgeTest(MoreCase):
                     else None if path.is_dir() else path.read_bytes())
         return found
 
+    @needs_user_xattrs
     def test_a_record_beside_a_folder_that_is_not_a_store_never_makes_it_one(self):
         root = self.te.paths.root
         behind = self.te.home / "behind"  # what the link reaches, which stays as it is
@@ -1947,6 +1977,7 @@ class PurgeTest(MoreCase):
                 shutil.rmtree(str(root))
                 ensure_dirs(self.te.paths)
 
+    @needs_user_xattrs
     def test_a_retry_removes_only_the_empty_store_folders_a_killed_purge_left(self):
         for extra in (None, "notes.txt"):
             with self.subTest(extra=extra):
@@ -1968,7 +1999,110 @@ class PurgeTest(MoreCase):
                     shutil.rmtree(str(self.te.paths.root))
                 ensure_dirs(self.te.paths)
 
+    def test_a_retry_leaves_a_root_it_cannot_identify_as_the_purged_one(self):
+        # The folder at the store's path now is not the one the stopped purge was removing
+        # (moved and replaced, or deleted and made again with the old identity, as a reused
+        # inode number gives it, directly or behind a link), or the record names no identity.
+        root = self.te.paths.root
+        real = self.te.home / "real-store"
+        moved = self.te.home / "moved-store"
+
+        def rewrite(change: Callable[[Dict[str, Any]], None]) -> None:
+            record = lifetime.lock_dir(self.te.paths) / "purge-left.json"
+            text = json.loads(record.read_text(encoding="utf-8"))
+            change(text)
+            record.write_text(json.dumps(text), encoding="utf-8")
+
+        def replaced() -> None:
+            root.rename(moved)
+            root.mkdir()
+
+        def replaced_behind_the_link() -> None:
+            real.rename(moved)
+            real.mkdir()
+
+        def made_again() -> None:
+            shutil.rmtree(str(root))
+            root.mkdir()
+            rewrite(lambda t: t.update(root=list(cli._root_identity(root))))
+
+        def made_again_behind_the_link() -> None:
+            shutil.rmtree(str(real))
+            real.mkdir()
+            rewrite(lambda t: t.update(root=list(cli._root_identity(root))))
+
+        def link_whose_folder_went() -> None:
+            shutil.rmtree(str(real))
+
+        def unrecorded() -> None:
+            def drop(text: Dict[str, Any]) -> None:
+                del text["root"], text["token"]
+            rewrite(drop)
+
+        cases = [(False, replaced), (False, made_again), (False, unrecorded)]
+        if os.name != "nt":
+            cases += [(True, replaced_behind_the_link), (True, made_again_behind_the_link),
+                      (True, link_whose_folder_went)]
+        for linked, change in cases:
+            with self.subTest(case=change.__name__):
+                if linked:
+                    root.rename(real)
+                    root.symlink_to(real, target_is_directory=True)
+                record = lifetime.lock_dir(self.te.paths) / "purge-left.json"
+                kept, _, _ = self.kept_and_removed()
+                self.killed_after_the_database()
+                change()
+                if root.is_dir():
+                    self.te.paths.logs.mkdir(exist_ok=True)  # store-shaped: an empty folder
+                before = self.tree(root)
+                rc, out = self.run_cli("purge", "--yes")
+                self.assertEqual(rc, 0)
+                self.assertTrue(os.path.lexists(str(root)))
+                self.assertEqual(self.tree(root), before)  # nothing at the path touched
+                self.assertTrue(self.named(out, "~/" + root.name))  # the user is told
+                self.assertEqual(len(self.named(out, "learned-a")), 1)
+                self.assertFalse(record.exists())
+                shutil.rmtree(str(kept.parent.parent.parent))
+                for path in (root, real, moved):
+                    if path.is_symlink():
+                        path.unlink()
+                    elif path.exists():
+                        shutil.rmtree(str(path))
+                ensure_dirs(self.te.paths)
+
+    def test_a_retry_leaves_a_root_whose_folder_could_not_be_marked(self):
+        # A file system without extended attributes: the retry cannot identify the root.
+        root = self.te.paths.root
+        record = lifetime.lock_dir(self.te.paths) / "purge-left.json"
+        kept, _, _ = self.kept_and_removed()
+        with mock.patch.object(os, "setxattr", create=True,
+                               side_effect=OSError(errno.ENOTSUP, "not supported")):
+            self.killed_after_the_database()
+        self.te.paths.logs.mkdir()  # store-shaped: an empty store folder
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertTrue(self.te.paths.logs.is_dir())
+        self.assertTrue(self.named(out, "~/" + root.name))
+        self.assertFalse(record.exists())
+        self.assertTrue(kept.is_dir())
+
+    @needs_user_xattrs
+    def test_a_retry_that_cannot_check_the_root_refuses_and_keeps_its_record(self):
+        kept, _, _ = self.kept_and_removed()
+        self.killed_after_the_database()
+        record = lifetime.lock_dir(self.te.paths) / "purge-left.json"
+        with mock.patch.object(cli, "_root_is_recorded",
+                               side_effect=PermissionError(13, "denied")):
+            rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual((rc, out.splitlines()[-1]), (1, "claudalyst: purge-incomplete"))
+        self.assertTrue(self.te.paths.root.is_dir() and record.exists())
+        self.assertEqual(len(self.named(out, "learned-a")), 1)
+        self.assertEqual(self.run_cli("purge", "--yes")[0], 0)  # checkable again: it finishes
+        self.assertFalse(self.te.paths.root.exists() or record.exists())
+        self.assertTrue(kept.is_dir())
+
     @unittest.skipIf(os.name == "nt", "needs symbolic links")
+    @needs_user_xattrs
     def test_a_store_root_that_can_never_be_removed_is_named_and_the_purge_ends(self):
         # Its parent folder does not allow it: the plain root, or the link to a linked store.
         # In the purge itself, or in the retry of one killed after its database went.
@@ -2328,6 +2462,23 @@ class PurgeTest(MoreCase):
         self.assertEqual((rc, out.strip()), (1, "claudalyst: purge-incomplete"))
         self.assertTrue((skill / "SKILL.md").exists())  # nothing behind the link is removed
         self.assertTrue(self.te.paths.db.exists())
+
+    def test_a_root_that_cannot_be_listed_is_not_called_emptied(self):
+        root = self.te.home / "left-root"
+        root.mkdir()
+        ctx = SimpleNamespace(paths=SimpleNamespace(root=root), home=self.te.home)
+
+        def said() -> str:
+            out = io.StringIO()
+            cli._say_root_left(out, ctx)  # type: ignore[arg-type]
+            return out.getvalue()
+
+        emptied = said()  # confirmed empty: named for removal by hand
+        with mock.patch.object(cli.os, "listdir", side_effect=PermissionError("denied")):
+            unknown = said()
+        self.assertIn("left-root", emptied)
+        self.assertIn("left-root", unknown)  # still named, so the user knows it stayed
+        self.assertNotEqual(unknown, emptied)  # but not claimed empty
 
 
 class EntryPointTest(MoreCase):

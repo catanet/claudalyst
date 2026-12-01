@@ -376,6 +376,26 @@ class ApplyTest(ApplyCase):
         finally:
             self.conn.execute("ROLLBACK")
 
+    def test_the_check_runs_under_the_write_lock_and_its_refusal_stores_nothing(self):
+        other = self.env.conn(0.0)
+        self.addCleanup(other.close)
+        locked = []
+
+        def check():
+            try:  # another writer, such as a pause, waits for this transaction
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("ROLLBACK")
+            except sqlite3.OperationalError as exc:
+                locked.append(db.is_busy(exc))
+            raise LookupError("refused")
+
+        with self.assertRaises(LookupError):
+            apply.apply_operations(dataclasses.replace(self.ctx, check=check), [self.create()], [])
+        self.assertEqual(locked, [True])
+        self.assertEqual((items.live(self.conn), items.segment_applied(self.conn, "seg-1")),
+                         ([], False))
+        self.assertEqual(len(apply.apply_operations(self.ctx, [self.create()], [])), 1)
+
     def test_change_rows_for_skip_patch_and_retire(self):
         skip_target = self.existing()
         apply.apply_operations(self.ctx, [], [Skip(candidate=0, reason="r", covered_by=skip_target.id)])

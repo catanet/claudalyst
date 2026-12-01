@@ -1,6 +1,5 @@
 import os
 import sqlite3
-import tempfile
 import subprocess
 import unittest
 from pathlib import Path
@@ -10,7 +9,7 @@ from claudalyst import git as git_module
 from claudalyst.git import GitWriteRefused, run_git
 from claudalyst import identity
 from claudalyst.identity import inside, normalize_remote, repo_id_for, resolve_repo
-from tests.helpers import fake_repo, fake_worktree, temp_env
+from tests.helpers import fake_repo, fake_worktree, make_dir, temp_env
 
 
 class TempCase(unittest.TestCase):
@@ -18,7 +17,7 @@ class TempCase(unittest.TestCase):
         sealed = temp_env()
         home = sealed.__enter__().home
         self.addCleanup(sealed.__exit__, None, None, None)
-        self.tmp = Path(tempfile.mkdtemp(prefix="claudalyst-id-", dir=str(home))).resolve()
+        self.tmp = Path(make_dir("claudalyst-ident-", home)).resolve()
         real_env = git_module._clean_env
         ceiling = str(self.tmp.parent)
 

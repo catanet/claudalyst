@@ -1,6 +1,7 @@
 """Shared test helpers."""
 
 import atexit
+import itertools
 import json
 import os
 import shutil
@@ -32,6 +33,53 @@ def typed(value: object, cls: Type[T]) -> T:
     return value
 
 
+_dir_counter = itertools.count(1)
+_SYLLABLES = ["%s%s" % (c, v) for c in "bdfgklmnprstvz" for v in "aeiou"]
+
+
+def _word(number: int) -> str:
+    """number as pronounceable lowercase syllables, at least two, so the name reads as words."""
+    syllables = []
+    while number or len(syllables) < 2:
+        number, digit = divmod(number, len(_SYLLABLES))
+        syllables.append(_SYLLABLES[digit])
+    return "".join(syllables)
+
+
+def make_dir(prefix: str = "claudalyst-", parent: Optional[object] = None) -> Path:
+    """A new private folder named prefix, the process id and a counter, and nothing random.
+
+    A random temporary name can read as a secret to Claudalyst's own scrub (two random names
+    nested in one path often do, and so does one next to a random checkout name), so a test
+    that compares scrubbed paths would fail now and then. These names are fixed words and
+    pronounceable syllables, which the scrub reads as plain words and never redacts.
+    """
+    base = str(parent) if parent is not None else tempfile.gettempdir()
+    while True:
+        path = os.path.join(base, "%s%s-%s" % (prefix, _word(os.getpid()), _word(next(_dir_counter))))
+        try:
+            os.mkdir(path, 0o700)
+        except FileExistsError:
+            continue
+        return Path(path)
+
+
+class TempDir:
+    """Stand-in for tempfile.TemporaryDirectory with a name from make_dir."""
+
+    def __init__(self, prefix: str = "claudalyst-", dir: Optional[object] = None) -> None:
+        self.name = str(make_dir(prefix, dir))
+
+    def cleanup(self) -> None:
+        shutil.rmtree(self.name, ignore_errors=True)
+
+    def __enter__(self) -> str:
+        return self.name
+
+    def __exit__(self, *exc: object) -> None:
+        self.cleanup()
+
+
 _template_db = None  # type: Optional[Path]
 
 
@@ -40,7 +88,7 @@ def _migrated_template() -> Path:
     global _template_db
     if _template_db is None:
         from claudalyst import db
-        folder = Path(tempfile.mkdtemp(prefix="claudalyst-template-")).resolve()
+        folder = make_dir("claudalyst-template-").resolve()
         atexit.register(shutil.rmtree, str(folder), True)
         template = folder / "template.db"
         connection = db.connect(template)
@@ -73,7 +121,7 @@ class TestEnv:
 @contextmanager
 def temp_env() -> Iterator[TestEnv]:
     """A temporary home and store, applied to os.environ and removed on exit."""
-    tmp = Path(tempfile.mkdtemp(prefix="claudalyst-test-")).resolve()
+    tmp = make_dir("claudalyst-test-").resolve()
     try:
         home = tmp / "home"
         home.mkdir()

@@ -9,10 +9,12 @@ Reason codes are fixed words; stored text, file content and exception messages a
 printed. The worker (and so the runner and the pipeline) is imported only by `worker`.
 """
 
+import errno
 import itertools
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import stat
@@ -981,14 +983,16 @@ def _latest_cwd(path: Path, session_id: str) -> Optional[str]:
     try:
         with open(str(path), "rb") as handle:
             size = handle.seek(0, os.SEEK_END)
-            # From the byte before the window: the first piece is then the rest of a line the
-            # window cuts, or nothing when the window starts at a line.
-            start = max(0, size - HEAD_BYTES - 1)
+            window = max(0, size - HEAD_BYTES)
+            # From the byte before a window that starts past the file's first byte: the first
+            # piece is then the rest of a line the window cuts, or nothing when the window
+            # starts at a line.
+            start = max(0, window - 1)
             handle.seek(start)
             lines = handle.read(size - start).split(b"\n")[:-1]  # the last one is unfinished
     except OSError:
         return None
-    for line in reversed(lines[1 if start else 0:][-HEAD_RECORDS:]):
+    for line in reversed(lines[1 if window else 0:][-HEAD_RECORDS:]):
         try:
             record = json.loads(line.decode("utf-8")) if len(line) < LINE_MAX else None
         except (ValueError, RecursionError):
@@ -1292,10 +1296,18 @@ def _remove_folder(folder: Path) -> bool:
     return True
 
 
+_RootId = Tuple[int, int, int, int]  # the root's entry (a link, maybe), then its real folder
+
+
 class _Left(NamedTuple):
-    """What a purge leaves for the user: the kept folders and the skipped checkouts it names."""
+    """What a purge leaves for the user: the kept folders and the skipped checkouts it names.
+    Read back from the record beside the store (`_left_beside`), it also carries the identity
+    of the root that purge was removing (`_root_identity`) and the token it put in that root
+    (`_set_token`), each None in a record without one."""
     kept: List[sync.KeptFolder]
     missing: List[Path]
+    root: Optional[_RootId] = None
+    token: Optional[str] = None
 
 
 def _remove_store(paths: StorePaths, release: Callable[[], None],
@@ -1364,18 +1376,67 @@ def _remove_root(paths: StorePaths, left: _Left) -> bool:
 
 
 _LEFT_NAME = "purge-left.json"  # beside the store, in the store-lifetime lock's folder
+# An extended attribute of the root's folder (the one a link reaches), set just before the
+# record beside it is written: a random token, also in that record, by which a retry knows the
+# root is the one that purge was removing (`_root_is_recorded`). It goes with the folder when
+# the folder is moved, and a folder made at the root's path since, even one given the old
+# root's (`st_dev`, `st_ino`), does not have it. Unlike a file, it leaves the emptied root
+# empty, so an operation that makes the store again there still marks it (`ensure_dirs`).
+_TOKEN_ATTR = "user.claudalyst.purge"
+_NO_ATTR = frozenset(e for e in (getattr(errno, "ENODATA", None), getattr(errno, "ENOATTR", None),
+                                 errno.ENOTSUP, errno.EOPNOTSUPP) if e is not None)
+
+
+def _set_token(root: Path) -> Optional[str]:
+    """Give the root's folder a new token (`_TOKEN_ATTR`); None when its file system, or this
+    platform, has no such attributes, or setting it failed: a retry then cannot identify the
+    root and leaves it (`_root_is_recorded`)."""
+    token = secrets.token_hex(16)
+    try:
+        os.setxattr(str(root), _TOKEN_ATTR, token.encode("ascii"))  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        return None
+    return token
+
+
+def _token_of(root: Path) -> Optional[str]:
+    """The token of the root's folder (`_TOKEN_ATTR`), or None when it has none. Raises
+    OSError when it cannot be read."""
+    try:
+        value = os.getxattr(str(root), _TOKEN_ATTR)  # type: ignore[attr-defined]
+    except AttributeError:
+        return None
+    except OSError as exc:
+        if exc.errno in _NO_ATTR:
+            return None
+        raise
+    try:
+        return value.decode("ascii")
+    except UnicodeDecodeError:
+        return None
 
 
 def _left_path(paths: StorePaths) -> Path:
     return lifetime.lock_dir(paths) / _LEFT_NAME
 
 
+def _root_identity(root: Path) -> _RootId:
+    """The identity (`st_dev`, `st_ino`) of the entry at the root's path, then that of the
+    folder it is (the folder a link reaches; the same entry otherwise). Raises OSError."""
+    entry, real = os.lstat(str(root)), os.stat(str(root))
+    return (entry.st_dev, entry.st_ino, real.st_dev, real.st_ino)
+
+
 def _write_left(paths: StorePaths, left: _Left) -> bool:
     """Record what a purge leaves (`left`) beside the store, outside its root, replacing an
-    earlier record; False when that failed."""
-    record = {"kept": [sync.kept_value(k) for k in left.kept],
-              "missing": [str(r) for r in left.missing]}
+    earlier record, with the identity of the root (`_root_identity`) and a new token, given to
+    the root first (`_set_token`), by which a retry knows the root at that path is still the
+    one this purge was removing; False when that failed."""
+    token = _set_token(paths.root)
     try:
+        record = {"kept": [sync.kept_value(k) for k in left.kept],
+                  "missing": [str(r) for r in left.missing],
+                  "root": list(_root_identity(paths.root)), "token": token}
         atomic_write_text(_left_path(paths), json.dumps(record))
     except (OSError, ValueError):
         return False
@@ -1404,7 +1465,15 @@ def _left_beside(paths: StorePaths) -> Optional[_Left]:
     folders = [k for k in entries if k is not None]
     if len(folders) != len(kept) or not all(isinstance(r, str) for r in missing):
         raise review.Refused("purge-incomplete")
-    return _Left(folders, [Path(r) for r in missing])
+    root = record.get("root")  # absent from an older record: its root is never identified
+    if root is not None and not (isinstance(root, list) and len(root) == 4 and all(
+            isinstance(n, int) and not isinstance(n, bool) for n in root)):
+        raise review.Refused("purge-incomplete")
+    token = record.get("token")  # likewise
+    if token is not None and not isinstance(token, str):
+        raise review.Refused("purge-incomplete")
+    return _Left(folders, [Path(r) for r in missing],
+                 None if root is None else (root[0], root[1], root[2], root[3]), token)
 
 
 def _drop_left_beside(paths: StorePaths) -> None:
@@ -1496,32 +1565,71 @@ def _purge(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
         raise review.Refused("store-busy")
     try:
         before = _left_beside(ctx.paths)
+        identified = True
         if _is_store(ctx.paths):
             left = _purge_held(ctx, hold, stdout, before)
         elif before is not None:
-            left = _finish_purge(ctx, before, stdout)
+            left, identified = _finish_purge(ctx, before, stdout)
         else:
             raise review.Refused("not-a-store")
         _say(stdout, "purged")
         _say_left(stdout, ctx, left)
-        _say_root_left(stdout, ctx)
+        if identified:
+            _say_root_left(stdout, ctx)
+        else:
+            _say_root_unidentified(stdout, ctx)
         _drop_left_beside(ctx.paths)  # named now: nothing is left to finish
     finally:
         hold()
     return 0
 
 
-def _finish_purge(ctx: _Context, before: _Left, stdout: TextIO) -> _Left:
+def _finish_purge(ctx: _Context, before: _Left, stdout: TextIO) -> Tuple[_Left, bool]:
     """Finish a purge that stopped after the store's database went: only the root was left to
     remove (`_remove_left_root`; nothing that is not known to be the purge's own leftover is
     removed, and no marker or database is written there). What it left (`before`) is judged
-    again as a finished purge judges its records (`_judge_kept`), and returned to be named."""
+    again as a finished purge judges its records (`_judge_kept`), and returned to be named,
+    with False when the root at the store's path is not known to be the one that purge was
+    removing (`_root_is_recorded`: moved, or deleted and made again, since, or a record without
+    its identity): nothing at that path is touched, and the purge ends naming it, since no
+    retry can identify it either. A root that cannot be checked refuses the purge."""
     kept, went = _judge_kept(before.kept)
     left = _Left(kept, before.missing + [r for r in went if r not in before.missing])
-    if not _remove_left_root(ctx.paths):
+    try:
+        ours = _root_is_recorded(ctx.paths.root, before)  # type: Optional[bool]
+    except OSError:
+        ours = None
+    if ours is None or (ours and not _remove_left_root(ctx.paths)):
         _say_left(stdout, ctx, left)
         raise review.Refused("purge-incomplete")
-    return left
+    return left, ours
+
+
+def _root_is_recorded(root: Path, before: _Left) -> bool:
+    """True when the root at its path is the one a purge recorded (`before`): its identity
+    (`_root_identity`) is the recorded one, and its folder has the recorded token
+    (`_set_token`), which a folder made at that path since does not, even one given the old
+    identity, as a file system that reuses a freed inode number gives it; True too when
+    nothing is there. False for any other entry, for any entry when the record has no identity
+    or no token, and for a link whose folder went (a purge stopped between the two: it is
+    named, for the user to delete). Raises OSError when it cannot be checked."""
+    recorded = before.root
+    try:
+        entry = os.lstat(str(root))
+    except FileNotFoundError:
+        return True  # nothing there to remove
+    if recorded is None or before.token is None or (entry.st_dev, entry.st_ino) != recorded[:2]:
+        return False
+    if stat.S_ISLNK(entry.st_mode):
+        try:
+            real = os.stat(str(root))
+        except FileNotFoundError:
+            return False
+        if (real.st_dev, real.st_ino) != recorded[2:]:
+            return False
+    elif recorded[:2] != recorded[2:]:
+        return False
+    return _token_of(root) == before.token
 
 
 def _remove_left_root(paths: StorePaths) -> bool:
@@ -1597,15 +1705,30 @@ def _say_root_left(stdout: TextIO, ctx: _Context) -> None:
     """The line naming the store root when a finished purge emptied it but could not remove it
     (its parent folder, or the link's, does not allow it, or it is a mount point): no retry can
     remove it either, so the purge ends there and the user removes it by hand. A root still
-    holding entries that are not the store's stays as the user's, unnamed."""
+    holding entries that are not the store's stays as the user's, unnamed. A root that cannot be
+    listed is named without the claim that it is empty."""
     root = str(ctx.paths.root)
     try:
         if not os.path.lexists(root) or (os.path.isdir(root) and os.listdir(root)):
             return
     except OSError:
-        pass  # it is there, and cannot be listed: named
+        # It is there and cannot be listed, so it is not known to be empty: a neutral line
+        # that does not tell the user to delete what may hold their files.
+        _say(stdout, "left %s: Claudalyst could not look inside this folder, so it did not "
+                     "touch it; check it, and delete it by hand if nothing of yours is in it"
+             % _shown_path(ctx.paths.root, ctx.home))
+        return
     _say(stdout, "left %s: Claudalyst emptied the store folder but could not remove it; "
                  "delete it by hand" % _shown_path(ctx.paths.root, ctx.home))
+
+
+def _say_root_unidentified(stdout: TextIO, ctx: _Context) -> None:
+    """The line naming the folder at the store root's path when the purge that finished could
+    not identify it as the store it was removing, and left it as it is."""
+    _say(stdout, "left %s: Claudalyst could not identify this folder as the store it was "
+                 "purging (it was moved or replaced, or the stopped purge had begun removing "
+                 "it), so it did not touch it; delete the store folder by hand, here if this "
+                 "is it, or wherever it went" % _shown_path(ctx.paths.root, ctx.home))
 
 
 def _purge_held(ctx: _Context, hold: lifetime.ExclusiveHold, stdout: TextIO,

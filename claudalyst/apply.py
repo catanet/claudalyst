@@ -80,9 +80,12 @@ version a patch call found live is archived: when one call patches a skill twice
 between is never archived. Every file name must pass
 `skillfile.safe_relative_path`, or `ValueError` is raised before any write.
 
-The transaction first records the segment as applied (`items.claim_segment`, a unique row per
-segment reference). When it already was, by another run of the same segment, nothing is applied
-and the result is empty.
+The transaction first calls `ctx.check`, when given, under the write lock it holds: an exception
+it raises rolls the transaction back and propagates before anything is written. What the check
+reads, such as the pause history the pipeline's gate reads, cannot change until the operations
+are stored or refused. The transaction then records the segment as applied
+(`items.claim_segment`, a unique row per segment reference). When it already was, by another run
+of the same segment, nothing is applied and the result is empty.
 
 Operations are applied in a fixed order whatever order the answer lists them in:
 creates (rules, then skills), patches (rules, then skills), retires, shares, unshares, then
@@ -113,7 +116,7 @@ change record, and a patch that changes the status records `status:unconfirmed`.
 import dataclasses
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set
+from typing import Callable, Dict, List, Optional, Set
 
 from . import db, items
 from .config import Config, load_config
@@ -148,6 +151,7 @@ class ApplyContext:
     prefix: str = _DEFAULT_PREFIX
     personal_rules: Optional[str] = None  # `hold` or `immediate`; None reads the configuration
     job_id: Optional[str] = None  # marked as applied in part (`db.mark_job_applied`)
+    check: Optional[Callable[[], None]] = None  # called first inside the write transaction
 
 
 @dataclass
@@ -495,6 +499,8 @@ def apply_operations(ctx: ApplyContext, ops: List[Operation], skips: List[Skip])
     created = {}  # type: Dict[int, str]
     files = _Files()
     with db.transaction(ctx.conn):
+        if ctx.check is not None:
+            ctx.check()  # under the write lock: what it reads stays so until the commit
         if not items.claim_segment(ctx.conn, ctx.segment_ref, ctx.at):
             return []  # another run applied this segment: nothing is applied twice
         if ctx.job_id:

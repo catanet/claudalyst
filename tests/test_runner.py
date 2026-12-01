@@ -12,7 +12,7 @@ from claudalyst import runner
 from claudalyst.runner import (CliRunner, FileRunner, MalformedOutput, PendingAnswer,
                                RunnerError, RunnerTimeout, TransientError, UsageLimitError,
                                classify_failure, parse_output, print_mode_argv)
-from tests.helpers import STUB, stub_env, temp_env, typed
+from tests.helpers import STUB, TempDir, stub_env, temp_env, typed
 
 SCHEMA = {"type": "object"}
 
@@ -283,7 +283,7 @@ class TestClassifyAndParse(unittest.TestCase):
         from claudalyst.schemas import WRITE_SCHEMA, check, SchemaError
         argv = print_mode_argv(["claude"], "m", "e", WRITE_SCHEMA)
         self.assertNotIn("singleLine", argv[argv.index("--json-schema") + 1])
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             with self.assertRaises(PendingAnswer):
                 FileRunner(Path(d)).run("p", model="m", effort="e", schema=WRITE_SCHEMA, timeout=1)
             meta = next((Path(d) / "in").glob("*.json")).read_text(encoding="utf-8")
@@ -301,7 +301,7 @@ class TestClassifyAndParse(unittest.TestCase):
 
 class TestFileRunner(unittest.TestCase):
     def test_file_runner_round_trip(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             folder = Path(d)
             r = FileRunner(folder)
             kw = dict(model="m", effort="low", schema=SCHEMA, timeout=1)  # type: Dict[str, Any]
@@ -325,7 +325,7 @@ class TestFileRunner(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX modes")
     def test_folders_are_private_and_no_temporary_file_remains(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             folder = Path(d) / "exchange"
             with self.assertRaises(PendingAnswer):
                 FileRunner(folder).run("p", model="m", effort="e", schema={}, timeout=1)
@@ -337,7 +337,7 @@ class TestFileRunner(unittest.TestCase):
                 self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
     def test_key_depends_on_model_effort_and_prompt(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             r = FileRunner(Path(d))
             for model, effort, prompt in (("a", "low", "p"), ("b", "low", "p"),
                                           ("a", "high", "p"), ("a", "low", "q")):
@@ -346,7 +346,7 @@ class TestFileRunner(unittest.TestCase):
             self.assertEqual(len(list((Path(d) / "in").glob("*.md"))), 4)
 
     def test_key_depends_on_the_schema(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             r = FileRunner(Path(d))
             for schema in ({"type": "object"}, {"type": "object", "required": ["a"]}):
                 with self.assertRaises(PendingAnswer):

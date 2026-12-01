@@ -1,10 +1,10 @@
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict
 
 from claudalyst import skillfile
 from claudalyst.skillfile import UNCONFIRMED_LINE, parse_skill_md, render_skill_md
+from tests.helpers import TempDir
 
 
 def parsed_of(text):
@@ -78,14 +78,14 @@ class TestSkillFile(unittest.TestCase):
         self.assertEqual(len(skillfile.content_hash("a")), 64)
 
     def test_write_folder(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with TempDir() as tmp:
             folder = Path(tmp) / "learned-demo"
             skillfile.write_skill_folder(folder, "md", {"refs/a.txt": "A"})
             self.assertEqual((folder / "SKILL.md").read_text(encoding="utf-8"), "md")
             self.assertEqual((folder / "refs" / "a.txt").read_text(encoding="utf-8"), "A")
 
     def test_escaping_paths_are_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with TempDir() as tmp:
             folder = Path(tmp) / "learned-demo"
             for bad in ("../x", "a/../../x", str(Path(tmp) / "abs.txt"), "/abs.txt", "C:\\abs.txt"):
                 with self.assertRaises(ValueError, msg=bad):
@@ -94,7 +94,7 @@ class TestSkillFile(unittest.TestCase):
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
     def _refused(self, md, files):
-        with tempfile.TemporaryDirectory() as tmp:
+        with TempDir() as tmp:
             folder = Path(tmp) / "learned-demo"
             with self.assertRaises(ValueError, msg=repr(files)):
                 skillfile.write_skill_folder(folder, md, files)
@@ -112,7 +112,7 @@ class TestSkillFile(unittest.TestCase):
         self._refused("md", {"a/b": "1", "a": "2"})
 
     def test_symlink_pointing_outside_is_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with TempDir() as tmp:
             outside = Path(tmp) / "outside"
             outside.mkdir()
             folder = Path(tmp) / "learned-demo"

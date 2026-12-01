@@ -430,6 +430,10 @@ def _add_item_columns(conn: sqlite3.Connection) -> None:
 
 _PAUSED_AT = "paused-at:"  # meta key prefix: when a repository was paused (`hook.PAUSED_AT`)
 _PAUSED_IN = "paused-in:"  # meta key prefix of a session's pause note before PAUSES_SINCE
+# meta key: when a store older than PAUSES_SINCE was upgraded. Such a store kept no pause that
+# had ended, so the pause gate counts every record timed before then as paused
+# (`pipeline.pause_windows`).
+PAUSE_HISTORY_SINCE = "pause-history-since"
 
 
 def _pauses_from_meta(conn: sqlite3.Connection) -> None:
@@ -463,7 +467,8 @@ def migrate(conn: sqlite3.Connection) -> None:
     per-checkout shape (`_materialized_per_checkout`): each row moves to the checkout at its
     repository's recorded root, so the folders written there stay owned. A store older than
     SEGMENTS_SINCE records every segment its evidence names as applied. A store older than
-    PAUSES_SINCE gets an open pause for each paused repository (`_pauses_from_meta`). A store
+    PAUSES_SINCE gets an open pause for each paused repository (`_pauses_from_meta`) and records
+    when it was upgraded (`PAUSE_HISTORY_SINCE`), since it kept no pause that ended. A store
     older than DIRS_SINCE gets the `materialized.dirs` column, NULL in its rows. A store older
     than SESSION_REPOS_SINCE records each session under the repository its row names, the
     only one it kept. A store older than IDENT_SINCE gets the `materialized.ident` column,
@@ -502,6 +507,8 @@ def migrate(conn: sqlite3.Connection) -> None:
                     conn.execute("ALTER TABLE pauses ADD COLUMN %s %s" % (name, kind))
         if 0 < found < PAUSES_SINCE:
             _pauses_from_meta(conn)
+            # A pause that ended left no trace, so no time before now is known to be unpaused.
+            meta_set(conn, PAUSE_HISTORY_SINCE, repr(time.time()))
         if 0 < found < DIRS_SINCE and "dirs" not in {
                 r[1] for r in conn.execute("PRAGMA table_info(materialized)")}:
             # NULL: the rows do not record which folders were made (`materialized.Row.dirs`).

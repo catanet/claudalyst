@@ -1035,7 +1035,8 @@ class PauseGateTest(PipelineCase):
                 self.assertNotIn("qqpaused", shown)
 
     def test_records_without_a_readable_time_are_withheld_once_the_repository_was_paused(self):
-        db.pause_begin(self.conn, "elsewhere", at(self.T - 1))  # another repository's pause
+        # Another repository's pause, begun once the session's start was recorded.
+        db.pause_begin(self.conn, "elsewhere", at(self.T - 1))
         for paused in (False, True):
             with self.subTest(paused=paused):
                 if paused:  # long before every record
@@ -1044,10 +1045,141 @@ class PauseGateTest(PipelineCase):
                 builder, path = self.timed(
                     ("qqtimed", self.T), ("qquntimed", None), ("qqgarbled", "not a time"),
                     session_id="untimed-%s" % paused)
+                db.session_seen(self.conn, builder.session_id, str(path), self.repo.id,
+                                "default", self.T - 100)
                 shown = self.shown(builder, path)
                 self.assertIn("qqtimed", shown)
                 for word in ("qquntimed", "qqgarbled"):
                     (self.assertNotIn if paused else self.assertIn)(word, shown)
+
+    def test_a_time_that_names_no_single_moment_is_withheld_once_a_pause_is_on_record(self):
+        # A pause from 2023-11-14T22:13:20Z for an hour. A time cut short, or written without
+        # its offset from UTC, may stand for a moment inside it, whatever it reads as.
+        db.pause_begin(self.conn, self.repo.id, at(self.T))
+        db.pause_end(self.conn, self.repo.id, at(self.T + 3600))
+        builder, path = self.timed(
+            ("qqbefore", self.T - 10000), ("qqdate", "2023-11-14"), ("qqhour", "2023-11-14T22"),
+            ("qqlocal", "2023-11-15T01:30:00.000"), ("qqinside", "2023-11-15T01:30:00.000+03:00"),
+            ("qqoutside", "2023-11-15T02:30:00.000+03:00"))
+        shown = self.shown(builder, path)
+        for word in ("qqbefore", "qqoutside"):
+            self.assertIn(word, shown)
+        for word in ("qqdate", "qqhour", "qqlocal", "qqinside"):
+            self.assertNotIn(word, shown)
+
+    def queued(self, builder, word, record, attachment, nested):
+        """Three queued prompts, each an attachment and the record it pairs with, with replies:
+        the attachment's record is timed `attachment` and holds the time `nested`; the user
+        record and the reply are timed `record`."""
+        for n in range(3):
+            first = len(builder.rows)
+            builder.queued_and_record("%s turn %d: keep each helper small" % (word, n))
+            builder.say("Done %d." % n)
+            for row in builder.rows[first:]:
+                row["timestamp"] = stamp(attachment if row["type"] == "attachment" else record)
+                if row["type"] == "attachment":
+                    row["attachment"]["timestamp"] = stamp(nested)
+
+    def test_a_queued_prompt_is_judged_by_every_time_that_bears_on_it(self):
+        paused, resumed = self.T + 1000, self.T + 2000
+        db.pause_begin(self.conn, self.repo.id, at(paused))
+        db.pause_end(self.conn, self.repo.id, at(resumed))
+        after = resumed + 3 * pipeline.PAUSE_SLACK_S
+        builder, _ = self.timed(("qqtyped", self.T), session_id="queued-times")
+        self.queued(builder, "qqbefore", self.T + 10, self.T + 10, self.T + 10)
+        # Records in the pause, the time nested in the attachment before it.
+        self.queued(builder, "qqnested", paused + 500, paused + 500, self.T + 20)
+        # An attachment before the pause, paired with a record after it.
+        self.queued(builder, "qqacross", after, self.T + 30, self.T + 30)
+        shown = self.shown(builder, self.session(builder, "queued-times.jsonl"))
+        for word in ("qqtyped", "qqbefore"):
+            self.assertIn(word, shown)
+        for word in ("qqnested", "qqacross"):
+            self.assertNotIn(word, shown)
+
+    def test_a_record_older_than_its_sessions_start_counts_every_pause_on_record(self):
+        # A resumed, forked or background session carries copies of another session's
+        # records, with that session's times and none of its ties to a pause.
+        db.pause_begin(self.conn, "elsewhere", at(self.T + 1000))
+        db.pause_end(self.conn, "elsewhere", at(self.T + 2000))
+        db.pause_begin(self.conn, "elsewhere", at(self.T + 4000))  # after the session began
+        db.pause_end(self.conn, "elsewhere", at(self.T + 5000))
+        for started in (True, False):
+            with self.subTest(started=started):
+                builder, path = self.timed(
+                    ("qqcopy", self.T + 500), ("qqcopiedpaused", self.T + 1500),
+                    ("qqown", self.T + 4500), session_id="copies-%s" % started)
+                if started:
+                    db.session_seen(self.conn, builder.session_id, str(path), self.repo.id,
+                                    "default", self.T + 3000)
+                shown = self.shown(builder, path)
+                self.assertIn("qqcopy", shown)
+                self.assertNotIn("qqcopiedpaused", shown)
+                # A session whose start was never recorded may have been anywhere since.
+                (self.assertIn if started else self.assertNotIn)("qqown", shown)
+
+    def late_session(self):
+        """Typed turns timed `T`, then `T + 1000`: a pause begun at `T + 1001` covers the
+        later ones, so once it is recorded the gate would withhold them."""
+        return self.timed(("qqbefore", self.T), ("qqlate", self.T + 1000))
+
+    def pause_late(self):
+        db.pause_begin(self.conn, self.repo.id, at(self.T + 1001))
+
+    def test_a_pause_recorded_during_the_screen_stops_the_purpose_it_answered(self):
+        (self.proj / "README.md").write_text("# Proj\nHelpers that format dates.\n",
+                                             encoding="utf-8")
+        builder, path = self.late_session()
+        deps = self.deps([])
+        self.runner = deps.runner = PausingRunner(
+            [screen_answer(purpose="Helpers that format dates.")], self.pause_late,
+            schema=SCREEN_SCHEMA)
+        results = pipeline.process_job(self.job(builder, path), deps)
+        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "paused")])
+        self.assertEqual((self.repo_row().purpose, self.ledger_offset(builder)), (None, 0))
+
+    def test_a_pause_recorded_as_the_apply_begins_stores_nothing(self):
+        builder, path = self.late_session()
+        cited = [self.line_of(path, "qqbefore turn 0: keep each helper small")]
+        deps = self.deps([screen_answer(candidate("keep each helper small", cited)),
+                          write_answer(create_op())])
+        real = pipeline.apply_operations
+
+        def paused_then_applied(*args: Any) -> Any:
+            self.pause_late()  # after every check made before the apply
+            return real(*args)
+
+        with mock.patch.object(pipeline, "apply_operations", paused_then_applied):
+            results = pipeline.process_job(self.job(builder, path), deps)
+        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "paused")])
+        self.assertEqual((self.all_items(), self.ledger_offset(builder)), ([], 0))
+
+    def test_a_pause_recorded_after_the_gate_counts_no_load(self):
+        skill = items.Item(id=items.new_id("skill"), kind="skill", status="confirmed",
+                           user_scope=False, repos=[self.repo.id], requirements=[],
+                           origin_repo=self.repo.id, name="x-flow",
+                           description="Use when deploying the site", body=SKILL_BODY)
+        items.put(self.conn, skill)
+        builder = SessionBuilder(str(self.proj))
+        builder.user(REQUEST)
+        builder.skill(Config().prefix + "x-flow")
+        for row in builder.rows:
+            row["timestamp"] = stamp(self.T + 1000)
+        real = pipeline.unpaused
+        gated = []  # type: List[bool]
+
+        def gate_then_pause(events: Any, windows: Any) -> Any:
+            kept = real(events, windows)
+            if not gated:  # the segment's gate let every record through
+                gated.append(True)
+                self.pause_late()
+            return kept
+
+        with mock.patch.object(pipeline, "unpaused", gate_then_pause):
+            results = pipeline.process_job(self.job(builder, self.session(builder)),
+                                           self.deps([]))
+        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "paused")])
+        self.assertEqual(self.item(skill.id).usage_count, 0)
 
 
 class ProfileTest(PipelineCase):

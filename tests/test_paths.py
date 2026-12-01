@@ -1,6 +1,5 @@
 import os
 import time
-import tempfile
 import unittest
 from pathlib import Path, PureWindowsPath
 from unittest import mock
@@ -8,6 +7,7 @@ from unittest import mock
 from claudalyst import fsutil, paths
 from claudalyst.paths import (MARKER_TEXT, PURGE_STALE_S, ensure_dirs, home_from_env,
                               purge_in_progress, store_paths, store_root)
+from tests.helpers import TempDir
 
 
 class StoreRootTests(unittest.TestCase):
@@ -29,7 +29,7 @@ class StoreRootTests(unittest.TestCase):
         self.assertTrue(store_root({"XDG_DATA_HOME": "data"}, "linux", h).is_absolute())
 
     def test_purge_marker_counts_only_while_fresh(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             p = store_paths(Path(d) / "store")
             ensure_dirs(p)
             self.assertFalse(purge_in_progress(p))
@@ -54,7 +54,7 @@ class StoreRootTests(unittest.TestCase):
                 self.assertIsNone(home_from_env({"HOME": "rel"}))
 
     def test_known_homes_hold_the_normalized_and_the_resolved_spelling(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             real = Path(d).resolve() / "real"
             (real / "alias").mkdir(parents=True)
             link = Path(d).resolve() / "link"
@@ -69,7 +69,7 @@ class StoreRootTests(unittest.TestCase):
                 self.assertIn(form, homes)
 
     def test_known_homes_hold_the_folder_a_dot_dot_after_a_link_reaches(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             root = Path(d).resolve()
             (root / "sub").mkdir()
             try:
@@ -94,7 +94,7 @@ class StorePathsTests(unittest.TestCase):
     def test_store_folders_are_private_and_a_wide_root_is_tightened(self):
         old = os.umask(0o000)
         try:
-            with tempfile.TemporaryDirectory() as d:
+            with TempDir() as d:
                 p = store_paths(Path(d) / "store")
                 p.root.mkdir(mode=0o755)
                 p.root.chmod(0o755)
@@ -107,7 +107,7 @@ class StorePathsTests(unittest.TestCase):
             os.umask(old)
 
     def test_all_paths_sit_under_root_and_dirs_are_created(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             p = store_paths(Path(d) / "store")
             ensure_dirs(p)
             ensure_dirs(p)
@@ -122,7 +122,7 @@ class StorePathsTests(unittest.TestCase):
 
 class MarkerTests(unittest.TestCase):
     def test_ensure_dirs_marks_the_folder_once_and_keeps_an_existing_marker(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             p = store_paths(Path(d) / "store")
             ensure_dirs(p)
             self.assertEqual(p.marker.read_text(encoding="utf-8"), MARKER_TEXT)
@@ -132,7 +132,7 @@ class MarkerTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "needs symbolic links")
     def test_a_link_at_the_marker_is_not_followed(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             p = store_paths(Path(d) / "store")
             p.root.mkdir()
             target = Path(d) / "target.txt"
@@ -143,14 +143,14 @@ class MarkerTests(unittest.TestCase):
 
 class MarkerRuleTests(unittest.TestCase):
     def test_an_empty_existing_root_is_marked(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             p = store_paths(Path(d) / "store")
             p.root.mkdir()
             ensure_dirs(p)
             self.assertTrue(p.marker.is_file())
 
     def test_a_root_with_other_entries_is_used_but_never_marked(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             p = store_paths(Path(d) / "store")
             p.root.mkdir()
             (p.root / "notes.txt").write_text("mine", encoding="utf-8")
@@ -161,7 +161,7 @@ class MarkerRuleTests(unittest.TestCase):
             self.assertFalse(p.marker.exists())
 
     def test_a_database_alone_does_not_earn_a_marker(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             p = store_paths(Path(d) / "store")
             p.root.mkdir()
             p.db.write_bytes(b"")
@@ -172,7 +172,7 @@ class MarkerRuleTests(unittest.TestCase):
         h = Path("/h")
         self.assertEqual(store_root({"CLAUDALYST_HOME": "rel/dir"}, "linux", h),
                          h / ".local/share/claudalyst")
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             p = store_paths(Path(d) / "store")
             ensure_dirs(p)
             self.assertIn("home-relative", (p.logs / "claudalyst.log").read_text(encoding="utf-8"))
@@ -180,7 +180,7 @@ class MarkerRuleTests(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "needs symbolic links")
     def test_a_linked_subfolder_gets_nothing_created_in_it(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             outside = Path(d) / "outside"
             outside.mkdir()
             p = store_paths(Path(d) / "store")
@@ -194,7 +194,7 @@ class MarkerRuleTests(unittest.TestCase):
 
 class AtomicWriteTests(unittest.TestCase):
     def test_atomic_write_replaces_and_leaves_no_temp(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             f = Path(d) / "a.txt"
             fsutil.atomic_write_text(f, "one")
             fsutil.atomic_write_text(f, "two")
@@ -202,13 +202,13 @@ class AtomicWriteTests(unittest.TestCase):
             self.assertEqual([x.name for x in Path(d).iterdir()], ["a.txt"])
 
     def test_atomic_write_bytes(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             f = Path(d) / "b.bin"
             fsutil.atomic_write_bytes(f, b"\x00\x01")
             self.assertEqual(f.read_bytes(), b"\x00\x01")
 
     def test_atomic_write_failure_keeps_old_content(self):
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             f = Path(d) / "a.txt"
             fsutil.atomic_write_text(f, "old")
             with mock.patch("os.replace", side_effect=OSError("boom")):

@@ -1,5 +1,4 @@
 import json
-import tempfile
 import unittest
 from collections import Counter
 from pathlib import Path
@@ -9,6 +8,7 @@ from claudalyst import transcript
 from claudalyst.transcript import (BUILTIN_COMMANDS, HUMAN_SOURCES, PASTE_GAP, Event, complete_size,
                                    parse, split_at_compactions, split_pastes, typed_text)
 from tests.fixtures.sessions import PLANTS, SessionBuilder, control_correction, poisoned_session
+from tests.helpers import TempDir
 
 
 def human_events(events):
@@ -21,7 +21,7 @@ def user_events(events):
 
 class TranscriptCase(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = TempDir()
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
         self.file = self.dir / "session.jsonl"
@@ -872,6 +872,19 @@ class TestQueuedProvenance(TranscriptCase):
     def test_a_queued_prompt_whose_record_never_comes_is_not_paired_with_a_later_typed_one(self):
         r = self.parse_rows(self.attachment("again"), self.record("again", "typed"))
         self.assertEqual([e.src for e in r.events], ["queued", "typed"])
+
+    def test_a_queued_prompt_keeps_every_time_that_bears_on_it(self):
+        times = ["2023-11-14T22:00:00.000Z", "2023-11-14T22:13:20.000Z", "2023-11-14T22:30:00.000Z"]
+        attached = self.attachment("Check the build.", timestamp=times[1])
+        attached["attachment"]["timestamp"] = times[0]
+        record = dict(self.record("Check the build.", "queued"), timestamp=times[2])
+        for rows in ((attached, record), (record, attached)):
+            with self.subTest(first=rows[0]["type"]):
+                [event] = self.parse_rows(*rows).events
+                self.assertEqual({event.ts, *event.stamps}, set(times))
+        attached["attachment"]["timestamp"] = 7  # a time that is not text cannot be read
+        [event] = self.parse_rows(attached).events
+        self.assertEqual([event.ts] + event.stamps, [times[1], None])
 
 
 class TestEligibility(TranscriptCase):

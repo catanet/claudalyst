@@ -5,13 +5,12 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from claudalyst import hook
-from tests.helpers import ROOT, run_launcher, temp_env
+from tests.helpers import ROOT, make_dir, run_launcher, temp_env
 
 FIXTURE = json.dumps({"session_id": "s1", "transcript_path": "/nonexistent/t.jsonl",
                       "cwd": "/nonexistent"})
@@ -33,7 +32,7 @@ def _shim(folder: Path, name: str, record: Path, fail_checks: bool = False,
 
 class TestLauncher(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="claudalyst-launch-")).resolve()
+        self.tmp = Path(make_dir("claudalyst-launch-")).resolve()
         self.addCleanup(shutil.rmtree, str(self.tmp), True)
         self.home = self.tmp / "home"
         self.home.mkdir()
@@ -200,7 +199,7 @@ class TestLauncher(unittest.TestCase):
 
 class TestHookMain(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="claudalyst-main-")).resolve()
+        self.tmp = Path(make_dir("claudalyst-main-")).resolve()
         self.addCleanup(shutil.rmtree, str(self.tmp), True)
         (self.tmp / "bin").mkdir()
         (self.tmp / "work").mkdir()

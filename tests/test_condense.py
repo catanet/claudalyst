@@ -1,5 +1,4 @@
 import re
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -9,13 +8,14 @@ from claudalyst.prompts import user_line_numbers
 from claudalyst.transcript import HUMAN_SOURCES, Event, parse
 from claudalyst.validate import NAME_MAX, quote_found
 from tests.fixtures.sessions import PLANTS, SessionBuilder, control_correction, poisoned_session
+from tests.helpers import TempDir
 
 CANARY = "zqcanary"
 SEPARATORS = ("\r\n", "\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029")
 
 
 def condensed(builder, repo="/r", home="/h", limits=None):
-    with tempfile.TemporaryDirectory() as d:
+    with TempDir() as d:
         events = parse(builder.write(Path(d) / "s.jsonl")).events
     return events, condense(events, repo, home, limits or Limits())
 

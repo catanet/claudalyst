@@ -9,7 +9,7 @@ import unittest
 
 from claudalyst import db
 from claudalyst.paths import ensure_dirs
-from tests.helpers import temp_env
+from tests.helpers import TempDir, temp_env
 
 
 def at(wall: float, clock: Optional[db.BootClock] = None) -> Callable[[], db.Reading]:
@@ -153,6 +153,31 @@ class DbTests(unittest.TestCase):
         self.assertEqual(db.pause_intervals(self.conn, [], "s1"), [(100.5, None)])
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM meta WHERE key LIKE "
                                            "'paused-in:%'").fetchone()[0], 0)
+
+    def test_a_store_that_kept_no_ended_pause_counts_its_past_as_paused(self):
+        import time
+        from claudalyst import pipeline  # imports this module
+        from claudalyst.jobs import Job
+        from claudalyst.transcript import Event
+        job = Job(id="j", kind="segment", account="a", cwd="/w", repo_id="r", env_tag="t",
+                  session_id="s")
+        past, future = time.time() - 3600, time.time() + 3600
+
+        def kept() -> List[float]:
+            events = [Event("user", time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(when)))
+                      for when in (past, future)]
+            windows = pipeline.pause_windows(self.conn, job)
+            return [when for when, e in zip((past, future), events)
+                    if e in pipeline.unpaused(events, windows)]
+
+        self.conn.execute("PRAGMA user_version = %d" % db.PAUSES_SINCE)  # it keeps them
+        db.migrate(self.conn)
+        self.assertEqual(kept(), [past, future])
+        self.conn.execute("DROP TABLE pause_sessions")
+        self.conn.execute("DROP TABLE pauses")
+        self.conn.execute("PRAGMA user_version = %d" % (db.PAUSES_SINCE - 1))
+        db.migrate(self.conn)  # nothing paused now, and no trace of what was before
+        self.assertEqual(kept(), [future])
 
     def test_a_session_keeps_the_pauses_of_every_repository_it_was_recorded_under(self):
         self.conn.execute("DROP TABLE session_repos")
@@ -549,9 +574,8 @@ class DbTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(f.stat().st_mode) & 0o077, 0, f.name)
 
     def test_memory_and_missing_parent_keep_sqlite_behavior(self):
-        import tempfile
         from pathlib import Path
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             cwd = os.getcwd()
             os.chdir(d)
             try:

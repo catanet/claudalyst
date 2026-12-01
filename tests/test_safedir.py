@@ -2,17 +2,17 @@ import errno
 import itertools
 import os
 import shutil
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from claudalyst import safedir
+from tests.helpers import make_dir
 
 
 class DirTest(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="claudalyst-safedir-")).resolve()
+        self.tmp = Path(make_dir("claudalyst-safedir-")).resolve()
         self.addCleanup(shutil.rmtree, str(self.tmp), True)
         self.dir = safedir.Dir.root(str(self.tmp))
         self.addCleanup(self.dir.close)

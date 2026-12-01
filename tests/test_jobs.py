@@ -15,7 +15,7 @@ from unittest import mock
 
 from claudalyst import jobs, locks
 from claudalyst.paths import StorePaths
-from tests.helpers import temp_env
+from tests.helpers import make_dir, temp_env
 
 JOIN_TIMEOUT = 120.0
 
@@ -548,9 +548,8 @@ class LockTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "needs unix sockets")
     def test_socket_at_the_lock_path_is_judged_by_age(self):
-        import tempfile
         with temp_env() as t:
-            short = tempfile.mkdtemp(prefix="cl-")
+            short = make_dir("sock-")
             try:
                 path = Path(short) / "x.lock"
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

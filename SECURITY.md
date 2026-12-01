@@ -49,6 +49,7 @@ Only the latest release receives security fixes.
 - **A process already running as your user.** It can read and change the store and your repositories directly, so Claudalyst cannot protect against it. The remaining check-then-act windows against such a process are documented in `claudalyst/safedir.py`.
 - **The model provider and Claude Code themselves.** Claudalyst trusts your `claude` login to run the calls it makes.
 - **A procedure that is wrong but plausible, or a rule that says more than its quote.** Code verifies that a correction quotes your words, but not that the rule's wording says only that, nor that a procedure works. Review new items before you rely on them. Unconfirmed items say so in every session.
+- **What the screen step carries across repositories.** The learned items of every repository you use live in one store, so the screen prompt of one repository can include, from the other repositories' eligible items (live, not user-scoped, not removed here, every requirement met by this repository, at most `candidates_elsewhere_max`), each skill's name and description and the first 120 characters of each rule, never a skill's body or files. The call runs under the account of the job, so a store shared by accounts with different policies on what may leave a repository applies the job's account, not that of the repository where the item began.
 - **Bugs that need you to run a command with hostile arguments yourself.**
 
 ## Hardening already in place

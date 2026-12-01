@@ -1,6 +1,5 @@
 import errno
 import json
-import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -8,7 +7,7 @@ from unittest import mock
 from claudalyst.config import (CHOICES, LIMIT_RANGE, RANGES, Config, Limits, disabled,
                                load_config, read_config)
 from claudalyst.schemas import MAX_CANDIDATES
-from tests.helpers import temp_env
+from tests.helpers import make_dir, temp_env
 
 
 class ConfigTests(unittest.TestCase):
@@ -19,7 +18,7 @@ class ConfigTests(unittest.TestCase):
 
     def _config_file(self) -> Path:
         """A config path in its own folder under the sealed home, so logs never mix."""
-        return Path(tempfile.mkdtemp(dir=str(self.home))) / "config.json"
+        return make_dir(parent=self.home) / "config.json"
 
     def _load(self, text):
         f = self._config_file()

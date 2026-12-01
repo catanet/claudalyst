@@ -17,7 +17,7 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, List, Optional, Set, Tuple, Union
+from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 HUMAN_SOURCES = ("typed", "queued", "suggestion", "answer", "denial")
 
@@ -77,6 +77,9 @@ class Answer:
 
 @dataclass
 class Event:
+    """One event of a transcript. `ts` is the time its record carries; `stamps` holds every
+    other time that bears on it, as recorded (None when not text): the time nested in its
+    record, and the times of the record that paired with it (`_State.human_prompt`)."""
     kind: str
     ts: Optional[str]
     src: Optional[str] = None
@@ -92,6 +95,7 @@ class Event:
     questions: List[str] = field(default_factory=list)
     picked: List[str] = field(default_factory=list)
     answers: List[Answer] = field(default_factory=list)
+    stamps: List[Optional[str]] = field(default_factory=list)
 
 
 @dataclass
@@ -370,7 +374,8 @@ class _State:
     def add(self, kind: str, ts, rid, **kw) -> None:
         self.events.append(Event(kind=kind, ts=ts, record_id=rid, **kw))
 
-    def human_prompt(self, channel: str, text: str, ts, rid, src: str) -> None:
+    def human_prompt(self, channel: str, text: str, ts, rid, src: str,
+                     stamps: Sequence[Optional[str]] = ()) -> None:
         """Add a human prompt unless the other channel already carried it.
 
         A queued attachment pairs only with a record whose prompt source is queued or an
@@ -378,7 +383,8 @@ class _State:
         their whole text is the same once whitespace runs are collapsed, within _PAIR_WINDOW
         typed turns. Repeated identical prompts pair one to one, oldest first. An attachment that
         turns out to be an accepted suggestion becomes a suggestion event. Queued prompts and
-        their records never age each other out of the window.
+        their records never age each other out of the window. `stamps` are the other times that
+        bear on this prompt (`Event.stamps`); a pair's event keeps the times of both records.
         """
         pairable = src in ("queued", "suggestion")  # an attachment is always queued
         if not pairable:
@@ -397,6 +403,8 @@ class _State:
                 _, earlier = waiting.pop(0)
                 if not waiting:
                     del self.pending[(other, key)]
+                if earlier is not None:
+                    earlier.stamps.extend([ts, *stamps])
                 if src == "suggestion" and earlier is not None and earlier.src == "queued":
                     self._demote(earlier)
                 return
@@ -407,7 +415,8 @@ class _State:
         self.classes[{"queued": "queued_only", "suggestion": "suggestions"}.get(src, "typed")] += 1
         if pastes:
             self.classes["pastes"] += 1
-        self.add("user", ts, rid, src=src, text=shown, typed=typed, pastes=pastes)
+        self.add("user", ts, rid, src=src, text=shown, typed=typed, pastes=pastes,
+                 stamps=list(stamps))
         if pairable:
             self.pending.setdefault((channel, key), []).append((self.seq, self.events[-1]))
 
@@ -642,9 +651,14 @@ def _user_record(st: _State, d: dict, ts, rid) -> None:
     st.human_prompt("record", text, ts, rid, _PROMPT_SOURCES[source])
 
 
+def _stamp(value: object) -> Optional[str]:
+    """A recorded time as it is when it is text, else None (a time that cannot be read)."""
+    return value if isinstance(value, str) else None
+
+
 def _record(st: _State, d: dict) -> None:
     rid = valid_record_id(d.get("uuid"))
-    ts = d.get("timestamp") if isinstance(d.get("timestamp"), str) else None
+    ts = _stamp(d.get("timestamp"))
     if rid:
         st.last_id = rid
     meta = st.meta
@@ -669,8 +683,9 @@ def _record(st: _State, d: dict) -> None:
             prompt = a.get("prompt")
             text = prompt if isinstance(prompt, str) else _human_text(prompt)[0]
             if text.strip() and not split_pastes(text)[1].lstrip().startswith(_NOT_TYPED_HEADS):
-                ats = a.get("timestamp") if isinstance(a.get("timestamp"), str) else ts
-                st.human_prompt("attachment", text, ats, rid, "queued")
+                # Its own time and the record's both bear on it: neither replaces the other.
+                nested = [_stamp(a["timestamp"])] if "timestamp" in a else []
+                st.human_prompt("attachment", text, ts, rid, "queued", nested)
     elif kind == "assistant":
         _assistant(st, d, ts, rid)
     elif kind == "user":

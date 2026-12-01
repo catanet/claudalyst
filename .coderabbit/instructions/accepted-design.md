@@ -70,8 +70,16 @@ billed, or a removed lesson coming back without the person acting.
   closed, of the job's repository, of any repository its session was ever recorded under, or
   of a pause the session was seen taking part in: it started there or was captured there while
   paused, the pause looked at it, or the resume found it by the folder its transcript names
-  first. Each pause is widened by a few seconds at both edges, and once one is on record,
-  records without a readable time are dropped too. Pause and resume read their times under the
+  first. Every other pause on record counts too for a record timed before the store first saw
+  its session start, such as a copy that a resumed, forked or background session carries from
+  another session with that session's time, and for every record of a session whose start was
+  never recorded; such a session loses what it wrote during any repository's pause. A record
+  is judged by every time that bears on it (a queued prompt's own time and those of the records
+  it pairs with), and is dropped when a pause lies between them. Each pause is widened by a few
+  seconds at both edges, and once one is on record, records without a readable time are
+  dropped too: a time without seconds or without its offset from UTC is not readable. A store
+  upgraded from before pauses were kept counts its whole past as paused, since it kept no pause
+  that had ended. Pause and resume read their times under the
   store's write lock, and a pause ends only once the resume's commit is visible. The gate's
   limits: a resume stopped before it ends its pause leaves the pause open, so nothing is
   learned there until a later resume ends it (`status` shows the repository paused meanwhile);

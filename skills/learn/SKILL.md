@@ -11,7 +11,7 @@ The person asks what was learned, wants to change it, save work as a skill, or c
 
 ## Steps
 
-Run every command as `sh "<base directory>/../../hooks/launch.sh" <command>`. `<base directory>` is shown as "Base directory for this skill" when the skill loads. If it is missing, stop and tell the person; never guess. Default: `review`.
+Run every command as `sh "<base directory>/../../hooks/launch.sh" <command>`. `<base directory>` is shown as "Base directory for this skill" when the skill loads. If it is missing, stop and tell the person. Default: `review`.
 
 - `review [--page N]`: prints changes since the last review, then proposed edits (`--page 2`: older ones). Show it as printed; offer to confirm, remove or correct.
 - `confirm --all --receipt R` or `confirm ID...`: confirms items; `R` is the agreed review's receipt.
@@ -31,12 +31,12 @@ Run every command as `sh "<base directory>/../../hooks/launch.sh" <command>`. `<
 
 Use ids as printed.
 
-To save the current work as a skill, run `capture --hint` naming the procedure. It only queues the session; a skill exists only if screening returns a procedure. Check later with `review` or `status`.
+To save the current work as a skill, run `capture --hint` naming the procedure. It only queues the session; a skill exists only if screening returns a procedure.
 
 ## Pitfalls
 
 - A line `claudalyst: <code>` means the command was refused. Tell the person the code; stop, unless noted.
-- `session-unknown` means the session is not recorded for this repository under this shell's account (for example `CLAUDE_CONFIG_DIR` is unset). The hook captures it anyway.
+- `session-unknown` means the session is not recorded for this repository under this shell's account (for example `CLAUDE_CONFIG_DIR` is unset). The hook captures it anyway, unless `CLAUDALYST_DISABLE=1` is set (nothing is captured then).
 - `save` refused as `conflict` or `stale` is recoverable: the item changed after `edit`; rerun `edit` and redo it.
 - Never hand-edit learned folders; use `edit`.
 - Never run `purge` or any removal unless the person explicitly asks.

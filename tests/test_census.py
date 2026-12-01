@@ -1,6 +1,5 @@
 import io
 import json
-import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -8,6 +7,7 @@ from pathlib import Path
 from claudalyst import census
 from claudalyst.transcript import parse
 from tests.fixtures.sessions import SessionBuilder
+from tests.helpers import TempDir
 
 
 def full_session() -> SessionBuilder:
@@ -44,7 +44,7 @@ def full_session() -> SessionBuilder:
 
 class TestCensus(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = TempDir()
         self.addCleanup(self._tmp.cleanup)
         self.file = Path(self._tmp.name) / "session.jsonl"
 

@@ -45,16 +45,24 @@ repositories hold, and changes its content only when it is the item's origin
 (`shared-elsewhere`): the rewrite steers the writer to a covered skip, a rule for this
 repository, or `unshare` when the item does not apply here.
 
-The repository's paused flag is read again just before apply; a paused repository gets nothing
+The repository's paused flag is read again inside the apply's write transaction; a paused
+repository gets nothing
 from the segment, and the job ends there without committing the ledger. A pause stops only jobs
 created at or after its recorded time (`paused_for`): the work `pause` queued runs. Those are
 the offsets' defenses; the guarantee is the pause gate: before a segment is read for anything,
 every record timed inside a pause, open or closed, of the job's repository, of any repository
 its session was recorded under, or that its session took part in (`pause_windows`) is dropped,
-and while there is any such pause on record, every record without a readable time too
-(`unpaused`). The gate is read again before each model call and the apply: a pause recorded
-meanwhile that covers a record it let through ends the segment as a pause found before apply
-does. The README
+and so is every record timed inside any pause on record before the store first saw its session
+start (at any time, for a session whose start it never recorded). A record is judged by every
+time that bears on it (a queued prompt's own time and those
+of the records it pairs with), and is dropped when a pause lies between them. While there is
+any such pause on record, every record with a time that does not name one moment (no seconds,
+or no offset from UTC) or cannot be read is dropped too (`unpaused`). A store upgraded from
+before the pause history was kept counts all of its past as paused. The gate is read again
+before each model call, and under the write lock of each store write the segment leads to (its
+skill loads, its purpose and its apply), so no pause commits between that read and the write: a
+pause recorded meanwhile that covers a record it let through ends the segment as a pause found
+by the apply does. The README
 opening is scrubbed before it enters the screen prompt, a purpose is taken only from a screen
 that was shown it and only when at least 80% of its content words (four or more letters) are
 words of that opening, and the stored purpose is cleared once the README is gone, by any segment
@@ -76,6 +84,7 @@ transcript text, paths and model output never reach the log.
 
 import dataclasses
 import datetime
+import math
 import re
 import unicodedata
 from collections import Counter
@@ -133,29 +142,77 @@ def paused_for(conn: Any, repo_id: str, paused: bool, job: Job) -> bool:
 PAUSE_SLACK_S = 5.0
 
 
+def _first_seen(conn: Any, session_id: Optional[str]) -> float:
+    """When the store first recorded the session's start (`db.session_seen`); infinity for a
+    session it has no start for."""
+    row = conn.execute("SELECT first_seen FROM sessions WHERE session_id = ?",
+                       (session_id,)).fetchone() if session_id else None
+    seen = row["first_seen"] if row is not None else None
+    return float(seen) if isinstance(seen, (int, float)) and math.isfinite(seen) else math.inf
+
+
+def _history_since(conn: Any) -> Optional[float]:
+    """When a store older than the pause history was upgraded (`db.PAUSE_HISTORY_SINCE`), or
+    None for a store that kept it from the start. A value that cannot be read is infinity."""
+    value = db.meta_get(conn, db.PAUSE_HISTORY_SINCE)
+    if value is None:
+        return None
+    try:
+        since = float(value)
+    except ValueError:
+        return math.inf
+    return math.inf if math.isnan(since) else since
+
+
 def pause_windows(conn: Any, job: Job) -> List[Tuple[float, float]]:
     """The times during which the job's records count as paused: every pause
     (`db.pause_intervals`) of the job's repository, of every repository its session was ever
     recorded under (another identity of the same folder, or a folder it started or went on
     in), and every pause the session took part in (`db.pause_note`), each widened by
     `PAUSE_SLACK_S` at both ends. A pause still open has no end. What the session is recorded
-    under when the job runs never narrows it: a later session start elsewhere only adds."""
+    under when the job runs never narrows it: a later session start elsewhere only adds.
+
+    Every other pause on record counts as well, up to when the store first saw the session
+    start (`_first_seen`; for a session it has no start for, all of it). A record timed before
+    then was written before that start was recorded, or is a copy that a resumed, forked or
+    background session carries with the time of the session it came from, whose pauses this
+    session's do not show. A store upgraded from before the pause history was kept counts
+    everything before its upgrade as paused (`_history_since`): which pauses ended before then
+    is not known."""
     recorded = db.session_repo(conn, job.session_id) if job.session_id else None
     repos = sorted({r for r in (job.repo_id, recorded) if r})
-    return [(start - PAUSE_SLACK_S, float("inf") if end is None else end + PAUSE_SLACK_S)
-            for start, end in db.pause_intervals(conn, repos, job.session_id)]
+    windows = [(start - PAUSE_SLACK_S, math.inf if end is None else end + PAUSE_SLACK_S)
+               for start, end in db.pause_intervals(conn, repos, job.session_id)]
+    seen = _first_seen(conn, job.session_id)
+    for row in conn.execute("SELECT paused_at, resumed_at FROM pauses ORDER BY id").fetchall():
+        end = row["resumed_at"]
+        start = row["paused_at"] - PAUSE_SLACK_S
+        stop = min(seen, math.inf if end is None else end + PAUSE_SLACK_S)
+        if start < stop:
+            windows.append((start, stop))
+    since = _history_since(conn)
+    if since is not None:
+        windows.append((-math.inf, since + PAUSE_SLACK_S))
+    return windows
 
 
 def unpaused(events: Sequence[Event], windows: Sequence[Tuple[float, float]]) -> List[Event]:
-    """The events outside every window (`pause_windows`), by the time each record carries
-    (`_epoch`). While there is any window, an event without a readable time is dropped too:
-    it may have been written at any time before the job ran, so during any pause."""
+    """The events outside every window (`pause_windows`). An event is judged by every time
+    that bears on it (`Event.ts` and `Event.stamps`, read by `_epoch`): it is withheld when a
+    window meets the stretch from the earliest of them to the latest, so times that disagree
+    across a pause count as inside it. While there is any window, an event with a time that
+    cannot be read is withheld too: it may have been written at any time before the job ran,
+    so during any pause."""
     if not windows:
         return list(events)
     out = []  # type: List[Event]
     for e in events:
-        when = _epoch(e.ts)
-        if when is not None and not any(lo <= when <= hi for lo, hi in windows):
+        read = [_epoch(ts) for ts in [e.ts, *e.stamps]]
+        times = [when for when in read if when is not None]
+        if len(times) < len(read):
+            continue
+        low, high = min(times), max(times)
+        if not any(start <= high and low <= end for start, end in windows):
             out.append(e)
     return out
 
@@ -305,17 +362,34 @@ def _ref(value: str) -> Optional[int]:
     return None
 
 
+# A time that names one moment: a date and a time to the second, with any fraction of it, and
+# the offset from UTC, as a transcript writes it (`2023-11-14T22:13:20.000Z`).
+_MOMENT = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})[Tt]([0-9]{2}):([0-9]{2}):([0-9]{2})"
+                     r"(?:\.([0-9]{1,9}))?([Zz]|[+-][0-9]{2}:[0-9]{2})\Z")
+
+
 def _epoch(ts: Optional[str]) -> Optional[float]:
-    """Seconds since the epoch for an ISO 8601 timestamp, or None when it cannot be read."""
-    if not isinstance(ts, str):
+    """Seconds since the epoch for a time that names one moment (`_MOMENT`), else None. A time
+    cut short (a date alone, or no seconds) or without its offset from UTC stands for a span
+    of time or for a moment in an unknown zone, so it cannot be read either."""
+    match = _MOMENT.match(ts) if isinstance(ts, str) else None
+    if match is None:
         return None
+    year, month, day, hour, minute, second = (int(match.group(n)) for n in range(1, 7))
+    zone, fraction = match.group(8), match.group(7)
     try:
-        when = datetime.datetime.fromisoformat(ts[:-1] + "+00:00" if ts.endswith("Z") else ts)
-    except ValueError:
+        offset = datetime.timedelta(0)
+        if zone not in ("Z", "z"):
+            hours, minutes = int(zone[1:3]), int(zone[4:6])
+            if minutes > 59:
+                return None
+            offset = (-1 if zone[0] == "-" else 1) * datetime.timedelta(hours=hours,
+                                                                         minutes=minutes)
+        when = datetime.datetime(year, month, day, hour, minute, second,
+                                 tzinfo=datetime.timezone(offset)).timestamp()
+    except (ValueError, OverflowError):
         return None
-    if when.tzinfo is None:
-        when = when.replace(tzinfo=datetime.timezone.utc)
-    return when.timestamp()
+    return when + (int(fraction) / 10 ** len(fraction) if fraction else 0.0)
 
 
 class _Paused(Exception):
@@ -341,7 +415,8 @@ class _Segment:
 
     def __init__(self, events: List[Event], repo: Repo, job: Job, ref: str, deps: Deps) -> None:
         # The pause gate: no record timed in a pause goes any further, to a prompt or a count.
-        # It is read again right before each model call and the apply (`_hold_gate`).
+        # It is read again right before each model call, and under the write lock of the
+        # segment's store writes (`_hold_gate`).
         self.events = unpaused(events, pause_windows(deps.conn, job))
         self.withheld = len(events) - len(self.events)
         events = self.events
@@ -469,8 +544,10 @@ class _Segment:
                 elif answer.get("purpose") is not None:
                     self._log("purpose-rejected", reason=problem)
         if new_purpose is not None:
-            db.repo_put(conn, dataclasses.replace(
-                _repo_row(conn, self.repo), purpose=new_purpose, readme_hash=current_hash))
+            with db.transaction(conn):
+                self._hold_gate()  # under the write lock: no pause commits before this write
+                db.repo_put(conn, dataclasses.replace(
+                    _repo_row(conn, self.repo), purpose=new_purpose, readme_hash=current_hash))
         return kept
 
     def _forget_purpose(self) -> None:
@@ -709,7 +786,9 @@ class _Segment:
         clock when no event carries one) and never moves back, and no time stays more than
         `CLOCK_SKEW_S` ahead of the clock, a stored one included. The counts and the segment's
         `loads:<segment_ref>` marker in `meta` are written in one transaction, and a segment
-        whose marker exists counts nothing. Upkeep may prune old markers.
+        whose marker exists counts nothing. Upkeep may prune old markers. A pause recorded since
+        the gate that covers a record, found under that transaction's write lock
+        (`_hold_gate`), raises `_Paused` and nothing is counted.
         """
         conn = self.deps.conn
         marker = "loads:" + self.ref
@@ -721,6 +800,7 @@ class _Segment:
             counts = [(i, n) for i, n in counts if n]
             if not counts or db.meta_get(conn, marker) is not None:
                 return
+            self._hold_gate()  # under the write lock, as the apply's (`_hold_apply`)
             limit = now + CLOCK_SKEW_S
             for item, n in counts:
                 at = min(self.load_times.get(self.cfg.prefix + item.name, now), limit)
@@ -733,17 +813,30 @@ class _Segment:
 
     def run(self) -> SegmentResult:
         """The segment's result; its loads of learned skills are counted first, whatever the
-        gate decides, whether the model steps fail and on a replay, but not while paused."""
+        gate decides, whether the model steps fail and on a replay, but not while paused. A
+        pause recorded since the gate that covers a record ends it there as `paused`."""
         if self.withheld:
             self._log("records-withheld", reason="paused", count=self.withheld)
         if not self._paused():
-            self._record_loads()
+            try:
+                self._record_loads()
+            except _Paused:
+                self._log("segment-skipped", reason="paused")
+                return SegmentResult("skipped", "paused")
         return self._run()
 
     def _paused(self) -> bool:
         row = db.repo_get(self.deps.conn, self.repo.id)
         return row is not None and paused_for(self.deps.conn, self.repo.id, row.paused,
                                               self.job)
+
+    def _hold_apply(self) -> None:
+        """Raise `_Paused` when the repository is paused for the job (`paused_for`) or a pause
+        recorded since the gate covers a record (`_hold_gate`). The apply calls it inside its
+        write transaction, so no pause commits between this check and the stored result."""
+        if self._paused():
+            raise _Paused()
+        self._hold_gate()
 
     def _run(self) -> SegmentResult:
         deps, cfg = self.deps, self.cfg
@@ -766,10 +859,10 @@ class _Segment:
             return SegmentResult("skipped", "paused", dropped=self.dropped)
 
     def _learn(self) -> SegmentResult:
-        """Screen, write, check and apply the condensed segment. A pause found just before the
-        apply (`paused_for`), or one recorded since the gate that covers a record it let
-        through (`_hold_gate`, right before each model call and the apply), ends it as
-        `paused`."""
+        """Screen, write, check and apply the condensed segment. A pause found by the apply
+        under its write lock (`paused_for`), or one recorded since the gate that covers a
+        record it let through (`_hold_gate`, right before each model call, and under the write
+        lock of the purpose write and the apply), ends it as `paused`."""
         deps, cfg = self.deps, self.cfg
         kept = self._screen()
         if not kept:
@@ -783,16 +876,13 @@ class _Segment:
         if not ops and not any(s.covered_by for s in skips):
             self._log("segment-finished", status="nothing", reason="no-operations")
             return SegmentResult("nothing", "no-operations", dropped=self.dropped)
-        if self._paused():
-            raise _Paused()
-        self._hold_gate()
         applied = apply_operations(
             ApplyContext(conn=deps.conn, paths=deps.paths, repo_id=self.repo.id,
                          session_id=str(self.job.session_id), segment_ref=self.ref,
                          at=deps.clock(), candidates=kept,
                          user_lines=dict(self.condensed.user_lines), home=deps.home,
                          max_skills=cfg.max_skills_per_repo, prefix=cfg.prefix,
-                         job_id=self.job.id), ops, skips)
+                         job_id=self.job.id, check=self._hold_apply), ops, skips)
         changed = [a for a in applied if a.action != "ignored"]
         if changed:
             deps.materialize(self.repo)
@@ -873,10 +963,11 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     under the write lock that commit or a reset is written in.
 
     Every segment's records pass the pause gate before anything else reads them (`_Segment`):
-    a record timed inside a pause of the job's repository (`pause_windows`, `unpaused`) never
+    a record timed inside a pause that counts for the job (`pause_windows`, `unpaused`) never
     reaches a prompt, a count or the store, whatever the offsets queued. The gate is read
-    again before each model call and the apply: a pause recorded meanwhile that covers a
-    record it let through ends the job there, as a pause found just before apply does.
+    again before each model call, and under the write lock of each store write a segment
+    leads to: a pause recorded meanwhile that covers a record it let through ends the job
+    there, as a pause found by the apply does.
 
     A job whose working folder is gone runs against another recorded checkout of the same
     repository (its `repos` root, or one with learned-folder rows or proposals) that exists now
@@ -899,7 +990,7 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
 
     A job that is skipped because of the repository (it is paused since before the job was
     created, or excluded) commits the ledger to the end of its range, so a later resume does not
-    learn from that period. A pause found just before a segment's apply ends the job there: that segment applies
+    learn from that period. A pause found by a segment's apply ends the job there: that segment applies
     nothing, later segments are not run, and the ledger is not committed. `RepoMismatch` is
     raised, with the ledger untouched, when the folder now resolves to another repository and no
     other recorded checkout of the job's repository does.

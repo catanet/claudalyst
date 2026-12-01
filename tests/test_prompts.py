@@ -1,7 +1,6 @@
 import dataclasses
 import os
 import re
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict
@@ -12,6 +11,7 @@ from claudalyst.condense import Condensed
 from claudalyst.items import Item, Tombstone
 from claudalyst.operations import Candidate
 from claudalyst.schemas import MERGE_SCHEMA, SCREEN_SCHEMA, TRIGGER_SCHEMA, WRITE_SCHEMA
+from tests.helpers import TempDir
 
 SCREEN_BLOCKS = ("segment", "profile", "readme", "skills", "rules", "candidate_skills", "tombstones",
                  "hint")
@@ -452,7 +452,7 @@ class BuilderTests(unittest.TestCase):
 
     def test_builders_do_not_depend_on_working_folder(self):
         old = os.getcwd()
-        with tempfile.TemporaryDirectory() as tmp:
+        with TempDir() as tmp:
             os.chdir(tmp)
             try:
                 self.assertTrue(prompts.build_screen_prompt(screen_input()))
@@ -597,7 +597,7 @@ class EvidenceExcerptTests(unittest.TestCase):
 
 class KnowledgeTests(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = TempDir()
         self.addCleanup(self._tmp.cleanup)
         self.tmp = Path(self._tmp.name).resolve()
         self.home = str(self.tmp / "home")

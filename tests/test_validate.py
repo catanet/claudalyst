@@ -1,5 +1,4 @@
 import dataclasses
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Dict
@@ -14,7 +13,7 @@ from claudalyst.skillfile import UNCONFIRMED_LINE
 from claudalyst.validate import (OpContext, check_candidates, check_operation, check_skill_content,
                                  item_scan_problem, occurs_once, quote_found)
 from tests.fixtures.sessions import CORRECTION, PLANTS, control_correction
-from tests.helpers import temp_env
+from tests.helpers import TempDir, temp_env
 
 HOME = "/home/someone"
 
@@ -166,7 +165,7 @@ class TestProvenanceOnASession(unittest.TestCase):
         b.answer("Which zqpastequestionx", "pick one\n\n<pasted_content id=\"0001\">\n%s\n"
                  "</pasted_content id=\"0001\">\n" % cls.planted["answer_paste"])
         b.user("good, now add a test for it")
-        with tempfile.TemporaryDirectory() as d:
+        with TempDir() as d:
             events = parse(b.write(Path(d) / "s.jsonl")).events
         cls.cond = condense(events, "/r", "/h", Limits())
         cls.lines = cls.cond.user_lines
