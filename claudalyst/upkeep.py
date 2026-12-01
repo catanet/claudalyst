@@ -26,12 +26,28 @@ none is tied to a skill, and none requires a tag other than an `os:` one (a stac
 is not how the user works). A kept item that is not `user`-scoped never takes that scope from an
 absorbed `user` item without such a promotion: the merge is dropped (`scope-widened`). A
 repository's local copy of a shared skill (`forked_from`) is never grouped with the skill it was
-copied from, not even through a third similar item, so a merge cannot carry its wording back; a
-merge of an answer that still names both is dropped (`copy-pair`). A skill's supporting files are
-never merged: the merge is dropped (`files-differ`) unless the kept skill already has every file
-of the absorbed ones with the same content. All merges of one answer are applied in one transaction,
-each item re-read and compared with the revision the prompt was built from; a changed item
-raises `apply.Stale` (an `items.Conflict`) and the worker retries the job.
+copied from, not even through a third similar item. The exclusion passes to every item that
+absorbs either one, through any number of recorded merges, and to a copy of any of those
+(`_Lineage`); a merge of an answer that still names two items kept apart is dropped
+(`copy-pair`). A local copy's wording also stays in the repositories the copy lives in: items
+are not grouped, and a merge is dropped (`fork-scope`), when the result would reach a repository
+outside those of a local copy the kept or absorbed items hold (the copy itself, or one absorbed
+into them through any recorded merge); a `user`-scoped result reaches every repository. An
+answer that patches the kept text is dropped (`fork-scope`) when the prompt also showed an item
+holding a local copy that the merge neither keeps nor absorbs: the new text is free-form and may
+copy that wording, and nothing would record where it came from, so a later merge could carry it
+to another repository. A local copy's wording thus enters another item only when that item
+absorbs the copy, which the merge records, so the copy's repositories bound it from then on. A
+`user`-scoped result is dropped when the prompt showed any item holding a local copy. A `group:`
+job whose items spread beyond such a copy's repositories after it was queued is grouped again
+before the prompt is built. These checks run again inside the transaction that applies the
+merge, since a merge recorded in between need not change any revision. The cost is a missed
+merge, never a merge that delivers a local copy's wording to another repository. A skill's
+supporting files are never merged: the merge is dropped (`files-differ`) unless the kept skill
+already has every file of the absorbed ones with the same content. All merges of one answer are
+applied in one transaction, each item re-read and compared with the revision the prompt was
+built from; a changed item raises `apply.Stale` (an `items.Conflict`) and the worker retries the
+job.
 
 A merge is one recorded, reversible operation. Its row in `merges` holds the kept item's full state
 before the merge, a snapshot of what the merge left (content, repositories, `user_scope`,
@@ -58,9 +74,10 @@ import json
 import re
 import sqlite3
 import time
+from collections import deque
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from . import db, items
 from .apply import Stale
@@ -95,6 +112,7 @@ _FIELDS = ("text", "why", "name", "description", "body", "files", "repos", "user
            "requirements")  # what a merge changes on the kept item; undo checks and restores it
 _ID_SHAPE = re.compile(r"\A[rs]-[0-9a-f]{12}\Z")
 _REASONS = ("similar", "rules-over-budget", "skills-over-limit")
+_FORK_LINE_MAX = 32  # the `forked_from` steps followed from one item, as `edits` follows them
 
 
 # ---------------------------------------------------------------- staleness
@@ -174,16 +192,122 @@ def _alike(a: str, b: str) -> bool:
     return SequenceMatcher(None, a.lower(), b.lower()).ratio() >= RELATED_SIMILARITY
 
 
-def _copies(a: items.Item, b: items.Item) -> bool:
-    """True when one item is a repository's local copy of the other."""
-    return a.forked_from == b.id or b.forked_from == a.id
+class _Lineage:
+    """What the store's merges and local copies allow a merge, read once: which items it must
+    keep apart, and how far its result may reach.
+
+    An item holds its own content and what each item it absorbed held, through every recorded
+    merge (undone ones included: a merge closed by restoring its items leaves the merged
+    content in place). Its originals are the items those held ones were copied from, up each
+    `forked_from` line, together with the originals of each of those items in turn, so a copy
+    of an item keeps every exclusion of what that item holds. Two items are apart when either
+    holds an original of the other: a local copy never merges with what it was copied from,
+    nor with anything that took either one's content in, and no merge puts the original's
+    wording over the local copy.
+
+    A local copy's wording stays in the repositories the copy lives in: a merge result may
+    reach only repositories every local copy its items hold lives in (`confined`). The walks
+    are bounded: a cycle is followed once, and an original more than `_FORK_LINE_MAX`
+    `forked_from` steps away is not taken in."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self._conn = conn
+        self._absorbed = {}  # type: Dict[str, Set[str]]
+        for row in conn.execute("SELECT keep_id, absorbed FROM merges"):
+            self._absorbed.setdefault(row["keep_id"], set()).update(
+                entry["id"] for entry in json.loads(row["absorbed"]))
+        self._items = {}  # type: Dict[str, Optional[items.Item]]
+        self._holds = {}  # type: Dict[str, Set[str]]
+        self._known = {}  # type: Dict[str, Tuple[Set[str], Set[str]]]
+        self._limits = {}  # type: Dict[str, Optional[Set[str]]]
+
+    def _get(self, item_id: str) -> Optional[items.Item]:
+        if item_id not in self._items:
+            self._items[item_id] = items.get(self._conn, item_id)
+        return self._items[item_id]
+
+    def _held(self, item_id: str) -> Set[str]:
+        """The item's id and, through every recorded merge, the ids of what it absorbed."""
+        if item_id not in self._holds:
+            held = set()  # type: Set[str]
+            todo = [item_id]
+            while todo:
+                found = todo.pop()
+                if found not in held:
+                    held.add(found)
+                    todo.extend(self._absorbed.get(found, ()))
+            self._holds[item_id] = held
+        return self._holds[item_id]
+
+    def _of(self, item: items.Item) -> Tuple[Set[str], Set[str]]:
+        """(ids the item holds, ids of their originals)."""
+        if item.id not in self._known:
+            held = self._held(item.id)
+            originals = set()  # type: Set[str]
+            todo = deque((i, 0) for i in held)  # (an id whose original is taken in, steps)
+            queued = set(held)
+            while todo:  # breadth first, so each original is reached in the fewest steps
+                item_id, steps = todo.popleft()
+                found = item if item_id == item.id else self._get(item_id)
+                parent = None if found is None else found.forked_from
+                if parent is None or parent in originals or steps >= _FORK_LINE_MAX:
+                    continue
+                originals.add(parent)
+                for next_id in self._held(parent):  # the original's own originals too
+                    if next_id not in queued:
+                        queued.add(next_id)
+                        todo.append((next_id, steps + 1))
+            self._known[item.id] = (held, originals)
+        return self._known[item.id]
+
+    def apart(self, a: items.Item, b: items.Item) -> bool:
+        held_a, originals_a = self._of(a)
+        held_b, originals_b = self._of(b)
+        return bool(originals_a & held_b or originals_b & held_a)
+
+    def _limit(self, item: items.Item) -> Optional[Set[str]]:
+        """The repositories every local copy the item holds lives in; None when it holds none
+        (a `user`-scoped copy lives everywhere)."""
+        if item.id not in self._limits:
+            allowed = None  # type: Optional[Set[str]]
+            for item_id in self._of(item)[0]:
+                found = item if item_id == item.id else self._get(item_id)
+                if found is not None and found.forked_from is not None and not found.user_scope:
+                    allowed = set(found.repos) if allowed is None else allowed & set(found.repos)
+            self._limits[item.id] = allowed
+        return self._limits[item.id]
+
+    def confined(self, group: List[items.Item], repos: Iterable[str], user_scope: bool) -> bool:
+        """True when a merge result of the group that reaches `repos`, or every repository
+        when `user_scope`, stays within the repositories of each local copy they hold."""
+        reach = set(repos)
+        for item in group:
+            allowed = self._limit(item)
+            if allowed is not None and (user_scope or not reach <= allowed):
+                return False
+        return True
+
+    def kept_apart(self, group: List[items.Item]) -> bool:
+        """True when two items of the group are apart."""
+        return any(self.apart(a, b) for n, a in enumerate(group) for b in group[n + 1:])
+
+    def limited(self, group: List[items.Item]) -> bool:
+        """True when an item of the group holds a local copy whose repositories bound a merge
+        result (a `user`-scoped copy bounds nothing)."""
+        return any(self._limit(item) is not None for item in group)
+
+
+def _spread(group: List[items.Item]) -> Tuple[Set[str], bool]:
+    """The repositories a merge of the group lists, and whether one of its items is
+    `user`-scoped (the result then reaches every repository); a promotion, which only the
+    answer can ask for, is checked by `_plan`."""
+    return {r for i in group for r in i.repos}, any(i.user_scope for i in group)
 
 
 def _related(a: items.Item, b: items.Item) -> bool:
     """Same kind and subject, and both user-scoped or sharing a requirement tag; two skills
-    that name no requirement at all are related when their names or descriptions are alike.
-    A local copy and the item it was copied from are never related."""
-    if a.kind != b.kind or a.tied_to != b.tied_to or _copies(a, b):
+    that name no requirement at all are related when their names or descriptions are alike."""
+    if a.kind != b.kind or a.tied_to != b.tied_to:
         return False
     if (a.user_scope and b.user_scope) or set(a.requirements) & set(b.requirements):
         return True
@@ -191,12 +315,18 @@ def _related(a: items.Item, b: items.Item) -> bool:
             and (_alike(a.name, b.name) or _alike(a.description, b.description)))
 
 
-def _cluster(pool: List[items.Item], related: Callable[[items.Item, items.Item], bool]
-             ) -> List[List[str]]:
+def _cluster(pool: List[items.Item], related: Callable[[items.Item, items.Item], bool],
+             lineage: _Lineage) -> List[List[str]]:
     """Groups of at most MAX_GROUP similar items: pairs ranked by the difflib ratio of their
-    signatures (at least MIN_SIMILARITY) are added best first; a pair joins an existing group
-    only while it has room and holds no item the newcomer is a local copy or the original of,
+    signatures (at least MIN_SIMILARITY) are added best first. A pair is never formed of two
+    items the lineage keeps apart, or of two whose merge would reach beyond a local copy's
+    repositories; it joins an existing group only while it has room, holds no item the
+    newcomer is kept apart from, and the grown group would stay within those repositories too,
     and two groups are never joined. Best group first, ids sorted."""
+
+    def confined(members: List[items.Item]) -> bool:
+        return lineage.confined(members, *_spread(members))
+
     by_id = {i.id: i for i in pool}
     signatures = [_signature(i) for i in pool]
     matcher = SequenceMatcher(None)
@@ -212,7 +342,8 @@ def _cluster(pool: List[items.Item], related: Callable[[items.Item, items.Item],
                     or matcher.quick_ratio() < MIN_SIMILARITY):
                 continue
             ratio = matcher.ratio()
-            if ratio >= MIN_SIMILARITY:
+            if (ratio >= MIN_SIMILARITY and not lineage.apart(first, second)
+                    and confined([first, second])):
                 pairs.append((ratio, min(first.id, second.id), max(first.id, second.id)))
     pairs.sort(key=lambda p: (-p[0], p[1], p[2]))
     groups = []  # type: List[Set[str]]
@@ -224,8 +355,10 @@ def _cluster(pool: List[items.Item], related: Callable[[items.Item, items.Item],
         elif (a in member) != (b in member):
             new, old = (b, a) if a in member else (a, b)
             group = groups[member[old]]
-            if len(group) < MAX_GROUP and not any(_copies(by_id[new], by_id[m])
-                                                   for m in group):
+            members = [by_id[m] for m in sorted(group)]
+            if (len(group) < MAX_GROUP
+                    and not any(lineage.apart(by_id[new], m) for m in members)
+                    and confined(members + [by_id[new]])):
                 group.add(new)
                 member[new] = member[old]
     return [sorted(g) for g in groups]
@@ -240,9 +373,10 @@ def merge_groups(conn: sqlite3.Connection, cfg: Config) -> List[List[str]]:
 
     Within one kind, items sharing a requirement tag or both `user`-scoped are paired when the
     difflib ratio of their name and description (a rule's text) is at least 0.5; a group holds
-    at most MAX_GROUP items. `cfg` is the configuration the run uses; no setting changes this
-    check."""
-    return _cluster(_claudalyst_live(items.live(conn)), _related)
+    at most MAX_GROUP items, never two the lineage keeps apart, and never items whose merge
+    would reach beyond the repositories of a local copy they hold (`_Lineage`). `cfg` is the
+    configuration the run uses; no setting changes this check."""
+    return _cluster(_claudalyst_live(items.live(conn)), _related, _Lineage(conn))
 
 
 # ---------------------------------------------------------------- the run
@@ -270,7 +404,7 @@ def _queue_merges(conn: sqlite3.Connection, paths: StorePaths, cfg: Config, acco
     live = _claudalyst_live(pool)
     queued = 0
     by_id = {i.id: i for i in live}
-    for ids in _cluster(live, _related):
+    for ids in _cluster(live, _related, _Lineage(conn)):
         if not _judged(conn, [by_id[i] for i in ids]):
             queued += _queue(paths, lock, account, "", _group_key(ids), "similar", now, ids=ids)
     rules = [i for i in live if i.kind == "rule"]
@@ -336,6 +470,22 @@ class _Plan:
     user_scope: bool
     repos: List[str]
     requirements: List[str]
+    shown: List[str]  # every id the prompt showed: see `_leaks`
+
+
+def _leaks(lineage: _Lineage, group: List[items.Item], others: List[items.Item],
+           patch: Optional[Tuple[str, str]], repos: Iterable[str], user_scope: bool) -> bool:
+    """True when a merge of `group` (the kept and absorbed items), answered from a prompt that
+    also showed `others`, could carry a local copy's wording beyond the repositories the copy
+    lives in. The result must stay within those of each copy the group holds (`confined`). A
+    patch is refused when one of `others` holds a local copy: the new text is free-form and may
+    copy it, and nothing would record where it came from, so a later merge could carry it
+    anywhere; a copy's wording enters another item only when that item absorbs it, which the
+    merge records. A `user`-scoped result, which reaches every repository, is refused when any
+    item shown holds one, so a prompt that showed a local copy never leads to a promotion."""
+    if patch is not None and lineage.limited(others):
+        return True
+    return not lineage.confined(group + others if user_scope else group, repos, user_scope)
 
 
 def _revisions(group: List[items.Item]) -> str:
@@ -348,17 +498,32 @@ def _judged(conn: sqlite3.Connection, group: List[items.Item]) -> bool:
     return db.meta_get(conn, key) == _revisions(group)
 
 
+def _clustered(pool: List[items.Item], related: Callable[[items.Item, items.Item], bool],
+               lineage: _Lineage) -> List[List[items.Item]]:
+    by_id = {i.id: i for i in pool}
+    return [[by_id[i] for i in ids] for ids in _cluster(pool, related, lineage)]
+
+
 def _candidates(conn: sqlite3.Connection, key: str, payload: Dict[str, Any]
                 ) -> Optional[List[List[items.Item]]]:
     """The groups a merge job may ask about, best first, each of at most MAX_GROUP live
-    Claudalyst items; None when the key names no merge job."""
+    Claudalyst items; None when the key names no merge job.
+
+    A `group:` job asks about the items it names, unless they have since spread beyond the
+    repositories of a local copy one of them holds (a share, or a merge, recorded after the
+    job was queued): they are then grouped again (`_cluster`), so a prompt never shows a local
+    copy's wording next to an item that reaches outside the copy's repositories."""
     prefix, _, rest = key.partition(":")
     if prefix == "group":
         ids = payload.get("ids")
         wanted = [i for i in dict.fromkeys(ids) if isinstance(i, str) and _ID_SHAPE.match(i)] \
             if isinstance(ids, list) else []
         found = [items.get(conn, i) for i in wanted[:MAX_GROUP]]
-        return [_claudalyst_live([i for i in found if i is not None])]
+        group = _claudalyst_live([i for i in found if i is not None])
+        lineage = _Lineage(conn)
+        if lineage.confined(group, *_spread(group)):
+            return [group]
+        return _clustered(group, _related, lineage)
     scope = payload.get("scope", rest)
     if prefix not in ("rules", "skills") or not isinstance(scope, str) \
             or not scope or len(scope) > _KEY_SCOPE_LIMIT:
@@ -367,9 +532,7 @@ def _candidates(conn: sqlite3.Connection, key: str, payload: Dict[str, Any]
     pool = _claudalyst_live(items.in_scope(conn, "" if scope == "user" else scope, kind))
     if prefix == "rules" and scope != "user":
         pool = [i for i in pool if not i.user_scope]
-    by_id = {i.id: i for i in pool}
-    return [[by_id[i] for i in ids]
-            for ids in _cluster(pool, lambda a, b: a.tied_to == b.tied_to and not _copies(a, b))]
+    return _clustered(pool, lambda a, b: a.tied_to == b.tied_to, _Lineage(conn))
 
 
 def prepare_merge(conn: sqlite3.Connection, job: Job) -> Tuple[List[items.Item], str]:
@@ -458,7 +621,7 @@ def _final_key(keep: items.Item, patch: Optional[Tuple[str, str]]) -> str:
 
 
 def _plan(entry: Dict[str, Any], shown: Dict[str, items.Item], used: Set[str],
-          deps: "Deps") -> Tuple[Optional[_Plan], str]:
+          deps: "Deps", lineage: _Lineage) -> Tuple[Optional[_Plan], str]:
     """The checked plan for one merge of the answer, or (None, reason code)."""
     keep_id, absorb_ids = entry["keep"], entry["absorb"]
     ids = [keep_id] + absorb_ids
@@ -474,7 +637,7 @@ def _plan(entry: Dict[str, Any], shown: Dict[str, items.Item], used: Set[str],
     group = [keep] + absorb
     if len({i.kind for i in group}) != 1:
         return None, "mixed-kinds"
-    if any(_copies(a, b) for a in group for b in group):
+    if lineage.kept_apart(group):
         return None, "copy-pair"  # a job queued before groups kept copies apart
     if keep.kind == "skill" and any(keep.files.get(name) != content
                                     for i in absorb for name, content in i.files.items()):
@@ -482,18 +645,21 @@ def _plan(entry: Dict[str, Any], shown: Dict[str, items.Item], used: Set[str],
     old, new = entry["old"], entry["new"]
     if (old is None) != (new is None) or (old is not None and not old):
         return None, "bad-patch"
+    patch = (old, new) if old is not None and new is not None else None
     repos = sorted({r for i in group for r in i.repos})
     promote = entry["about"] == "user" and _may_promote(group)
     user_scope = promote or any(i.user_scope for i in group)
     if user_scope and not keep.user_scope and not promote:
         return None, "scope-widened"  # user scope only through a promotion that passes
+    others = [i for i in shown.values() if i.id not in ids]
+    if _leaks(lineage, group, others, patch, repos, user_scope):
+        return None, "fork-scope"  # a local copy's wording stays where the copy lives
     conn = deps.conn
     everywhere = _destinations(conn, repos, user_scope)
     hidden = _tombstoned_in(conn, keep.id, everywhere)
     if hidden & set(repos) or any(_tombstoned_in(conn, i.id, everywhere) - hidden
                                   for i in absorb if user_scope):
         return None, "tombstoned-scope"
-    patch = (old, new) if old is not None and new is not None else None
     if patch is not None:
         if not _covers(keep, absorb):
             return None, "shared-keep"
@@ -515,7 +681,7 @@ def _plan(entry: Dict[str, Any], shown: Dict[str, items.Item], used: Set[str],
     if problem:
         return None, problem
     requirements = [r for r in keep.requirements if all(r in i.requirements for i in absorb)]
-    return _Plan(keep, absorb, patch, user_scope, repos, requirements), ""
+    return _Plan(keep, absorb, patch, user_scope, repos, requirements, list(shown)), ""
 
 
 def _patched(keep: items.Item, patch: Tuple[str, str]) -> Dict[str, Any]:
@@ -558,6 +724,23 @@ def _apply(deps: "Deps", plans: List[_Plan]) -> List[Tuple[items.Item, items.Ite
                 if current is None or current.revision != was.revision:
                     raise Stale("absorbed item changed: %s" % was.id)
                 fresh.append(current)
+            # A merge recorded since the plan can leave every revision as it was (its kept
+            # item already listed the repositories, and nothing was patched), so the lineage
+            # is read again here, and so is each item the prompt showed: one that is neither
+            # kept nor absorbed has no revision compared.
+            lineage = _Lineage(conn)
+            if lineage.kept_apart([keep] + fresh):
+                raise Stale("a merge since the plan keeps these items apart: %s" % keep.id)
+            others = []  # type: List[items.Item]
+            if plan.patch is not None or plan.user_scope:
+                ids = {keep.id} | {i.id for i in fresh}
+                found = [items.get(conn, i) for i in plan.shown if i not in ids]
+                others = [i for i in found if i is not None]
+                if len(others) != len(found):
+                    raise Stale("an item the prompt showed is gone: %s" % keep.id)
+            if _leaks(lineage, [keep] + fresh, others, plan.patch, plan.repos, plan.user_scope):
+                raise Stale("the merged item could take a local copy's wording out of its "
+                            "repositories: %s" % keep.id)
             reach = _destinations(conn, plan.repos, plan.user_scope)
             key = _final_key(keep, plan.patch)
             if any(items.is_tombstoned(conn, keep.kind, key, r) for r in sorted(reach)):
@@ -747,15 +930,20 @@ def process_merge(job: Job, deps: "Deps") -> None:
     shown = {i.id: i for i in group}
     used = set()  # type: Set[str]
     plans = []  # type: List[_Plan]
+    lineage = _Lineage(deps.conn)
     for index, entry in enumerate(answer["merges"]):
-        plan, reason = _plan(entry, shown, used, deps)
+        plan, reason = _plan(entry, shown, used, deps, lineage)
         if plan is None:
             log(deps.paths, "merge-dropped", job=job.id, index=index, reason=reason)
             continue
         used.update([plan.keep.id] + [i.id for i in plan.absorb])
         plans.append(plan)
-    applied = _apply(deps, plans) if plans else []
-    db.meta_set(deps.conn, JUDGED_PREFIX + _group_key([i.id for i in group]), _revisions(group))
+    # The merges, the judgment and this job's applied mark (`db.mark_job_applied`) commit as one.
+    with db.transaction(deps.conn):
+        applied = _apply(deps, plans) if plans else []
+        db.meta_set(deps.conn, JUDGED_PREFIX + _group_key([i.id for i in group]),
+                    _revisions(group))
+        db.mark_job_applied(deps.conn, job.id)
     items.do_files(deps.conn, deps.paths, [after.id for _, after in applied])
     log(deps.paths, "merge-finished", job=job.id, merged=len(plans),
         absorbed=sum(len(p.absorb) for p in plans))

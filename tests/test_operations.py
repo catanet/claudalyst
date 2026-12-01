@@ -74,6 +74,19 @@ class ParseJsonAnswerTests(unittest.TestCase):
                 with self.assertRaises(SchemaError):
                     parse_json_answer(text)
 
+    def test_nesting_is_limited_by_depth_not_by_the_interpreter(self):
+        limit = schemas.MAX_JSON_DEPTH
+        at_limit = "[" * limit + "]" * limit
+        schemas.strict_loads(at_limit)  # at the limit: accepted
+        with self.assertRaises(SchemaError):
+            schemas.strict_loads("[" * (limit + 1) + "]" * (limit + 1))
+        with self.assertRaises(SchemaError):
+            schemas.strict_loads('{"a":' * (limit + 1) + "1" + "}" * (limit + 1))
+        brackets_in_a_string = '{"text": "%s"}' % ("[" * (limit * 4))
+        self.assertEqual(schemas.strict_loads(brackets_in_a_string)["text"], "[" * (limit * 4))
+        escaped_quote = '{"text": "a\\"[[[[", "n": 1}'
+        self.assertEqual(schemas.strict_loads(escaped_quote)["n"], 1)
+
     def test_huge_integer_and_oversized_text_raise_schema_error(self):
         with self.assertRaises(SchemaError):
             parse_json_answer("[" + "9" * 100000 + "]")

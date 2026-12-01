@@ -236,6 +236,24 @@ class ApplyTest(ApplyCase):
         new_id = [a.item_id for a in res if a.action == "created"][0]
         self.assertEqual(got(self.conn, old.id).replaced_by, new_id)
 
+    def test_a_retire_whose_replacement_the_same_answer_retires_is_ignored(self):
+        twin = "Run the full suite before pushing, to be safe."
+        for retirer, literal in ((0, False), (1, False), (0, True), (1, True)):
+            with self.subTest(retirer=retirer, literal=literal):
+                old, other = self.existing(), self.existing(text=twin)
+                ops = [self.create(candidate=retirer, text=twin),  # states `other` again
+                       RetireRule(candidate=retirer, id=old.id,
+                                  replaced_by=other.id if literal else "candidate:%d" % retirer),
+                       RetireRule(candidate=1 - retirer, id=other.id)]
+                res = apply.apply_operations(self.another(), ops, [])
+                self.assertIn(("retire_rule", old.id, "ignored"),
+                              [(a.op, a.item_id, a.action) for a in res])
+                after = got(self.conn, old.id)
+                self.assertEqual((after.status, after.replaced_by, after.contradictions),
+                                 ("confirmed", None, 0))
+                self.assertEqual(got(self.conn, other.id).status, "archived")
+                items.set_status(self.conn, old.id, "archived")
+
     def test_retire_already_archived_is_noop(self):
         old = self.existing(status="archived")
         before = got(self.conn, old.id)

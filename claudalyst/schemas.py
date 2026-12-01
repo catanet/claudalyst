@@ -263,18 +263,50 @@ def _no_duplicates(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
     return result
 
 
+MAX_JSON_DEPTH = 64  # nesting of arrays and objects any accepted text may reach
+
+
+def _too_deep(text: str, limit: int = MAX_JSON_DEPTH) -> bool:
+    """Whether arrays and objects in `text` nest deeper than `limit`, ignoring string contents.
+
+    Decided by one pass over the text before parsing, so the limit never depends on the
+    interpreter's recursion limit or stack size.
+    """
+    depth = 0
+    in_string = escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
+
+
 def strict_loads(text: str, max_number_chars: int = MAX_NUMBER_CHARS,
                  max_chars: int = MAX_ANSWER_CHARS) -> Any:
     """Parse text that is exactly one JSON value; the loader for every model-produced text.
 
-    Rejects non-text, text over MAX_ANSWER_CHARS, duplicate keys, NaN and the infinities, number
-    literals over `max_number_chars` characters (checked before conversion), and nesting the
-    decoder cannot hold. Never raises anything but SchemaError.
+    Rejects non-text, text over MAX_ANSWER_CHARS, nesting deeper than MAX_JSON_DEPTH, duplicate
+    keys, NaN and the infinities, and number literals over `max_number_chars` characters
+    (checked before conversion). Never raises anything but SchemaError.
     """
     if not isinstance(text, str):
         raise SchemaError("answer is not text")
     if len(text) > max_chars:
         raise SchemaError("answer is too long")
+    if _too_deep(text):
+        raise SchemaError("answer is nested too deeply")
 
     def parse_int(literal: str) -> int:
         if len(literal) > max_number_chars:

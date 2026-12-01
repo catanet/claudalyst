@@ -1,10 +1,12 @@
+import errno
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from claudalyst.config import (CHOICES, LIMIT_RANGE, RANGES, Config, Limits, disabled,
-                               load_config)
+                               load_config, read_config)
 from claudalyst.schemas import MAX_CANDIDATES
 from tests.helpers import temp_env
 
@@ -32,6 +34,21 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual(self._load("[" * 100000), Config())  # nests past the parser
         got = self._load(json.dumps({"hourly_job_budget": "x"}))
         self.assertEqual(got.hourly_job_budget, Config().hourly_job_budget)
+
+    def test_a_failed_read_is_not_the_default_configuration(self):
+        f = self._config_file()
+        self.assertEqual(read_config(f), Config())  # no file: the defaults are the choice
+        f.write_text(json.dumps({"git_exclude": "off"}), encoding="utf-8")
+        with mock.patch("builtins.open", side_effect=OSError(errno.EIO, "I/O error")):
+            self.assertIsNone(read_config(f))
+            self.assertEqual(load_config(f), Config())
+        self.assertEqual(read_config(f), load_config(f))
+
+    def test_a_file_that_does_not_parse_gives_the_defaults(self):
+        f = self._config_file()
+        for text in ("{not json", "[1, 2]", "\ufeff{}"):
+            f.write_text(text, encoding="utf-8")
+            self.assertEqual((read_config(f), load_config(f)), (Config(), Config()))
 
     def test_config_overrides_apply(self):
         got = self._load(json.dumps({"hourly_job_budget": 3, "limits": {"reply": 50}}))

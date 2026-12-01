@@ -89,7 +89,7 @@ from .log import log
 from .operations import (Candidate, CreateRule, CreateSkill, Operation, PatchRule, PatchSkill,
                          RetireRule, Share, Skip, Unshare, parse_candidates, parse_write_answer)
 from .paths import StorePaths
-from .profile import readme_hash, readme_state, scan
+from .profile import readme_absent, readme_state, scan
 from .prompts import (ScreenInput, WriteInput, build_screen_prompt, build_write_prompt,
                       evidence_excerpt, user_line_numbers)
 from .runner import ModelRunner
@@ -391,10 +391,11 @@ class _Segment:
         return kept
 
     def _forget_purpose(self) -> None:
-        """Clear the stored purpose and README hash when the repository has no README now."""
+        """Clear the stored purpose and README hash when the repository has no README now;
+        a README that cannot be read right now leaves them as they are."""
         if self.row.purpose is None and not self.row.readme_hash:
             return
-        if readme_hash(Path(self.repo.root)) is not None:
+        if not readme_absent(Path(self.repo.root)):
             return
         conn = self.deps.conn
         self.row = dataclasses.replace(_repo_row(conn, self.repo), purpose=None, readme_hash=None)
@@ -693,7 +694,8 @@ class _Segment:
                          session_id=str(self.job.session_id), segment_ref=self.ref,
                          at=deps.clock(), candidates=kept,
                          user_lines=dict(self.condensed.user_lines), home=deps.home,
-                         max_skills=cfg.max_skills_per_repo, prefix=cfg.prefix), ops, skips)
+                         max_skills=cfg.max_skills_per_repo, prefix=cfg.prefix,
+                         job_id=self.job.id), ops, skips)
         changed = [a for a in applied if a.action != "ignored"]
         if changed:
             deps.materialize(self.repo)
@@ -775,9 +777,15 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     range. A working folder that now resolves to another repository (its path was reused) runs
     the same way against such a checkout.
 
-    A transcript whose complete size, measured when the job runs, is below the range's start
-    shrank: the ledger is reset to 0 and the job is skipped. A range that ends before its
-    start over a file that did not shrink holds nothing new and is skipped, the ledger untouched.
+    A transcript whose complete size, measured when the job runs, is below the range's start,
+    below the end of a range that does not end before its start, or below the ledger's
+    enqueued offset (read before that measurement, so a capture that measures a grown file
+    meanwhile never counts) shrank (a transcript only grows): the range's bytes may now be
+    others, typed while paused, as for a job queued before a pause during which a shorter file
+    replaced the transcript. The ledger is reset to 0, or past the bytes skipped while paused
+    or excluded that the shorter file still holds (`db.ledger_skipped_within`), and the job is
+    skipped. A range that ends before its start over a file that did not shrink holds nothing
+    new and is skipped, the ledger untouched.
 
     A job that is skipped because of the repository (it is paused since before the job was
     created, or excluded) commits the ledger to the end of its range, so a later resume does not
@@ -785,6 +793,12 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     nothing, later segments are not run, and the ledger is not committed. `RepoMismatch` is
     raised, with the ledger untouched, when the folder now resolves to another repository and no
     other recorded checkout of the job's repository does.
+
+    A segment's apply records in the same transaction that this job applied part of its work,
+    and a commit that ends the job (of its range, or of a skip because of the repository) that
+    it applied all of it (`db.mark_job_applied`). So the worker can tell a job that stopped
+    after all its work from one that stopped partway, and both from one whose range other work
+    covered.
     """
     if job.kind != "segment":
         raise ValueError("not a segment job")
@@ -802,9 +816,16 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     path = Path(job.transcript_path)
     if not path.is_file():
         raise FileNotFoundError("transcript missing")
+    # Read before the measurement: a capture marks only a size it measured, so for a file
+    # that only grew since, this offset is never above the size measured next.
+    enqueued = db.ledger_get(conn, session_id).enqueued_offset
     size = complete_size(path)  # measured now: the ledger is reset only for a file that shrank
-    if size < job.start_offset:
-        db.ledger_reset(conn, session_id, 0)  # the next capture queues the replacement from its start
+    # Below the range's end (its start, for a range that ends before it) or below what was
+    # queued, the file shrank.
+    bound = job.start_offset if job.end_offset is None else max(job.start_offset, job.end_offset)
+    if size < max(bound, enqueued):
+        # The next capture queues the replacement from its start, never a skipped stretch.
+        db.ledger_reset(conn, session_id, db.ledger_skipped_within(conn, session_id, size))
         return skipped("transcript-shrank")
     if job.end_offset is not None and job.end_offset < job.start_offset:
         return skipped("no-new-data")  # an inverted range over a file that did not shrink
@@ -812,8 +833,13 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     committed = db.ledger_get(conn, session_id).offset
     start = max(job.start_offset, committed) if committed < end else job.start_offset
 
+    def commit(offset: int, record_id: Optional[str]) -> None:
+        with db.transaction(conn):
+            db.ledger_commit(conn, session_id, offset, record_id)
+            db.mark_job_applied(conn, job.id)
+
     def skipped_and_committed(reason: str) -> List[SegmentResult]:
-        db.ledger_commit(conn, session_id, end, db.ledger_get(conn, session_id).record_id)
+        commit(end, db.ledger_get(conn, session_id).record_id)
         return skipped(reason)
 
     if not Path(job.cwd).is_dir():
@@ -847,5 +873,5 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     if any(r.reason == "already-applied" for r in results):
         deps.materialize(repo)  # an earlier attempt may have stopped before materializing
     record_id = parsed.last_record_id or db.ledger_get(conn, session_id).record_id
-    db.ledger_commit(conn, session_id, parsed.end_offset, record_id)
+    commit(parsed.end_offset, record_id)
     return results

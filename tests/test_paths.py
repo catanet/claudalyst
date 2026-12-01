@@ -2,7 +2,7 @@ import os
 import time
 import tempfile
 import unittest
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from unittest import mock
 
 from claudalyst import fsutil, paths
@@ -187,6 +187,21 @@ class AtomicWriteTests(unittest.TestCase):
                     fsutil.atomic_write_text(f, "new")
             self.assertEqual(f.read_text(encoding="utf-8"), "old")
             self.assertEqual([x.name for x in Path(d).iterdir()], ["a.txt"])
+
+
+class WindowsHomeTests(unittest.TestCase):
+    def test_a_drive_relative_rooted_home_is_not_qualified(self):
+        with mock.patch.object(paths.os, "name", "nt"):
+            self.assertFalse(paths._qualified("\\devhome"))
+            self.assertTrue(paths._qualified("C:\\Users\\demo"))
+            self.assertTrue(paths._qualified("\\\\host\\share\\demo"))
+
+    def test_a_rooted_value_is_skipped_for_the_next_qualified_one(self):
+        env = {"HOME": "\\devhome", "USERPROFILE": "C:\\Users\\demo"}
+        with mock.patch.object(paths.os, "name", "nt"), \
+                mock.patch.object(paths, "Path", PureWindowsPath), \
+                mock.patch.object(paths.os.path, "isabs", lambda v: v[:1] in ("\\", "C")):
+            self.assertEqual(str(home_from_env(env)), "C:\\Users\\demo")
 
 
 if __name__ == "__main__":

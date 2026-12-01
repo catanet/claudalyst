@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict
 from unittest import mock
 
-from claudalyst import apply, db, items, materialized, pipeline, prompts, transcript
+from claudalyst import apply, db, items, materialized, pipeline, profile, prompts, transcript
 from claudalyst.condense import condense
 from claudalyst.config import Config, Limits
 from claudalyst.identity import Repo, resolve_repo
@@ -617,6 +617,61 @@ class TranscriptStateTest(PipelineCase):
         self.assertIsNone(entry.record_id)
         self.assertEqual(self.runner.calls, [])
 
+    def test_a_shrunk_transcript_restarts_past_the_paused_bytes_it_still_holds(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        size = transcript.complete_size(path)
+        db.ledger_skip(self.conn, builder.session_id, size + 500)  # skipped while paused
+        job = self.job(builder, path, start=size + 500, end=size + 900)
+        results = pipeline.process_job(job, self.deps([]))
+        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "transcript-shrank")])
+        entry = db.ledger_get(self.conn, builder.session_id)
+        self.assertEqual((entry.offset, entry.enqueued_offset), (size, size))
+
+    def test_a_transcript_shorter_than_the_ranges_end_shrank_and_none_of_it_is_read(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)  # replaced while paused by a file shorter than the range
+        size = transcript.complete_size(path)
+        db.ledger_skip_shorter(self.conn, builder.session_id, size)  # as the resume found it
+        job = self.job(builder, path, start=0, end=size + 500)  # queued before the pause
+        results = pipeline.process_job(job, self.deps([]))
+        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "transcript-shrank")])
+        self.assertEqual(self.runner.calls, [])
+        entry = db.ledger_get(self.conn, builder.session_id)
+        self.assertEqual((entry.offset, entry.enqueued_offset), (size, size))
+
+    def test_a_transcript_shorter_than_what_was_queued_shrank_for_an_older_range(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)  # replaced while paused by a file shorter than the queue
+        size = transcript.complete_size(path)
+        db.ledger_mark_enqueued(self.conn, builder.session_id, size + 500)  # a later range
+        db.ledger_skip_shorter(self.conn, builder.session_id, size)  # as the resume found it
+        job = self.job(builder, path, start=0, end=size)  # queued first, fits the shorter file
+        results = pipeline.process_job(job, self.deps([]))
+        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "transcript-shrank")])
+        self.assertEqual(self.runner.calls, [])
+        entry = db.ledger_get(self.conn, builder.session_id)
+        self.assertEqual((entry.offset, entry.enqueued_offset), (size, size))
+
+    def test_a_capture_that_measures_a_grown_transcript_meanwhile_is_no_shrink(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        size = transcript.complete_size(path)
+        db.ledger_mark_enqueued(self.conn, builder.session_id, size)
+
+        def capture_meanwhile(measured_path):
+            measured = transcript.complete_size(measured_path)
+            with open(str(measured_path), "ab") as handle:
+                handle.write(b'{"type":"summary"}\n')
+            db.ledger_mark_enqueued(self.conn, builder.session_id,
+                                    transcript.complete_size(measured_path))
+            return measured
+
+        with mock.patch.object(pipeline, "complete_size", side_effect=capture_meanwhile):
+            results = pipeline.process_job(self.job(builder, path), self.deps([screen_answer()]))
+        self.assertNotIn("transcript-shrank", [r.reason for r in results])
+        self.assertEqual(self.ledger_offset(builder), size)
+
     def test_an_inverted_range_over_a_file_that_is_not_shorter_changes_nothing(self):
         builder, _ = control_correction(str(self.proj))
         path = self.session(builder)
@@ -1163,6 +1218,20 @@ class ReadmeTest(PipelineCase):
         row = self.repo_row()
         self.assertEqual((row.purpose, row.readme_hash), (None, None))
         self.assertNotIn("PurposeMarker", self.run_once(None, "s-3"))
+
+    def test_the_purpose_stays_when_the_readme_cannot_be_read_right_now(self):
+        readme = self.proj / "README.md"
+        readme.write_text("# Proj\nPurposeMarker for date helpers.\n", encoding="utf-8")
+        self.run_once("PurposeMarker for date helpers.", "s-1")
+        before = self.repo_row()
+        self.assertIsNotNone(before.readme_hash)
+        builder = SessionBuilder(str(self.proj))
+        builder.user("hello there, just checking in on the project")
+        builder.say("Hello.")
+        with mock.patch("claudalyst.profile._fetch", return_value=(None, profile.FAILED)):
+            pipeline.process_job(self.job(builder, self.session(builder)), self.deps([]))
+        row = self.repo_row()
+        self.assertEqual((row.purpose, row.readme_hash), (before.purpose, before.readme_hash))
 
 
 SKILL_NAME = "release-a-package"

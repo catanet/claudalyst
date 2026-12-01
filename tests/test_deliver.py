@@ -150,6 +150,23 @@ class ChoicesTest(DeliverCase):
                          [("local", "propose")])
 
 
+class SavedPrefixTest(DeliverCase):
+    def test_the_prefix_saved_applies_when_the_caller_fell_back_to_the_defaults(self):
+        self.env.paths.config.write_text(json.dumps({"prefix": "my-"}), encoding="utf-8")
+        item = self.skill("x")
+        skills = self.root / ".claude" / "skills"
+        for _ in range(2):  # the second run keeps what the first delivered
+            report = deliver.deliver_safely(self.conn, self.env.paths, self.repo, Config(),
+                                            self.env.home, "default", "os:linux", "hook")
+            self.assertIsNotNone(report)
+            self.assertEqual(sorted(p.name for p in skills.iterdir()), ["my-x"])
+        self.assertIsNotNone(items.get(self.conn, item.id))
+        exclude = Path(self.repo.common_dir or "") / "info" / "exclude"
+        text = exclude.read_text(encoding="utf-8")
+        self.assertIn("/.claude/skills/my-*/", text)
+        self.assertNotIn("learned-", text)
+
+
 class IndexTest(DeliverCase):
     def test_a_skill_blocked_by_a_conflict_is_indexed_and_a_written_one_is_not(self):
         blocked, written = self.skill("x"), self.skill("y")
@@ -238,6 +255,54 @@ class NotLearningTest(DeliverCase):
         edited = self.skill_md("x").read_text(encoding="utf-8").replace("Do x.", "Do x well.")
         self.skill_md("x").write_text(edited, encoding="utf-8")
         return edited
+
+    def safely(self) -> Any:
+        """A session start's delivery: the caller loaded the defaults and allows learning."""
+        return deliver.deliver_safely(self.conn, self.env.paths, self.repo, CFG, self.env.home,
+                                      "default", "os:linux", "hook", learning=True)
+
+    def save(self, text: str) -> None:
+        self.env.paths.config.write_text(text, encoding="utf-8")
+
+    def test_an_exclusion_read_at_delivery_stops_learning_the_caller_allowed(self):
+        self.save(json.dumps({"exclude_globs": [self.repo.root]}))
+        self.edit_x()
+        report = self.safely()
+        self.assertEqual(report.imported if report else None, [])
+        stored = items.get(self.conn, self.x.id)
+        self.assertEqual(stored.version if stored else None, self.x.version)
+
+    def test_settings_that_cannot_be_read_again_deliver_nothing_until_they_can(self):
+        self.save(json.dumps({"edits_confirm": "propose", "git_exclude": "off"}))
+        exclude = Path(self.repo.common_dir or "") / "info" / "exclude"
+        exclude.write_text("", encoding="utf-8")  # a guessed "on" would add the line again
+        edited = self.edit_x()
+        self.skill("z")
+
+        def proposals() -> int:
+            return self.conn.execute("SELECT count(*) FROM proposals").fetchone()[0]
+
+        with mock.patch("claudalyst.config.open", create=True,
+                        side_effect=OSError(errno.EIO, "Input/output error")):
+            self.assertIsNone(self.safely())
+        record = json.loads((self.env.paths.logs / "claudalyst.log")
+                            .read_text(encoding="utf-8").splitlines()[-1])
+        self.assertEqual((record["event"], record["reason"]),
+                         ("delivery-failed", "config-unreadable"))
+        stored = items.get(self.conn, self.x.id)
+        self.assertEqual(stored.version if stored else None, self.x.version)
+        self.assertFalse(self.skill_md("z").exists())
+        self.assertEqual((proposals(), exclude.read_text(encoding="utf-8")), (0, ""))
+        report = self.safely()  # readable again: delivered under the saved choices
+        self.assertTrue(report is not None and self.skill_md("z").exists())
+        self.assertEqual(self.skill_md("x").read_text(encoding="utf-8"), edited)
+        self.assertEqual((proposals(), exclude.read_text(encoding="utf-8")), (1, ""))
+
+    def test_a_settings_file_that_does_not_parse_delivers_under_the_defaults(self):
+        self.save("{not json")
+        self.edit_x()
+        report = self.safely()
+        self.assertEqual(report.imported if report else None, [CFG.prefix + "x"])
 
     def check_nothing_learned(self, cfg: Config) -> None:
         edited = self.edit_x()

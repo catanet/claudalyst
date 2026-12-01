@@ -13,7 +13,7 @@ The person asks what was learned, wants to change it, save the current work as a
 
 Run every command as `sh "<base directory>/../../hooks/launch.sh" <command>`. `<base directory>` is shown as "Base directory for this skill" when the skill loads. If it is missing, stop and tell the person; never guess. Default: `review`.
 
-- `review [--page N]`: prints what changed since the last review, then proposed edits (`--page 2`: older ones). Show it as printed, then offer to confirm, remove or correct. The last line is a receipt.
+- `review [--page N]`: prints what changed since the last review, then proposed edits (`--page 2`: older ones). Show it as printed, then offer to confirm, remove or correct.
 - `confirm --all --receipt R` or `confirm ID...`: confirms items; `R` is the agreed review's receipt.
 - `remove ID...` or `forget ID...`: removes and remembers items. `--repo R` limits it to one repository.
 - `restore ID...`: brings a removed item back.
@@ -22,25 +22,25 @@ Run every command as `sh "<base directory>/../../hooks/launch.sh" <command>`. `<
 - `capture [--session ID] [--hint "TEXT"]`: queues the current session's recent part, with a note. Always pass `--session ${CLAUDE_SESSION_ID}`. If it does not show as an id, stop and tell the person.
 - `status`: prints counts, runs, failures.
 - `pause` and `resume`: stop or restart learning for the current folder.
-- `backfill [--days N] [--session ID]`: queues older sessions of this repository.
-- `config` prints the settings; `config set KEY VALUE` changes one. To set up, ask the person each question below, then run `config set` for every answer, defaults included.
+- `backfill [--days N] [--session ID]`: queues older sessions of this repository. In a session, pass `--session ${CLAUDE_SESSION_ID}` so the account is known.
+- `config` prints the settings; `config set KEY VALUE` changes one. To set up, ask each question below, then run `config set` for every answer.
   - `shared_edits` `local` or `global`: an edit to a shared skill stays a copy here, or changes it everywhere.
   - `edits_confirm` `yes`, `no` or `propose`: a folder edit is imported confirmed, imported unconfirmed, or held for `accept`.
   - `personal_rules` `hold` or `immediate`: whether a rule for everywhere waits for confirmation.
   - `git_exclude` `on` or `off`: whether skill folders go in the git exclude file.
 
-Use ids exactly as printed.
+Use ids as printed.
 
 ## Pitfalls
 
-- A line `claudalyst: <code>` means the command was refused. Tell the person the code; stop.
+- A line `claudalyst: <code>` means the command was refused. Tell the person the code; stop, unless noted.
 - `session-unknown` means the session is not recorded for this repository under this shell's account, as when `CLAUDE_CONFIG_DIR` is unset but Claude Code keeps its folder elsewhere. The hook captures it anyway.
-- `save` refused as `conflict` or `stale` means the item changed after `edit`: run `edit` again and redo the correction.
+- `save` refused as `conflict` or `stale` is recoverable: the item changed after `edit`: run `edit` again and redo the correction.
 - Never edit learned folders by hand; use `edit`.
 - Never run `purge` or any removal unless the person explicitly asks.
 - Confirm only what the person agreed to.
 
 ## Verification
 
-- Exit code 0 means done. Each change prints one line, such as `confirmed` or `set`.
+- Exit code 0 means done.
 - Run `review`, `status` or `config` to see the result.

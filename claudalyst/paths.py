@@ -1,5 +1,6 @@
 """Store location and layout."""
 
+import ntpath
 import os
 import sys
 import time
@@ -38,16 +39,38 @@ def _account_home() -> Optional[str]:
         return None
 
 
+def _qualified(value: str) -> bool:
+    """False for a rooted path with no drive (`\\devhome`) where Windows paths are in use, since
+    that names a different folder on each drive."""
+    if os.name != "nt":
+        return True
+    return bool(ntpath.splitdrive(value)[0])
+
+
 def home_from_env(env: Mapping[str, str]) -> Optional[Path]:
     """The home folder: `HOME` or `USERPROFILE` when absolute, else the one the system records
     for this user; None when no absolute one is known. A relative value is never resolved
     against the working folder, which would name a different store in every folder."""
     for key in ("HOME", "USERPROFILE"):
         value = env.get(key)
-        if value and os.path.isabs(value):
+        if value and os.path.isabs(value) and _qualified(value):
             return Path(value)
     found = _account_home()
     return Path(found) if found and os.path.isabs(found) else None
+
+
+def known_homes(env: Mapping[str, str]) -> List[str]:
+    """Every home folder this process can know: the `home_from_env` one, each absolute
+    qualified `HOME` and `USERPROFILE`, and the one the system records for this user. A
+    path under any of them names this user, so the log scrubs them all."""
+    found = home_from_env(env)
+    candidates = [str(found) if found is not None else None,
+                  env.get("HOME"), env.get("USERPROFILE"), _account_home()]
+    homes = []  # type: List[str]
+    for value in candidates:
+        if value and os.path.isabs(value) and _qualified(value) and value not in homes:
+            homes.append(value)
+    return homes
 
 
 def store_root(env: Mapping[str, str], platform: str, home: Path) -> Path:

@@ -12,13 +12,14 @@ It relies on the `worker-finished` log line the worker writes when it exits.
 ## Steps
 
 1. Interactive: start a session with this repository as the plugin (`claude --plugin-dir <this repository>`). Give the worker real model time that outlasts the session: use turns that contain a clear correction (a segment the gate will not skip), or run `capture` and `backfill` over several sessions so several jobs are queued before you exit. Exit, and note the time the session process exited.
-2. Print mode: run one print-mode session (`claude -p` with a prompt that contains a clear correction, and `--plugin-dir <this repository>`) and note the time it returned.
+2. Print mode: run print-mode sessions (the `-p` flag, with `--plugin-dir <this repository>`) that the gate will not skip. A single prompt yields one human turn, so under the default `min_user_turns` of 3 it is skipped as `too-small` unless the segment holds an error or a skill load. Resume the same session for enough typed turns to reach `min_user_turns`, or make the run hit a tool error or load a skill. Note the time the last one returned.
 3. After each, wait for the worker to finish, then read `$CLAUDALYST_HOME/logs/claudalyst.log`.
 
 ## Expected
 
 - A `worker-finished` line is logged for each run.
-- The worker-finished line that follows the exit has a `jobs` field of at least 1 (the worker did real work, rather than finding an empty queue at once; the log has no start line, so `jobs` is the field that ties the line to the queued work) and a `ts` later than the time the session process exited, in both cases. A worker that finishes before the exit proves nothing; repeat with more queued work.
+- The worker-finished line that follows the exit has a `jobs` field of at least 1 (the worker did real work, rather than finding an empty queue at once; the log has no start line, so `jobs` is the field that ties the line to the queued work) and a `ts` later than the time the session process exited, in both cases. A worker that finishes before the exit proves nothing; repeat with more queued work. A skipped job is counted in `jobs` too, so `jobs` alone does not show model work.
+- For the print-mode run, the log has no `segment-skipped` line for its segment. A `segment-skipped` line with reason `too-small` means the gate skipped it and the run proves nothing; redo it with a segment that passes the gate.
 - The hook returned within its time budget and printed nothing but session-start context.
 - No orphaned worker is left running once `worker-finished` appears.
 

@@ -3,6 +3,7 @@ import errno
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import unittest
 from contextlib import contextmanager
@@ -253,15 +254,15 @@ class MaterializeTest(SyncCase):
                 self.assertEqual(sorted(json.loads(row[5])), ["SKILL.md", "notes/guide.md"])
 
     def test_a_dropped_folder_in_the_way_of_a_new_file_is_replaced(self):
-        for interrupted in (False, True):
+        # interrupted before the new file is written, or while its emptied folders are removed
+        for name, interrupted in (("x", None), ("y", "write"), ("z", "rmdir")):
             with self.subTest(interrupted=interrupted):
-                name = "y" if interrupted else "x"
                 item = self.skill(name, files={"notes/deep/guide.md": "g", "notes/a.md": "a"})
                 self.run_sync()
                 item.files = {"notes": "n"}
                 items.put(self.conn, item)
-                if interrupted:
-                    with self.failing("write", when=lambda leaf: leaf == "notes"):
+                if interrupted is not None:
+                    with self.failing(interrupted, when=lambda leaf: leaf == "notes"):
                         self.assertEqual(self.run_sync().kinds(PREFIX + name), [sync.IO_ERROR])
                 report = self.run_sync()
                 self.assertEqual((report.written, report.conflicts), ([PREFIX + name], []))
@@ -279,6 +280,19 @@ class MaterializeTest(SyncCase):
         for _ in range(2):
             self.assertEqual(self.run_sync().kinds(PREFIX + "x"), [sync.FOREIGN_FILE])
             self.assertEqual(mine.read_text(encoding="utf-8"), "mine")
+
+    def test_an_empty_folder_the_user_made_where_a_new_file_goes_stays(self):
+        # with no recorded file there, or beside a recorded one
+        for name, before in (("x", {}), ("y", {"notes/guide.md": "g"})):
+            with self.subTest(before=before):
+                item = self.skill(name, files=before)
+                self.run_sync()
+                mine = self.folder(name) / "notes" / "keep" / "reports"
+                mine.mkdir(parents=True)
+                item.files = {"notes": "n"}
+                items.put(self.conn, item)
+                self.assertEqual(self.run_sync().kinds(PREFIX + name), [sync.FOREIGN_FILE])
+                self.assertTrue(mine.is_dir())
 
     def test_a_changed_file_in_a_dropped_folder_in_the_way_of_a_new_file_stays(self):
         item = self.skill("x", files={"notes/guide.md": "g"})
@@ -1616,6 +1630,65 @@ class RemoveAllTest(SyncCase):
         self.assertEqual(report.kinds(PREFIX + "x"), [sync.IO_ERROR])
         self.assertEqual(self.remove_all().removed, [PREFIX + "x"])
 
+    def test_a_recorded_folder_whose_id_line_was_removed_is_kept_and_reported(self):
+        self.skill("x")
+        self.run_sync()
+        skill_md = self.folder("x") / "SKILL.md"
+        skill_md.write_text("---\nname: %sx\ndescription: Mine.\n---\nMine.\n" % PREFIX,
+                            encoding="utf-8")
+        report = self.remove_all()
+        self.assertEqual((report.removed, report.kinds(PREFIX + "x")), ([], [sync.NO_ID]))
+        self.assertTrue(skill_md.exists())
+
+    def test_a_recorded_folder_the_user_emptied_is_removed(self):
+        self.skill("x")
+        self.run_sync()
+        for entry in self.folder("x").iterdir():
+            entry.unlink()  # SKILL.md included
+        report = self.remove_all()
+        self.assertEqual((report.removed, report.conflicts), ([PREFIX + "x"], []))
+        self.assertFalse(self.folder("x").exists())
+        self.assertEqual(self.all_rows(), [])
+
+    def test_a_kept_folder_is_recorded_in_the_transaction_that_drops_its_row(self):
+        self.skill("x")
+        self.run_sync()
+        (self.folder("x") / "mine.md").write_text("mine", encoding="utf-8")
+
+        def failing(name: str) -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        with self.assertRaises(sqlite3.Error):
+            sync.remove_all_learned(self.conn, self.env.paths, self.repo, self.home,
+                                    self.user_skills, failing)
+        self.assertTrue(self.all_rows())  # the record failed, so the row stays
+        named = []  # type: list
+        report = sync.remove_all_learned(self.conn, self.env.paths, self.repo, self.home,
+                                         self.user_skills, named.append)
+        self.assertEqual((report.kinds(PREFIX + "x"), named),
+                         ([sync.USER_FILES_KEPT], [PREFIX + "x"]))
+        self.assertEqual(self.all_rows(), [])
+
+    def test_a_removal_a_purge_left_is_recorded_when_a_sync_keeps_its_folder(self):
+        skills = sync.skills_dir_for(self.repo, self.home, self.user_skills)
+        assert skills is not None
+        for started in (False, True):
+            with self.subTest(started=started):
+                self.skill("x")
+                self.run_sync()
+                rows = materialized.Rows(self.conn, self.repo.id, self.repo.root)
+                rows.start_removal(rows.by_state[materialized.DONE][PREFIX + "x"])
+                (self.folder("x") / "SKILL.md").unlink()  # the purge stopped mid-removal
+                (self.folder("x") / "mine.md").write_text("mine", encoding="utf-8")
+                if started:
+                    db.meta_set(self.conn, sync.PURGE_STARTED, "1")
+                report = self.run_sync()
+                self.assertIn(sync.USER_FILES_KEPT, report.kinds(PREFIX + "x"))
+                self.assertEqual(sync.purge_kept(self.conn),
+                                 [skills / (PREFIX + "x")] if started else [])
+                (self.folder("x") / "mine.md").unlink()
+                self.folder("x").rmdir()
+
     def test_a_repository_that_is_gone_is_nothing_to_do(self):
         self.skill("x")
         self.run_sync()
@@ -1750,6 +1823,66 @@ class NotLearningTest(SyncCase):
         self.assertEqual((report.written, report.tombstoned), ([], []))
         self.assertFalse(self.folder("y").exists())
         self.assertEqual(len(items.in_scope(self.conn, self.repo.id, "skill")), 2)
+
+
+@needs_fd
+class TreeTest(unittest.TestCase):
+    def tree(self, base: Path, rel: str):
+        """sync._tree(base, rel) with (files, folders, the most folders open at once); fails
+        when a folder it opened is left open."""
+        live = set()  # type: set
+        peak = [0]
+        real_child, real_close = safedir.Dir.child, safedir.Dir.close
+
+        def child(folder: safedir.Dir, name: str) -> Optional[safedir.Dir]:
+            found = real_child(folder, name)
+            if found is not None:
+                live.add(found)
+                peak[0] = max(peak[0], len(live))
+            return found
+
+        def close(folder: safedir.Dir) -> None:
+            live.discard(folder)
+            real_close(folder)
+
+        with safedir.Dir.root(str(base)) as root, \
+                mock.patch.object(safedir.Dir, "child", child), \
+                mock.patch.object(safedir.Dir, "close", close):
+            files, folders = sync._tree(root, rel)
+        self.assertEqual(live, set())
+        return files, folders, peak[0]
+
+    def test_a_wide_tree_holds_one_open_folder_per_level(self):
+        with temp_env() as env:
+            base = env.home / "skill"
+            names = ["d%d" % i for i in range(6)]
+            for name in names:
+                (base / "a" / name / "deep").mkdir(parents=True)
+                (base / "a" / name / "deep" / "f.md").write_text("x", encoding="utf-8")
+            files, folders, peak = self.tree(base, "a")
+            self.assertEqual(files, {"a/%s/deep/f.md" % n for n in names})
+            self.assertEqual(set(folders), {"a/" + n for n in names}
+                             | {"a/%s/deep" % n for n in names})
+            self.assertLessEqual(peak, 3)  # a, one of its folders, its deep: depth, not width
+
+    def test_a_deep_chain_is_cut_at_the_cap_and_reported_as_an_entry(self):
+        with temp_env() as env:
+            base = env.home / "skill"
+            chain = ["a"] + ["x"] * (sync._TREE_DEPTH + 3)
+            base.joinpath(*chain).mkdir(parents=True)
+            base.joinpath(*chain, "f.md").write_text("x", encoding="utf-8")
+            (base / "a" / "f.md").write_text("x", encoding="utf-8")
+            files, folders, peak = self.tree(base, "a")
+            cut = "/".join(chain[:sync._TREE_DEPTH + 1])
+            self.assertEqual(files, {cut, "a/f.md"})
+            self.assertEqual(set(folders), {"/".join(chain[:n])
+                                            for n in range(2, sync._TREE_DEPTH + 1)})
+            self.assertLessEqual(peak, sync._TREE_DEPTH)  # bounded by the cap, not the chain
+            owned = materialized.Row("id", "skill", sha("s"), 1, {"a/f.md": sha("x")}, "done")
+            with safedir.Dir.root(str(base)) as root:
+                with self.assertRaises(sync._Skip) as caught:  # the chain is not this code's
+                    sync._under_the_way(root, owned, ["a/f.md"], {"a": b"y"})
+            self.assertEqual(caught.exception.kind, sync.FOREIGN_FILE)
 
 
 if __name__ == "__main__":

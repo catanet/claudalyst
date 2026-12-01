@@ -476,43 +476,142 @@ class PauseTest(MoreCase):
         self.assertEqual(self.run_cli("backfill")[0], 0)
         self.assertEqual([j["session_id"] for j in self.pending()], [old.session_id])
 
-    def test_a_transcript_resume_cannot_read_ends_the_pause_at_its_next_measurement(self):
+    def session_ranges(self, session_id: str) -> List[Tuple[int, int]]:
+        return sorted((j["start_offset"], j["end_offset"]) for j in self.pending()
+                      if j["session_id"] == session_id)
+
+    def seen_during_pause(self, builder: SessionBuilder, path: Path, repo_id: str) -> None:
+        with closing(self.te.conn()) as conn:
+            paused_at = float(db.meta_get(conn, cli.PAUSED_AT + repo_id) or "")
+            db.session_seen(conn, builder.session_id, str(path), repo_id, "default", paused_at)
+
+    def stat_denied(self, path: Path) -> Any:
+        """`os.stat` fails for `path` only."""
+        real = os.stat
+
+        def denied(where: Any, *args: Any, **kw: Any) -> Any:
+            if str(where) == str(path):
+                raise PermissionError()
+            return real(where, *args, **kw)
+
+        return mock.patch.object(cli.os, "stat", denied)
+
+    def test_a_record_unfinished_at_resume_is_paused_through_its_line_end(self):
+        long = b'{"pad": "' + b"x" * (2 * hook.RESUME_SCAN_BYTES) + b'", "type": '
+        cases = (b'{"type": "summary"}\n{"type": ',  # the last paused line unfinished
+                 long)  # no line finished during the pause, unfinished over several reads
+        for how in ("measured", "unreadable", "no stat"):
+            for n, paused in enumerate(cases):
+                with self.subTest(how=how, case=n):
+                    repo, repo_id = self.repo("p%d%s" % (n, how.replace(" ", "")))
+                    builder, path = self.known_session(repo, repo_id)
+                    self.cwd = str(repo)
+                    self.run_cli("pause")
+                    before = self.enqueued_offset(builder.session_id)
+                    with open(str(path), "ab") as handle:  # written during the pause
+                        handle.write(paused)
+                    with ExitStack() as stack:
+                        if how != "measured":
+                            stack.enter_context(mock.patch.object(
+                                cli, "complete_size", side_effect=PermissionError()))
+                        if how == "no stat":  # the next measurement stands in for the resume
+                            stack.enter_context(self.stat_denied(path))
+                        self.assertEqual(self.run_cli("resume")[0], 0)
+                    # Captured while the paused record is still unfinished: nothing is queued.
+                    self.assertEqual(self.run_cli("capture"), (1, "claudalyst: paused-period\n"))
+                    finished = path.stat().st_size + len(b'"summary"}\n')
+                    with open(str(path), "ab") as handle:  # its end, then a line, after resume
+                        handle.write(b'"summary"}\n{"type": "summary"}\n')
+                    self.assertEqual(self.run_cli("capture")[0], 0)
+                    self.assertEqual(self.session_ranges(builder.session_id),
+                                     [(0, before), (finished, complete_size(path))])
+
+    def test_a_transcript_resume_cannot_measure_ends_the_pause_at_its_next_measurement(self):
         repo, repo_id = self.repo()
         builder, path = self.known_session(repo, repo_id)
         self.cwd = str(repo)
         self.run_cli("pause")
         before = self.enqueued_offset(builder.session_id)
+        self.seen_during_pause(builder, path, repo_id)
         with open(str(path), "ab") as handle:  # written during the pause
             handle.write(b'{"type": "summary"}\n')
-        with mock.patch.object(cli, "complete_size", side_effect=PermissionError()):
+        with mock.patch.object(cli, "complete_size", side_effect=PermissionError()), \
+                self.stat_denied(path):
             self.assertEqual(self.run_cli("resume")[0], 0)
-        self.assertEqual(self.enqueued_offset(builder.session_id), before)
+        with open(str(path), "ab") as handle:  # not told apart from the pause: taken as paused
+            handle.write(b'{"type": "summary"}\n')
         self.assertEqual(self.run_cli("capture"), (1, "claudalyst: paused-period\n"))
         self.assertEqual(self.enqueued_offset(builder.session_id), complete_size(path))
-        resumed = complete_size(path)
-        with open(str(path), "ab") as handle:  # written after the resume
+        measured = complete_size(path)
+        with open(str(path), "ab") as handle:  # written after that measurement
             handle.write(b'{"type": "summary"}\n')
         self.assertEqual(self.run_cli("capture")[0], 0)
         self.assertEqual(sorted((j["start_offset"], j["end_offset"]) for j in self.pending()),
-                         [(0, before), (resumed, complete_size(path))])
+                         [(0, before), (measured, complete_size(path))])
+
+    def test_a_second_pause_is_not_learned_through_the_size_an_earlier_resume_saw(self):
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        self.run_cli("pause")
+        before = self.enqueued_offset(builder.session_id)
+        with open(str(path), "ab") as handle:  # written during the first pause
+            handle.write(b'{"type": "summary"}\n')
+        with mock.patch.object(cli, "complete_size", side_effect=PermissionError()):
+            self.assertEqual(self.run_cli("resume")[0], 0)
+        with mock.patch.object(hook, "complete_size", side_effect=PermissionError()):
+            self.assertEqual(self.run_cli("pause")[0], 0)  # unreadable still: nothing queued
+        with open(str(path), "ab") as handle:  # written during the second pause
+            handle.write(b'{"type": "summary"}\n' * 3)
+        with self.stat_denied(path):  # whether it changed during the pause is not known
+            self.assertEqual(self.run_cli("resume")[0], 0)
+        self.run_cli("capture")
+        self.assertEqual(self.session_ranges(builder.session_id), [(0, before)])
 
     def mark(self, session_id: str) -> Optional[str]:
         with closing(self.te.conn()) as conn:
             return db.meta_get(conn, hook.UNMEASURED + session_id)
 
-    def test_a_missing_transcript_at_resume_leaves_no_mark(self):
-        repo, repo_id = self.repo()
-        self.cwd = str(repo)
-        for error in (FileNotFoundError, NotADirectoryError):
-            with self.subTest(error=error.__name__):
+    def missing_at_resume(self, moved: Path, behind_a_file: bool) -> None:
+        """Resume while `moved` is away, with a file in its place when `behind_a_file`."""
+        away = moved.with_name(moved.name + ".away")
+        moved.rename(away)
+        if behind_a_file:
+            moved.write_bytes(b"")
+        self.assertEqual(self.run_cli("resume")[0], 0)
+        if behind_a_file:
+            moved.unlink()
+        away.rename(moved)
+
+    def test_a_transcript_missing_at_resume_has_its_paused_bytes_skipped_once_back(self):
+        for n, behind_a_file in enumerate((False, True)):  # not found, not a directory
+            with self.subTest(behind_a_file=behind_a_file):
+                repo, repo_id = self.repo("m%d" % n)
                 builder, path = self.known_session(repo, repo_id)
+                self.cwd = str(repo)
                 self.run_cli("pause")
-                with mock.patch.object(cli, "complete_size", side_effect=error()):
-                    self.assertEqual(self.run_cli("resume")[0], 0)
-                self.assertIsNone(self.mark(builder.session_id))
-                with open(str(path), "ab") as handle:
+                before = self.enqueued_offset(builder.session_id)
+                self.seen_during_pause(builder, path, repo_id)
+                with open(str(path), "ab") as handle:  # written during the pause
                     handle.write(b'{"type": "summary"}\n')
-                self.assertEqual(self.run_cli("capture")[0], 0)
+                self.missing_at_resume(path.parent if behind_a_file else path, behind_a_file)
+                self.run_cli("capture", "--session", builder.session_id)
+                self.assertEqual(self.session_ranges(builder.session_id), [(0, before)])
+                self.assertEqual(self.enqueued_offset(builder.session_id), complete_size(path))
+
+    def test_a_transcript_missing_at_resume_and_recreated_shorter_is_declared_shorter(self):
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        self.run_cli("pause")
+        before = self.enqueued_offset(builder.session_id)
+        self.seen_during_pause(builder, path, repo_id)
+        path.unlink()
+        self.assertEqual(self.run_cli("resume")[0], 0)
+        path.write_bytes(b'{"type": "summary"}\n')  # recreated, below what was queued
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual(self.session_ranges(builder.session_id),
+                         [(0, before), (before, complete_size(path))])
 
     def test_a_resume_that_measures_the_transcript_ends_an_earlier_mark(self):
         repo, repo_id = self.repo()
@@ -538,44 +637,225 @@ class PauseTest(MoreCase):
             db.set_paused(conn, repo_id, True)
             db.meta_set(conn, cli.PAUSED_AT + repo_id, repr(now - 60.0))
         self.cwd = str(repo)
-        real = os.stat
-
-        def denied(where: Any, *args: Any, **kw: Any) -> Any:
-            if str(where) == str(old_path):
-                raise PermissionError()
-            return real(where, *args, **kw)
-
-        with mock.patch.object(cli.os, "stat", denied):
+        with self.stat_denied(old_path):
             self.assertEqual(self.run_cli("resume")[0], 0)
         self.assertIsNone(self.mark(old.session_id))
         self.assertEqual(self.enqueued_offset(old.session_id), 0)  # kept for `backfill`
 
-    def test_a_marked_session_ends_its_pause_at_a_size_measured_after_the_resume(self):
+    def test_a_session_in_the_pause_is_marked_when_resume_cannot_find_or_stat_it(self):
+        for n, how in enumerate(("file", "folder", "stat", "unwritten", "no stat at the pause")):
+            with self.subTest(how=how):
+                repo, repo_id = self.repo("a%d" % n)
+                builder, path = self.known_session(repo, repo_id)  # started before the pause
+                self.cwd = str(repo)
+                body = path.read_bytes()
+                if how == "unwritten":  # nothing written yet when the pause starts
+                    path.unlink()
+                with ExitStack() as stack:
+                    if how == "no stat at the pause":  # its pre-pause text is not queued
+                        stack.enter_context(self.stat_denied(path))
+                    self.run_cli("pause")
+                if how == "unwritten":
+                    path.write_bytes(body)
+                queued = self.session_ranges(builder.session_id)
+                with open(str(path), "ab") as handle:  # it writes on while paused
+                    handle.write(b'{"type": "summary"}\n' * 3)
+                if how in ("file", "folder"):
+                    self.missing_at_resume(path.parent if how == "folder" else path, False)
+                else:
+                    with self.stat_denied(path):
+                        self.assertEqual(self.run_cli("resume")[0], 0)
+                self.run_cli("capture", "--session", builder.session_id)
+                self.assertEqual(self.session_ranges(builder.session_id), queued)
+                self.assertEqual(self.enqueued_offset(builder.session_id), complete_size(path))
+
+    def test_a_capture_while_paused_puts_its_session_in_the_pause(self):
+        repo, repo_id = self.repo()
+        self.cwd = str(repo)
+        self.run_cli("pause")
+        builder = fresh_session(str(repo))
+        path = self.transcript(builder)
+        with closing(self.te.conn()) as conn:  # a start that read its clock before the pause
+            db.session_seen(conn, builder.session_id, str(path), repo_id, "default",
+                            time.time() - 60.0)
+        self.assertEqual(self.paused_capture(repo, builder, path), (None, "paused"))
+        with open(str(path), "ab") as handle:  # written later in the pause
+            handle.write(b'{"type": "summary"}\n' * 3)
+        with self.stat_denied(path):
+            self.assertEqual(self.run_cli("resume")[0], 0)
+        self.run_cli("capture", "--session", builder.session_id)
+        self.assertEqual(self.session_ranges(builder.session_id), [])
+        self.assertEqual(self.enqueued_offset(builder.session_id), complete_size(path))
+
+    def test_resume_skips_the_paused_text_of_a_session_no_start_recorded(self):
+        repo, _repo_id = self.repo()
+        self.cwd = str(repo)
+        self.run_cli("pause")
+        builder = fresh_session(str(repo))  # its start found the store busy: never recorded
+        path = self.transcript(builder)  # written during the pause
+        self.assertEqual(self.run_cli("resume")[0], 0)
+        paused_end = complete_size(path)
+        with open(str(path), "ab") as handle:  # written after the resume
+            handle.write(b'{"type": "summary"}\n')
+        self.session_end(repo, builder, path)
+        self.assertEqual(self.session_ranges(builder.session_id),
+                         [(paused_end, complete_size(path))])
+
+    def session_end(self, repo: Path, builder: SessionBuilder, path: Path) -> None:
+        hook.on_capture_point({"session_id": builder.session_id, "transcript_path": str(path),
+                               "cwd": str(repo)}, cli._hook_context(cli._Context(self.te.env)),
+                              "session-end")
+
+    def test_resume_finds_an_unrecorded_session_written_while_it_waits_for_the_lock(self):
+        repo, _repo_id = self.repo()
+        self.cwd = str(repo)
+        self.run_cli("pause")
+        early = fresh_session(str(repo))  # no start recorded either session
+        late = fresh_session(str(repo))
+        written = [(early, self.transcript(early))]
+        real = cli._scan_before_resume
+        with ExitStack() as stack:
+
+            def scanned_then_written(ctx: Any, target: Repo) -> Any:
+                scan = real(ctx, target)
+                written.append((late, self.transcript(late)))  # before the resume's write lock
+                # The folder the scan resolved is not resolved again (git) under the lock.
+                stack.enter_context(mock.patch.object(cli, "_belongs",
+                                                      side_effect=AssertionError("git")))
+                return scan
+
+            stack.enter_context(mock.patch.object(cli, "_scan_before_resume",
+                                                  scanned_then_written))
+            self.assertEqual(self.run_cli("resume")[0], 0)
+        for builder, path in written:
+            with self.subTest(late=builder is late):
+                paused_end = complete_size(path)
+                with open(str(path), "ab") as handle:  # written after the resume
+                    handle.write(b'{"type": "summary"}\n')
+                self.session_end(repo, builder, path)
+                self.assertEqual(self.session_ranges(builder.session_id),
+                                 [(paused_end, complete_size(path))])
+
+    def started_before_a_remote(self, name: str) -> Tuple[Path, SessionBuilder, Path]:
+        """A session whose start recorded its folder's identity before a remote was added."""
+        repo = fake_repo(self.te.home / name)
+        builder, path = self.known_session(repo, resolve_repo(str(repo)).id)
+        config = repo / ".git" / "config"
+        config.write_text(config.read_text(encoding="utf-8") + '[remote "origin"]\n\turl = '
+                          "https://example.test/org/%s.git\n" % name, encoding="utf-8")
+        return repo, builder, path
+
+    def test_resume_skips_the_paused_text_of_a_session_started_under_another_identity(self):
+        repo, builder, path = self.started_before_a_remote("late")
+        other, other_id = self.repo("other")
+        neighbor, neighbor_path = self.known_session(other, other_id)
+        self.cwd = str(repo)
+        self.run_cli("pause")
+        for written in (path, neighbor_path):  # both go on during the pause
+            with open(str(written), "ab") as handle:
+                handle.write(b'{"type": "summary"}\n' * 3)
+        paused_end = complete_size(path)
+        self.assertEqual(self.run_cli("resume")[0], 0)
+        self.assertEqual(self.enqueued_offset(neighbor.session_id), 0)  # not in this pause
+        with open(str(path), "ab") as handle:  # written after the resume
+            handle.write(b'{"type": "summary"}\n')
+        self.session_end(repo, builder, path)
+        self.assertEqual(self.session_ranges(builder.session_id),
+                         [(paused_end, complete_size(path))])
+
+    def test_a_session_under_another_identity_noted_in_the_pause_is_marked_if_not_found(self):
+        repo, builder, path = self.started_before_a_remote("noted")
+        self.cwd = str(repo)
+        self.run_cli("pause")
+        with open(str(path), "ab") as handle:  # written during the pause
+            handle.write(b'{"type": "summary"}\n' * 3)
+        self.assertEqual(self.paused_capture(repo, builder, path), (None, "paused"))
+        with open(str(path), "ab") as handle:  # written later in the pause
+            handle.write(b'{"type": "summary"}\n' * 3)
+        self.missing_at_resume(path, False)
+        self.session_end(repo, builder, path)
+        self.assertEqual(self.session_ranges(builder.session_id), [])
+        self.assertEqual(self.enqueued_offset(builder.session_id), complete_size(path))
+
+    def test_a_transcript_left_shorter_than_its_queued_offset_has_its_paused_text_unread(self):
+        typed = (b'{"type": "user", "uuid": "u-paused", "message": {"role": "user", '
+                 b'"content": "typed while paused"}}\n')
+        for n, how in enumerate(("replaced while paused", "shrunk before the pause")):
+            with self.subTest(how=how):
+                repo, repo_id = self.repo("s%d" % n)
+                builder, path = self.known_session(repo, repo_id)
+                self.cwd = str(repo)
+                if how == "shrunk before the pause":
+                    self.assertEqual(self.run_cli("capture")[0], 0)
+                    path.write_bytes(b'{"type": "summary"}\n')
+                self.run_cli("pause")
+                with open(str(path), "wb" if how == "replaced while paused" else "ab") as handle:
+                    handle.write(typed * 3)
+                paused_end = complete_size(path)
+                self.assertEqual(self.run_cli("resume")[0], 0)
+                with open(str(path), "ab") as handle:  # written after the resume
+                    handle.write(b'{"type": "summary"}\n')
+                self.assertEqual({(r.status, r.reason) for r in self.run_queue([])},
+                                 {("skipped", "transcript-shrank")})  # nothing of it read
+                self.assertEqual(self.run_cli("capture")[0], 0)
+                self.assertEqual(self.session_ranges(builder.session_id),
+                                 [(paused_end, complete_size(path))])
+                for job in self.te.paths.jobs_pending.glob("*.json"):
+                    job.unlink()
+
+    def paused_capture(self, repo: Path, builder: SessionBuilder,
+                       path: Path) -> Tuple[Optional[jobs.Job], Optional[str]]:
+        """A capture while paused, as the pre-compact hook runs one."""
+        hctx = cli._hook_context(cli._Context(self.te.env))
+        with closing(self.te.conn()) as conn:
+            return hook.enqueue_segment(
+                hctx, conn, "pre-compact", Account("default", None, None),
+                resolve_repo(str(repo)), str(repo), builder.session_id, str(path), "paused")
+
+    def test_no_resume_commits_between_a_captures_measurement_and_its_range(self):
         repo, repo_id = self.repo()
         builder, path = self.known_session(repo, repo_id)
         self.cwd = str(repo)
         self.run_cli("pause")
         real = hook._size_of
-        resumed = []  # type: List[int]
+        inner = []  # type: List[Tuple[int, str]]
 
         def measured_then_resumed(where: str) -> Optional[int]:
             size = real(where)
-            if not resumed:  # the session writes more, then a resume cannot measure it
-                resumed.append(1)
+            if not inner:  # the session writes more, then a resume runs
                 with open(str(path), "ab") as handle:
                     handle.write(b'{"type": "summary"}\n')
-                with mock.patch.object(cli, "complete_size", side_effect=PermissionError()):
-                    self.assertEqual(self.run_cli("resume")[0], 0)
+                with mock.patch.object(cli, "BUSY_TIMEOUT_S", 0.05):
+                    inner.append(self.run_cli("resume"))
             return size
 
-        hctx = cli._hook_context(cli._Context(self.te.env))
-        with closing(self.te.conn()) as conn, \
-                mock.patch.object(hook, "_size_of", measured_then_resumed):
-            self.assertEqual(hook.enqueue_segment(
-                hctx, conn, "pre-compact", Account("default", None, None),
-                resolve_repo(str(repo)), str(repo), builder.session_id, str(path), "paused"),
-                (None, "paused-period"))
+        with mock.patch.object(hook, "_size_of", measured_then_resumed):
+            self.assertEqual(self.paused_capture(repo, builder, path), (None, "paused"))
+        self.assertEqual(inner, [(1, "claudalyst: store-busy\n")])
+        self.assertEqual(self.run_cli("resume")[0], 0)  # after the capture: it ends the pause
         self.assertEqual(self.enqueued_offset(builder.session_id), complete_size(path))
+
+    def test_a_capture_that_finds_its_transcript_gone_decides_under_the_write_lock(self):
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        with closing(self.te.conn()) as conn:  # left by an earlier resume
+            db.meta_set(conn, hook.UNMEASURED + builder.session_id, "unknown")
+        path.unlink()
+        real = hook._gone
+        inner = []  # type: List[Tuple[int, str]]
+
+        def looked_then_paused(where: str) -> bool:
+            found = real(where)
+            if not inner:  # a pause (and a resume that marks again) would start here
+                with mock.patch.object(cli, "BUSY_TIMEOUT_S", 0.05):
+                    inner.append(self.run_cli("pause"))
+            return found
+
+        with mock.patch.object(hook, "_gone", looked_then_paused):
+            self.assertEqual(self.run_cli("capture"), (1, "claudalyst: transcript-unreadable\n"))
+        self.assertEqual(inner, [(1, "claudalyst: store-busy\n")])
+        self.assertIsNone(self.mark(builder.session_id))
 
     def test_a_marked_session_whose_transcript_is_gone_loses_its_mark_at_capture(self):
         repo, repo_id = self.repo()
@@ -829,6 +1109,18 @@ class PurgeTest(MoreCase):
                                                    {"SKILL.md": content_hash(text)}, DONE))
         return skill
 
+    def recorded_repo(self) -> Tuple[Path, str]:
+        repo, repo_id = self.repo()
+        with closing(self.te.conn()) as conn:
+            db.repo_insert_if_absent(conn, db.RepoRow(
+                id=repo_id, kind="remote", identity="example.test/org/proj", root=str(repo),
+                common_dir=str(repo / ".git")))
+        return repo, repo_id
+
+    def named(self, out: str, part: str) -> List[str]:
+        """The lines after `purged` that name `part`."""
+        return [ln for ln in out.splitlines() if ln != "purged" and part in ln]
+
     def test_purge_needs_yes_and_touches_only_id_folders(self):
         repo, repo_id = self.repo()
         with closing(self.te.conn()) as conn:
@@ -908,6 +1200,54 @@ class PurgeTest(MoreCase):
         self.assertFalse(self.te.paths.db.exists())
         self.assertTrue([ln for ln in out.splitlines() if ln != "purged" and "learned-ours" in ln])
 
+    def test_a_missing_checkout_is_skipped_and_named_by_purge(self):
+        repo, repo_id = self.repo()
+        wt = fake_worktree(repo, self.te.home / "wt")
+        with closing(self.te.conn()) as conn:
+            db.repo_insert_if_absent(conn, db.RepoRow(
+                id=repo_id, kind="remote", identity="example.test/org/proj", root=str(repo),
+                common_dir=str(repo / ".git")))
+        main = self.learned(repo, repo_id, "learned-ours", "s-000000000001", "s-000000000001")
+        other = self.learned(wt, repo_id, "learned-ours", "s-000000000001", "s-000000000001")
+        away = self.te.home / "wt-away"
+        wt.rename(away)  # unmounted or moved at purge time
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertFalse(main.exists())  # the present checkout is still cleaned
+        self.assertFalse(self.te.paths.db.exists())
+        lines = out.splitlines()
+        self.assertIn("purged", lines)
+        self.assertTrue([ln for ln in lines if ln != "purged" and "~/wt" in ln])
+        self.assertFalse([ln for ln in lines if str(self.te.home) in ln])  # home shown as ~
+        away.rename(wt)
+        self.assertTrue(other.is_dir())  # left for the user to delete by hand
+
+    def test_a_checkout_whose_rows_purge_could_not_reach_is_named(self):
+        _, repo_id = self.recorded_repo()
+        mount = self.te.home / "mnt"
+        mount.mkdir()  # an unmounted mount point: the folder stays, empty
+        with closing(self.te.conn()) as conn:
+            for root, state in ((mount, DONE), (self.te.home / "gone-a", "pending"),
+                                (self.te.home / "gone-b", "removing")):
+                Rows(conn, repo_id, str(root)).put(Row("s-000000000001", "learned-ours", "h", 1,
+                                                       {"SKILL.md": "h"}, state))
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.te.paths.db.exists())
+        for root in ("~/mnt", "~/gone-a", "~/gone-b"):
+            self.assertEqual(len(self.named(out, root)), 1, root)
+
+    def test_a_folder_whose_id_line_was_removed_is_kept_and_named_by_purge(self):
+        repo, repo_id = self.recorded_repo()
+        skill = self.learned(repo, repo_id, "learned-ours", "s-000000000001", "s-000000000001")
+        lines = (skill / "SKILL.md").read_text(encoding="utf-8").splitlines(True)
+        (skill / "SKILL.md").write_text("".join(ln for ln in lines if "s-000000000001" not in ln),
+                                        encoding="utf-8")
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertTrue(skill.is_dir())
+        self.assertTrue(self.named(out, "learned-ours"))
+
     def test_a_folder_that_is_not_a_store_is_never_touched(self):
         root = self.te.home / "mine"
         for name in ("logs", "skills", "archive"):
@@ -956,7 +1296,7 @@ class PurgeTest(MoreCase):
 
         def during(ctx, conn, repo_id, root):
             seen.append((self.te.paths.purging.exists(), self.run_cli("pause")))
-            return True, []
+            return True
 
         row = [("repo", "/nowhere")]
         with mock.patch.object(cli, "checkouts", return_value=row), \
@@ -1018,8 +1358,10 @@ class PurgeTest(MoreCase):
                              (1, "claudalyst: store-busy\n"))
         self.assertEqual(self.te.paths.config.exists(), before)
 
-    def test_a_failed_database_removal_keeps_the_store_marker_for_a_retry(self):
-        self.te.conn().close()
+    def test_a_failed_database_removal_keeps_the_store_and_its_notices_for_a_retry(self):
+        repo, repo_id = self.recorded_repo()
+        skill = self.learned(repo, repo_id, "learned-ours", "s-000000000001", "s-000000000001")
+        (skill / "notes.md").write_text("mine", encoding="utf-8")  # kept for the user's file
         real = cli._unlink
         failed = []
 
@@ -1033,8 +1375,139 @@ class PurgeTest(MoreCase):
             self.assertEqual(self.run_cli("purge", "--yes"),
                              (1, "claudalyst: purge-incomplete\n"))
         self.assertTrue(self.te.paths.marker.exists() and self.te.paths.db.exists())
-        self.assertEqual(self.run_cli("purge", "--yes")[0], 0)
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
         self.assertFalse(self.te.paths.root.exists())
+        self.assertTrue(skill.is_dir())
+        self.assertEqual(len(self.named(out, "learned-ours")), 1)  # the retry still names it
+
+    def kept_and_removed(self) -> Tuple[Path, Path, str]:
+        """learned-a, kept for a file of the user's, and learned-b, removed; and the repo id."""
+        repo, repo_id = self.recorded_repo()
+        kept = self.learned(repo, repo_id, "learned-a", "s-000000000001", "s-000000000001")
+        (kept / "notes.md").write_text("mine", encoding="utf-8")
+        other = self.learned(repo, repo_id, "learned-b", "s-000000000002", "s-000000000002")
+        return kept, other, repo_id
+
+    def test_a_purge_stopped_right_after_keeping_a_folder_names_it_when_one_finishes(self):
+        kept, other, _ = self.kept_and_removed()
+        real = sync._remove_folder
+
+        def remove(skills: Any, rows: Any, name: str, *rest: Any) -> bool:
+            if name == other.name:
+                raise KeyboardInterrupt  # after learned-a's row was dropped
+            return real(skills, rows, name, *rest)
+
+        with mock.patch.object(sync, "_remove_folder", remove):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_cli("purge", "--yes")
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.te.paths.root.exists() or other.exists())
+        self.assertTrue(kept.is_dir())
+        self.assertEqual(len(self.named(out, "learned-a")), 1)
+
+    def test_a_sidecar_that_cannot_go_keeps_the_database_and_its_notices(self):
+        kept, _, repo_id = self.kept_and_removed()
+        with closing(self.te.conn()) as conn:
+            Rows(conn, repo_id, str(self.te.home / "gone")).put(
+                Row("s-000000000003", "learned-c", "h", 1, {"SKILL.md": "h"}, DONE))
+        wal = Path(str(self.te.paths.db) + "-wal")
+        real = cli._unlink
+        failed = []  # type: List[Path]
+
+        def unlink(path: Path) -> None:
+            if path == wal and not failed:
+                failed.append(path)
+                raise PermissionError(13, "denied")
+            real(path)
+
+        with mock.patch.object(cli, "_unlink", unlink):
+            self.assertEqual(self.run_cli("purge", "--yes"),
+                             (1, "claudalyst: purge-incomplete\n"))
+        self.assertTrue(self.te.paths.marker.exists() and self.te.paths.db.exists())
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.te.paths.root.exists())
+        self.assertTrue(kept.is_dir())
+        self.assertEqual(len(self.named(out, "learned-a")), 1)
+        self.assertEqual(len(self.named(out, "~/gone")), 1)
+
+    def test_a_kept_folder_deleted_after_a_refused_purge_is_not_named(self):
+        kept, _, _ = self.kept_and_removed()
+        with mock.patch.object(lifetime.ExclusiveHold, "confirm", lambda hold: False):
+            self.assertEqual(self.run_cli("purge", "--yes"), (1, "claudalyst: store-busy\n"))
+        for entry in kept.iterdir():
+            entry.unlink()
+        kept.rmdir()  # the user deletes it by hand
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.named(out, "learned-a"), [])
+
+    def test_a_kept_folder_is_named_only_while_there_and_recorded_by_no_row(self):
+        repo, repo_id = self.recorded_repo()
+        again = self.learned(repo, repo_id, "learned-a", "s-000000000001", "s-000000000001")
+        mine = repo / ".claude" / "skills" / "learned-k"
+        mine.mkdir()
+        (mine / "notes.md").write_text("mine", encoding="utf-8")
+        emptied = repo / ".claude" / "skills" / "learned-e"
+        emptied.mkdir()
+        gone = repo / ".claude" / "skills" / "learned-z"
+        with closing(self.te.conn()) as conn:
+            for folder in (again, mine, emptied, gone):
+                sync.record_purge_kept(conn, folder)
+            self.assertEqual(cli._still_kept(conn, cli._Context(self.te.env)), [mine])
+        self.assertFalse(emptied.exists())  # the user emptied it: removed, as a removal does
+
+    def test_a_kept_folder_the_user_emptied_before_the_retry_is_removed_and_not_named(self):
+        kept, other, _ = self.kept_and_removed()
+        real = sync._remove_folder
+
+        def remove(skills: Any, rows: Any, name: str, *rest: Any) -> bool:
+            if name == other.name:
+                raise KeyboardInterrupt  # after learned-a was kept and recorded
+            return real(skills, rows, name, *rest)
+
+        with mock.patch.object(sync, "_remove_folder", remove):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_cli("purge", "--yes")
+        (kept / "notes.md").unlink()
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertFalse(kept.exists())
+        self.assertEqual(self.named(out, "learned-a"), [])
+
+    def test_a_removal_a_stopped_purge_left_and_a_sync_settled_is_named_by_the_retry(self):
+        kept, other, repo_id = self.kept_and_removed()
+        real = sync.remove_recorded
+
+        def interrupted(fdir: Any, files: Any) -> Any:
+            real(fdir, files)
+            raise KeyboardInterrupt  # the row is `removing`, its SKILL.md gone
+
+        with mock.patch.object(sync, "remove_recorded", interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_cli("purge", "--yes")
+        repo = kept.parent.parent.parent
+        with closing(self.te.conn()) as conn:  # the next hook's sync, before the retry
+            report = sync.sync_repo(
+                conn, self.te.paths, cli._checkout_repo(conn, repo_id, str(repo)),
+                Config(), self.te.home, self.te.home / ".claude" / "skills", "os:linux")
+        self.assertIn(sync.USER_FILES_KEPT, report.kinds(kept.name))
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertFalse(self.te.paths.root.exists() or other.exists())
+        self.assertTrue((kept / "notes.md").exists())
+        self.assertEqual(len(self.named(out, "learned-a")), 1)
+
+    def test_a_recorded_folder_the_user_emptied_is_removed_and_not_named(self):
+        repo, repo_id = self.recorded_repo()
+        skill = self.learned(repo, repo_id, "learned-a", "s-000000000001", "s-000000000001")
+        (skill / "SKILL.md").unlink()
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertFalse(skill.exists())
+        self.assertEqual(self.named(out, "learned-a"), [])
 
     def test_purge_holds_the_store_exclusively_through_its_final_step(self):
         self.te.conn().close()
@@ -1207,11 +1680,11 @@ class StoreLifetimeTest(MoreCase):
         purged = []  # type: List[str]
         exclusive = lifetime.lock_dir(self.te.paths) / "exclusive.lock"
 
-        def taken_over(ctx: Any, conn: Any, repo_id: str, root: str) -> Tuple[bool, list]:
+        def taken_over(ctx: Any, conn: Any, repo_id: str, root: str) -> bool:
             purged.append(repo_id)
             if repo_id == "r1":
                 exclusive.unlink()  # another purge took the hold over and let it go
-            return True, []
+            return True
 
         with mock.patch.object(cli, "checkouts", return_value=[("r1", "/x/1"), ("r2", "/x/2")]), \
                 mock.patch.object(cli, "_purge_checkout", taken_over):

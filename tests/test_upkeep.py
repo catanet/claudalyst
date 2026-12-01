@@ -414,6 +414,27 @@ class MergeGroupTests(UpkeepCase):
         self.assertIn(third.id, [i for g in groups for i in g])
         self.assertFalse([g for g in groups if original.id in g and copy.id in g])
 
+    def test_a_copy_of_a_local_copy_is_never_grouped_with_the_first_original(self) -> None:
+        original = self.add("skill", name="release-a-package", repos=["repo-a"])
+        copy = self.add("skill", name="release-a-package", repos=["repo-b"],
+                        origin_repo="repo-b", forked_from=original.id)
+        self.add("skill", name="release-a-package", repos=["repo-c"], origin_repo="repo-c",
+                 forked_from=copy.id)
+        self.assertEqual(self.groups(), [])
+
+    def test_a_local_copy_is_grouped_only_within_the_repositories_it_lives_in(self) -> None:
+        original = self.add("skill", name="release-a-package", repos=["repo-c"])
+        items.set_status(self.conn, original.id, "archived")
+        copy = self.add("skill", name="release-a-package", repos=["repo-b"],
+                        origin_repo="repo-b", forked_from=original.id)
+        wider = self.add("skill", name="release-the-package", repos=["repo-a", "repo-b"])
+        self.assertEqual(self.groups(), [])
+        here = self.add("skill", name="release-the-package", repos=["repo-b"],
+                        origin_repo="repo-b")  # pairs with either; never a group of all three
+        self.assertFalse([g for g in self.groups() if copy.id in g and wider.id in g])
+        items.set_status(self.conn, wider.id, "archived")
+        self.assertEqual(self.groups(), [sorted([copy.id, here.id])])
+
     def test_non_claudalyst_items_never_merged(self) -> None:
         for _ in range(2):
             self.add("skill", user_scope=True, repos=[], created_by_claudalyst=False)
@@ -644,9 +665,224 @@ class ProcessMergeTests(MergeCase):
         third = self.add("skill", name="release-the-package", repos=["repo-c"],
                          origin_repo="repo-c")
         status = self.get(original.id).status
+        self.assertNotIn(copy.id, self.shown(self.get(original.id), copy, third))
         self.merge([self.get(original.id), copy, third], merge_answer(copy.id, [original.id]))
-        self.assertEqual(self.dropped(), ["copy-pair"])
+        self.assertEqual(self.dropped(), ["unknown-id"])
         self.assertEqual(self.get(original.id).status, status)
+
+    LOCAL = "Build from the vendored checkout"
+
+    def local_copy(self) -> List[items.Item]:
+        """A skill of repo-a and repo-b, and repo-b's local copy of it with its own wording."""
+        original = self.add("skill", name="release-a-package", repos=["repo-a", "repo-b"])
+        copy = self.add("skill", name="release-a-package", repos=["repo-b"], origin_repo="repo-b",
+                        forked_from=original.id,
+                        body=BODY.replace("Build from a clean checkout", self.LOCAL))
+        items.tombstone(self.conn, self.get(original.id), "repo-b")
+        return [self.get(original.id), copy]
+
+    def grouped(self, a: items.Item, b: items.Item) -> bool:
+        return any(a.id in g and b.id in g for g in upkeep.merge_groups(self.conn, Config()))
+
+    def shown(self, *group: items.Item) -> List[str]:
+        """The ids the prompt of a merge job naming these items shows the model."""
+        return [i.id for i in upkeep.prepare_merge(self.conn, self.job(*group))[0]]
+
+    def test_a_skill_that_absorbed_a_local_copy_never_merges_with_its_original(self) -> None:
+        original, copy = self.local_copy()
+        survivor = self.add("skill", name="ship-library-builds", repos=["repo-b"],
+                            origin_repo="repo-b")
+        self.merge([survivor, copy], merge_answer(survivor.id, [copy.id],
+                                                  old="Build from a clean checkout",
+                                                  new=self.LOCAL))
+        self.assertIn(self.LOCAL, self.get(survivor.id).body)
+        self.assertFalse(self.grouped(survivor, original))
+        self.forget_judgments()
+        self.assertEqual(self.shown(self.get(survivor.id), original), [])
+        self.merge([self.get(survivor.id), original], merge_answer(survivor.id, [original.id]))
+        self.assertEqual([i.id for i in items.in_scope(self.conn, "repo-a", "skill")],
+                         [original.id])
+        (record,) = db.merges_open(self.conn)
+        upkeep.restore_absorbed(self.conn, record["id"], copy.id)  # the wording stays
+        self.forget_judgments()
+        self.assertEqual(self.shown(self.get(survivor.id), original), [])
+        self.merge([self.get(survivor.id), original], merge_answer(survivor.id, [original.id]))
+        self.assertEqual(self.get(original.id).status, "unconfirmed")
+
+    def test_a_skill_that_absorbed_the_original_never_merges_with_its_local_copy(self) -> None:
+        original, copy = self.local_copy()
+        survivor = self.add("skill", name="ship-library-builds", repos=["repo-a"])
+        self.merge([survivor, original], merge_answer(survivor.id, [original.id]))
+        self.assertEqual(self.get(original.id).status, "archived")
+        self.assertFalse(self.grouped(self.get(survivor.id), copy))
+        self.assertEqual(self.shown(self.get(survivor.id), copy), [])
+        self.merge([self.get(survivor.id), copy], merge_answer(survivor.id, [copy.id]))
+        self.assertIn(self.get(copy.id).status, items.LIVE)
+
+    def survivor_of(self, copy: items.Item) -> items.Item:
+        """A repo-b skill that took the local copy's wording in through a merge."""
+        survivor = self.add("skill", name="ship-library-builds", repos=["repo-b"],
+                            origin_repo="repo-b")
+        self.merge([survivor, copy], merge_answer(survivor.id, [copy.id],
+                                                  old="Build from a clean checkout",
+                                                  new=self.LOCAL))
+        self.forget_judgments()
+        survivor = self.get(survivor.id)
+        self.assertIn(self.LOCAL, survivor.body)
+        return survivor
+
+    def test_a_copy_of_a_survivor_never_merges_with_the_original_of_its_wording(self) -> None:
+        original, copy = self.local_copy()
+        survivor = self.survivor_of(copy)
+        survivor.repos = ["repo-a", "repo-b"]  # shared into repo-a, which then edits it
+        items.put(self.conn, survivor)
+        second = self.add("skill", name=survivor.name, repos=["repo-a"], body=survivor.body,
+                          forked_from=survivor.id)
+        items.tombstone(self.conn, self.get(survivor.id), "repo-a")
+        self.assertFalse(self.grouped(second, original))
+        self.merge([second, original], merge_answer(second.id, [original.id]))
+        self.assertEqual(self.dropped(), ["copy-pair"])
+        self.assertIn(self.get(original.id).status, items.LIVE)
+
+    def test_a_local_copys_wording_never_reaches_another_repository_through_a_merge(self) -> None:
+        original, copy = self.local_copy()
+        both = self.add("skill", name="publish-a-library", repos=["repo-a", "repo-b"])
+        other = self.add("skill", name="cut-a-release", repos=["repo-a"])
+        self.assertNotIn(copy.id, self.shown(both, copy, other))
+        self.merge([both, copy, other], merge_answer(both.id, [copy.id, other.id],
+                                                     old="Build from a clean checkout",
+                                                     new=self.LOCAL))
+        survivor = self.survivor_of(copy)
+        items.set_status(self.conn, original.id, "archived")  # it would take `other` first
+        self.assertFalse(self.grouped(survivor, other))
+        self.assertEqual(self.shown(survivor, other), [])
+        for keep, gone in ((survivor, other), (other, survivor)):
+            self.forget_judgments()
+            self.merge([self.get(survivor.id), other], merge_answer(keep.id, [gone.id]))
+        self.assertIn(self.get(other.id).status, items.LIVE)
+        self.assertFalse([i.id for i in items.in_scope(self.conn, "repo-a", "skill")
+                          if self.LOCAL in i.body])
+
+    def test_a_skill_holding_a_local_copys_wording_is_never_promoted(self) -> None:
+        _original, copy = self.local_copy()
+        survivor = self.survivor_of(copy)
+        twin = self.add("skill", name="publish-a-library", repos=["repo-b"],
+                        origin_repo="repo-c")
+        self.merge([survivor, twin], merge_answer(survivor.id, [twin.id], about="user"))
+        self.assertEqual(self.dropped(), ["fork-scope"])
+        self.assertFalse(self.get(survivor.id).user_scope)
+
+    def test_a_prompt_that_showed_a_local_copy_never_leads_to_a_promotion(self) -> None:
+        _original, copy = self.local_copy()
+        mine = self.add("skill", name="ship-library-builds", repos=["repo-b"],
+                        origin_repo="repo-c")
+        theirs = self.add("skill", name="publish-library-builds", repos=["repo-b"],
+                          origin_repo="repo-b")
+        for patch in ({"old": "Build from a clean checkout", "new": self.LOCAL}, {}):
+            self.forget_judgments()  # the new text copies the shown copy's, or there is none
+            self.merge([copy, mine, theirs],
+                       merge_answer(mine.id, [theirs.id], about="user", **patch))
+        self.assertEqual(self.dropped(), ["fork-scope"] * 2)
+        self.assertFalse(self.get(mine.id).user_scope)
+        self.assertIn(self.get(theirs.id).status, items.LIVE)
+
+    def test_a_group_job_whose_items_spread_past_a_local_copy_is_grouped_again(self) -> None:
+        original, copy = self.local_copy()
+        items.set_status(self.conn, original.id, "archived")  # it would take one of them first
+        mine = self.add("skill", name="ship-library-builds", repos=["repo-b"])
+        theirs = self.add("skill", name="publish-library-builds", repos=["repo-b"],
+                          origin_repo="repo-b")
+        self.assertIn(sorted([copy.id, mine.id, theirs.id]),  # what upkeep queues
+                      upkeep.merge_groups(self.conn, Config()))
+        for item in (mine, theirs):
+            items.add_repo(self.conn, item.id, "repo-a")  # shared before the job runs
+        self.merge([copy, mine, theirs], merge_answer(mine.id, [theirs.id]))
+        self.assertNotIn(self.LOCAL, self.runner.calls[0]["prompt"])
+        self.assertEqual(self.get(theirs.id).replaced_by, mine.id)
+
+    def test_a_patch_never_copies_a_shown_local_copy_it_does_not_absorb(self) -> None:
+        original, copy = self.local_copy()
+        items.set_status(self.conn, original.id, "archived")  # it would take one of them first
+        mine = self.add("skill", name="ship-library-builds", repos=["repo-b"],
+                        origin_repo="repo-b")
+        theirs = self.add("skill", name="publish-library-builds", repos=["repo-b"],
+                          origin_repo="repo-b")
+        self.assertIn(sorted([copy.id, mine.id, theirs.id]),  # what upkeep queues
+                      upkeep.merge_groups(self.conn, Config()))
+        self.merge([copy, mine, theirs], merge_answer(mine.id, [theirs.id],
+                                                      old="Build from a clean checkout",
+                                                      new=self.LOCAL))
+        self.assertEqual(self.dropped(), ["fork-scope"])
+        later = self.add("skill", name="ship-library-build")  # learned in repo-a since
+        self.merge([self.get(mine.id), later], merge_answer(mine.id, [later.id]))
+        self.assertEqual(self.get(later.id).replaced_by, mine.id)
+        self.assertFalse([i.id for i in items.in_scope(self.conn, "repo-a", "skill")
+                          if self.LOCAL in i.body])
+
+    def merge_racing(self, group: List[items.Item], answer: Any,
+                     other_group: List[items.Item], other_answer: Any) -> None:
+        """`merge`, with another merge recorded after its plan and before it is applied."""
+        real = upkeep._plan
+        raced = []  # type: List[bool]
+
+        def plan_then_race(*args: Any) -> Any:
+            found = real(*args)
+            if not raced:
+                raced.append(True)
+                self.merge(other_group, other_answer)
+            return found
+
+        with mock.patch.object(upkeep, "_plan", plan_then_race):
+            self.merge(group, answer)
+
+    def test_a_merge_recorded_since_the_plan_that_keeps_its_items_apart_stops_it(self) -> None:
+        original = self.add("skill", name="release-a-package", repos=[])  # each repo copied it
+        copy = self.add("skill", name="release-a-package", repos=["repo-b"], origin_repo="repo-b",
+                        forked_from=original.id,
+                        body=BODY.replace("Build from a clean checkout", self.LOCAL))
+        survivor = self.add("skill", name="ship-library-builds", repos=["repo-b"],
+                            origin_repo="repo-b")
+        patch = merge_answer(survivor.id, [copy.id], old="Build from a clean checkout",
+                             new=self.LOCAL)
+        with self.assertRaises(items.Conflict):
+            self.merge_racing([survivor, copy], patch,
+                              [survivor, original], merge_answer(survivor.id, [original.id]))
+        self.assertNotIn(self.LOCAL, self.get(survivor.id).body)
+        self.assertIn(self.get(copy.id).status, items.LIVE)
+        self.merge([self.get(survivor.id), copy], patch)
+        self.assertEqual(self.dropped(), ["copy-pair"])
+
+    def test_a_merge_recorded_since_the_plan_that_confines_its_result_stops_it(self) -> None:
+        _original, copy = self.local_copy()
+        survivor = self.add("skill", name="ship-library-builds", repos=["repo-b"],
+                            origin_repo="repo-b")
+        other = self.add("skill", name="cut-a-release", repos=["repo-a"])
+        with self.assertRaises(items.Conflict):
+            self.merge_racing([survivor, other], merge_answer(survivor.id, [other.id]),
+                              [survivor, copy], merge_answer(survivor.id, [copy.id]))
+        self.assertEqual(self.get(survivor.id).repos, ["repo-b"])
+        self.assertIn(self.get(other.id).status, items.LIVE)
+        self.assertEqual(self.shown(self.get(survivor.id), other), [])  # the retry asks nothing
+
+    def test_a_shown_item_taking_a_local_copy_in_since_the_plan_stops_a_patch(self) -> None:
+        mine = self.add("skill", name="ship-library-builds", repos=["repo-b"],
+                        origin_repo="repo-c")
+        theirs = self.add("skill", name="publish-library-builds", repos=["repo-b"],
+                          origin_repo="repo-b")
+        before = self.state(mine.id)
+        patch = merge_answer(mine.id, [theirs.id], old="Build from a clean checkout",
+                             new="Build from the tagged checkout")
+        promotion = merge_answer(mine.id, [theirs.id], about="user")
+        for name, answer in (("cut-a-release", patch), ("tag-a-release", promotion)):
+            _original, copy = self.local_copy()
+            other = self.add("skill", name=name, repos=["repo-b"], origin_repo="repo-b")
+            with self.assertRaises(items.Conflict):
+                self.merge_racing([mine, theirs, other], answer,
+                                  [other, copy], merge_answer(other.id, [copy.id]))
+            self.assertEqual(self.state(mine.id), before)
+            self.merge([mine, theirs, self.get(other.id)], answer)  # the retry
+        self.assertEqual(self.dropped(), ["fork-scope"] * 2)
+        self.assertEqual(self.state(mine.id), before)
 
     def test_an_edit_undone_by_a_later_merge_blocks_undoing_the_earlier_one(self) -> None:
         keep, a, b = self.three_rules()

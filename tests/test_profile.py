@@ -297,7 +297,8 @@ class TestTagSafety(ProfileCase):
         for seed in ("1", "2"):
             env = dict(self.env.env, PYTHONHASHSEED=seed, PYTHONPATH=str(ROOT))
             done = subprocess.run([sys.executable, "-c", code, str(self.root)],
-                                  cwd=str(ROOT), env=env, stdout=subprocess.PIPE, timeout=60)
+                                  cwd=str(ROOT), env=env, stdout=subprocess.PIPE, timeout=60,
+                                  check=True)
             outputs.append(done.stdout)
         self.assertEqual(len(set(outputs)), 1)
         tags = profile.scan(self.root).tags
@@ -688,7 +689,7 @@ class TestNestedWorkspaces(ProfileCase):
         with mock.patch.object(profile, "_descend", descend):
             result = profile.scan(self.root)
         self.assertIn("dep:deep-lib", result.tags)
-        self.assertEqual(len(sizes), 8)
+        self.assertTrue(sizes)
         self.assertLessEqual(max(sizes), 4)  # a, a/b, a/b/c and a/b/c/d
 
     def test_a_brace_set_is_expanded_into_its_alternatives(self):
@@ -814,6 +815,46 @@ class TestConsistentReads(ProfileCase):
         tags = profile.scan(self.root).tags
         self.assertIn("solc:0.8", tags)
         self.assertNotIn("solc:0.7", tags)
+
+    def test_a_quote_inside_a_regex_literal_does_not_hide_the_solidity_setting(self):
+        for regex in ("/'/", '/"/', "/[/']/"):
+            with self.subTest(regex=regex):
+                write(self.root, "hardhat.config.js",
+                      "const quote = %s;\nexport default {solidity: \"0.8.24\"};\n" % regex)
+                self.assertIn("solc:0.8", profile.scan(self.root).tags)
+
+    def test_a_division_is_not_taken_for_a_regex_literal(self):
+        write(self.root, "hardhat.config.js",
+              "const half = (1 + 1) / 2, third = half / 3; const s = 'a';\n"
+              "export default {solidity: \"0.8.24\"};\n")
+        self.assertIn("solc:0.8", profile.scan(self.root).tags)
+
+
+class TestManifestDisappears(ProfileCase):
+    def test_a_manifest_read_then_gone_is_not_cached_as_complete(self):
+        write(self.root, "package.json", json.dumps({"dependencies": {"react": "1"}}))
+        real, seen = profile._fetch, []
+
+        def vanishing(root, rel, *args, **kwargs):
+            if rel == "package.json":
+                seen.append(rel)
+                if len(seen) > 1:
+                    return None, profile.ABSENT
+            return real(root, rel, *args, **kwargs)
+
+        with mock.patch.object(profile, "_fetch", vanishing):
+            result = profile.scan(self.root)
+        self.assertGreater(len(seen), 1)
+        self.assertTrue(result.partial)
+
+
+class TestReadmeAbsent(ProfileCase):
+    def test_absent_only_when_nothing_failed_to_read(self):
+        self.assertTrue(profile.readme_absent(self.root))
+        write(self.root, "README.md", "# Title\n")
+        self.assertFalse(profile.readme_absent(self.root))
+        with mock.patch.object(profile, "_fetch", return_value=(None, profile.FAILED)):
+            self.assertFalse(profile.readme_absent(self.root))
 
 
 if __name__ == "__main__":

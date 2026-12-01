@@ -12,7 +12,15 @@ or that is older than its stale age is not live and is removed. Purge's own proc
 waits for its own shared hold. While it works, purge refreshes the exclusive file
 (`ExclusiveHold.refresh`), so a long purge is not judged stale, and right before it removes
 the store it refreshes it once more and checks again for shared holders
-(`ExclusiveHold.confirm`), so one admitted while the purge was stalled is still seen.
+(`ExclusiveHold.confirm`), so one admitted while the purge was stalled is still seen. A
+folder that cannot be listed rules out no shared hold, so purge then refuses.
+
+Past that last check purge refreshes nothing, and a stall there could make its file read as
+stale. So for its whole life purge also holds an OS lock, an exclusive `flock` on
+`exclusive.held` in the same folder, taken before the exclusive file; a shared holder backs
+off while any process holds it. The system drops it when the purge's process ends, so it
+never outlives the purge and never expires while it runs. A filesystem without `flock`
+leaves the lock files alone in charge.
 
 The folder cannot always be made (a read-only parent), and a shared lock file cannot always
 be written (a full disk). Purge then refuses: it never runs without the exclusive hold. An
@@ -20,6 +28,7 @@ operation that cannot publish its shared hold is refused too, because a purge co
 store under it.
 """
 
+import fnmatch
 import os
 import socket
 import time
@@ -35,7 +44,10 @@ SHARED_STALE_S = 24 * 3600.0  # no operation holds the store this long
 WAIT_S = 2.0  # how long purge waits for the operations already running to finish
 _POLL_S = 0.05
 _EXCLUSIVE = "exclusive.lock"
+_HELD = "exclusive.held"  # purge holds an OS lock (`flock`) on it for as long as it runs
 _SHARED_GLOB = "shared-*.lock"
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
 def lock_dir(paths: StorePaths) -> Path:
@@ -80,7 +92,7 @@ def acquire_shared(paths: StorePaths) -> Optional[Callable[[], None]]:
             taken = False
         if not taken:
             continue
-        if _live(folder / _EXCLUSIVE, PURGE_STALE_S):
+        if _live(folder / _EXCLUSIVE, PURGE_STALE_S) or _os_held(folder):
             lock.release()
             return None
         return lock.release
@@ -88,10 +100,18 @@ def acquire_shared(paths: StorePaths) -> Optional[Callable[[], None]]:
 
 
 def _others_live(folder: Path) -> bool:
-    """True when a live shared hold of another process is in `folder`; a stale one is removed
-    (its process is gone; the name is used once)."""
+    """True when a live shared hold of another process is in `folder`, or when the folder
+    cannot be listed, since then no hold can be ruled out; a stale one is removed (its process
+    is gone; the name is used once)."""
+    try:
+        names = os.listdir(str(folder))  # unlike a glob, a listing error is raised
+    except OSError:
+        return True
     waiting = False
-    for path in folder.glob(_SHARED_GLOB):
+    for name in names:
+        if not fnmatch.fnmatchcase(name, _SHARED_GLOB):
+            continue
+        path = folder / name
         if _own(path):
             continue
         if _live(path, SHARED_STALE_S):
@@ -104,16 +124,98 @@ def _others_live(folder: Path) -> bool:
     return waiting
 
 
-class ExclusiveHold:
-    """Purge's exclusive hold. Calling it releases it (and removes the folder when nothing
-    else is in it)."""
+class _OsHold:
+    """Purge's OS-held lock: an exclusive `flock` on `exclusive.held` in the lock folder. The
+    system drops it when the process ends, so unlike a lock file it never reads as stale while
+    the purge lives, however long it stalls. Where there is no `flock` (no `fcntl` module, or
+    a filesystem without it) it holds nothing, and the lock files alone guard the store."""
 
-    def __init__(self, lock: Lock, folder: Path) -> None:
+    def __init__(self, path: Path, fd: Optional[int]) -> None:
+        self._path = path
+        self._fd = fd
+
+    def release(self) -> None:
+        """Remove the file while still holding it (when it is still this hold's), then let go."""
+        fd, self._fd = self._fd, None
+        if fd is None:
+            return
+        try:
+            if _same_file(fd, self._path):
+                os.unlink(str(self._path))
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+
+def _same_file(fd: int, path: Path) -> bool:
+    held, there = os.fstat(fd), os.lstat(str(path))
+    return (held.st_ino, held.st_dev) == (there.st_ino, there.st_dev)
+
+
+def _take_os_hold(folder: Path) -> Optional[_OsHold]:
+    """Take the OS-held lock; None, with nothing held, when another process holds it (a live
+    purge) or its file cannot be opened."""
+    path = folder / _HELD
+    try:
+        import fcntl
+    except ImportError:
+        return _OsHold(path, None)
+    for _ in range(3):  # a purge that is letting go removes the file between the two steps
+        try:
+            fd = os.open(str(path), os.O_RDWR | os.O_CREAT | _NOFOLLOW | _NONBLOCK, 0o600)
+        except OSError:
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        except OSError:
+            os.close(fd)
+            return _OsHold(path, None)  # this filesystem has no flock
+        try:
+            if _same_file(fd, path):
+                return _OsHold(path, fd)
+        except OSError:
+            pass
+        os.close(fd)
+    return None
+
+
+def _os_held(folder: Path) -> bool:
+    """True when a live process holds the OS lock: a purge that has not let go."""
+    try:
+        import fcntl
+    except ImportError:
+        return False
+    try:
+        fd = os.open(str(folder / _HELD), os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
+    except OSError:
+        return False  # no purge made it, or the last one removed it
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)  # which also lets go of the shared flock just taken
+    return False
+
+
+class ExclusiveHold:
+    """Purge's exclusive hold: the exclusive lock file and the OS-held lock. Calling it
+    releases both (and removes the folder when nothing else is in it)."""
+
+    def __init__(self, lock: Lock, folder: Path, os_hold: _OsHold) -> None:
         self._lock = lock
         self._folder = folder
+        self._os_hold = os_hold
 
     def __call__(self) -> None:
         self._lock.release()
+        self._os_hold.release()
         try:
             self._folder.rmdir()
         except OSError:
@@ -138,19 +240,25 @@ def acquire_exclusive(paths: StorePaths) -> Optional[ExclusiveHold]:
     folder = lock_dir(paths)
     if not _ensure(folder):
         return None
+    os_hold = _take_os_hold(folder)
+    if os_hold is None:
+        return None
     lock = Lock(folder / _EXCLUSIVE, PURGE_STALE_S)
     try:
-        if not lock.acquire():
-            return None
+        taken = lock.acquire()
     except OSError:
+        taken = False
+    if not taken:
+        os_hold.release()
         return None
     deadline = time.monotonic() + WAIT_S
     while _others_live(folder):
         if time.monotonic() >= deadline:
             lock.release()
+            os_hold.release()
             return None
         time.sleep(_POLL_S)
-    return ExclusiveHold(lock, folder)
+    return ExclusiveHold(lock, folder, os_hold)
 
 
 @contextmanager

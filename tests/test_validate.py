@@ -606,6 +606,10 @@ class TestSkillContent(unittest.TestCase):
                     "1. Build it.", "1. Build it.\n%smd\n## Example\ntext\n%s" % (fence, fence))
                 self.assertIsNone(check_skill_content(DESCRIPTION, example, {}))
 
+    def test_an_inline_code_span_at_line_start_is_not_a_fence(self):
+        span = SKILL_BODY.replace("1. Build it.", "1. Build it.\n```x``` then more")
+        self.assertIsNone(check_skill_content(DESCRIPTION, span, {}))
+
 
 if __name__ == "__main__":
     unittest.main()

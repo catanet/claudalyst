@@ -14,7 +14,8 @@ counter that picks the backoff step lives in the job's payload. A usage limit ap
 whole account: it ends the loop and sets an account-wide cooldown (a `meta` key) that every
 worker of the account checks before it claims. A transient failure ends the loop too. The
 hourly budget counts distinct jobs, not model calls: a job that is retried keeps one run row,
-which does not count against its own retry.
+which does not count against its own retry, and is claimed before the jobs that have no place
+in the budget yet.
 
 After a segment job changes the store, the worker brings the repository's learned skill
 folders up to date (`deliver`) before the job ends, so a skill learned at a compaction is
@@ -26,9 +27,23 @@ group to ask the model about; otherwise it is finished at once (`nothing-to-merg
 
 A job waits (outcome `waiting-earlier`, no attempt counted) while an earlier range of the same
 session is pending or running, so a later job never commits the ledger past it. A job dropped
-after its retries commits the ledger to its end only when the ledger already reaches its start;
-that and the run's outcome are recorded before the job's last queue file is removed, and the
-next worker's recovery finishes a drop that was interrupted.
+after its retries commits the ledger to its end when the ledger already reaches its start, and
+otherwise leaves its range as a skip the ledger crosses once the work before it commits; that
+and the run's outcome are recorded before the job's last queue file is removed, and the next
+worker's recovery finishes a drop that was interrupted.
+
+Recovery keeps the outcome of work a job applied. The apply marks the job in its own transaction
+(`db.mark_job_applied`: a segment's apply, the pipeline's ledger commit, a merge's apply and
+judgment); a segment's apply marks only part of a segment job, and the commit that ends the job
+marks all of it. The mark outlives a retry, and the worker forgets it in the transaction that
+closes the run. A run recorded done stays done, and a marked job's run, left open or marked for
+another try, is closed as done; a segment job dropped with only part of its work applied keeps
+the reason `partially-applied`, so it counts in the hour and is still listed as a failure. A
+marked merge, all or nothing, is not asked of the model again. A job that applied nothing is
+never recorded done because other work covered its range or its group dissolved. Recovery
+drops it as usual; a claim finishes it without a model call (`already-done`,
+`nothing-to-merge`), where a run its worker left open takes that outcome and a run that
+recorded how its last attempt ended keeps it.
 
 A worker started by hand claims an account's jobs only when its shell resolves to that
 account (a scrubbed shell without the configuration variable resolves to none); a worker the
@@ -129,7 +144,9 @@ def start_run(conn: sqlite3.Connection, job: jobs.Job, account: str, budget: int
               now: float) -> bool:
     """Record the run unless the account has used its hourly budget; check and record are
     one transaction, so two workers cannot both take the last place. A retried job's own run
-    row is not counted against it: the row is reused, so the job keeps its place."""
+    row is not counted against it: the row is reused, so the job keeps its place. The row
+    starts afresh; the job's applied mark (`db.job_applied`) is kept, as an earlier attempt's
+    work stays applied (job ids are not reused)."""
     since = now - HOUR_S
     with db.transaction(conn):
         used = db.runs_since(conn, account, since)
@@ -141,12 +158,59 @@ def start_run(conn: sqlite3.Connection, job: jobs.Job, account: str, budget: int
     return True
 
 
-def _close_open_run(conn: sqlite3.Connection, job_id: str, now: float) -> None:
-    """Record a run left unfinished (its worker stopped after the job was applied) as done;
-    a run that has its outcome keeps it."""
+FINAL_OUTCOMES = ("done", "dropped")  # a run's outcome that no later step changes
+# The reason of a done run whose job applied some of its segments and was then dropped.
+PARTIAL_REASON = "partially-applied"
+
+
+def _run_outcome(conn: sqlite3.Connection, job_id: str) -> Optional[str]:
+    """The outcome on record for the job's run: None without a run row, "" while it is open
+    (started and not finished)."""
+    row = conn.execute("SELECT finished, outcome FROM runs WHERE job_id = ?",
+                       (job_id,)).fetchone()
+    if row is None:
+        return None
+    return (row["outcome"] or "") if row["finished"] is not None else ""
+
+
+def _close_applied_run(conn: sqlite3.Connection, job: jobs.Job, now: float,
+                       partial: Optional[str] = None) -> bool:
+    """When the job applied its own work (`db.job_applied`), record its run as done and forget
+    the mark, in one transaction, and return True: a run left unfinished (its worker stopped
+    after the apply) or marked for another try (a write after the apply failed). With
+    `partial`, a job that applied only part of its work (`db.job_applied_in_part`) keeps it as
+    the run's reason, so it is still listed as a failure. A final outcome (`FINAL_OUTCOMES`)
+    is kept. False, with nothing written, for a job that applied nothing, whatever other work
+    did since."""
     with db.transaction(conn):
-        conn.execute("UPDATE runs SET finished = ?, outcome = 'done', reason = NULL "
-                     "WHERE job_id = ? AND finished IS NULL", (now, job_id))
+        if not db.job_applied(conn, job.id):
+            return False
+        if _run_outcome(conn, job.id) not in FINAL_OUTCOMES:
+            reason = partial if db.job_applied_in_part(conn, job.id) else None
+            db.run_closed(conn, job.id, job.account, job.repo_id, job.created, "done", reason,
+                          now)
+        db.forget_job_applied(conn, job.id)
+    return True
+
+
+def _close_moot_run(conn: sqlite3.Connection, job: jobs.Job, outcome: str, now: float) -> None:
+    """Close the run of a job finished without a model call (`already-done`,
+    `nothing-to-merge`): as done when the job applied its own work (`_close_applied_run`);
+    otherwise a run its worker left open takes `outcome`, and a run that recorded how its last
+    attempt ended keeps it."""
+    with db.transaction(conn):
+        if not _close_applied_run(conn, job, now):
+            conn.execute("UPDATE runs SET finished = ?, outcome = ?, reason = NULL "
+                         "WHERE job_id = ? AND finished IS NULL", (now, outcome, job.id))
+
+
+def _finish_run(conn: sqlite3.Connection, job_id: str, outcome: str, reason: Optional[str],
+                at: float) -> None:
+    """`db.run_finished`, keeping a final outcome already on record: a job recorded done, or
+    decided dropped, is not relabeled by a later step of the same claim."""
+    with db.transaction(conn):
+        if _run_outcome(conn, job_id) not in FINAL_OUTCOMES:
+            db.run_finished(conn, job_id, outcome, reason, at)
 
 
 def _retries(job: jobs.Job) -> int:
@@ -186,14 +250,28 @@ def _delay(exc: Exception, retries: int) -> float:
     return float(BACKOFF_S[min(retries, len(BACKOFF_S) - 1)])
 
 
+def _current_generation(conn: sqlite3.Connection, job: jobs.Job) -> bool:
+    """True when the job was queued since the session's last ledger reset: its id is the one a
+    capture gives its range now (`jobs.segment_job_id`). A job queued before a reset, or one
+    whose id was replaced, is not."""
+    session_id = job.session_id or ""
+    return job.id == jobs.segment_job_id(session_id, job.start_offset,
+                                         db.ledger_generation(conn, session_id))
+
+
 def _commit_dropped(conn: sqlite3.Connection, job: jobs.Job) -> None:
-    """Move the ledger to the end of a dropped job's range when it already reaches the start,
-    across the skips it reaches too (`db.ledger_reach`), so later jobs of the session are not
-    held back by a range that will never be processed."""
+    """Take a dropped job's range out of the way of the session's later jobs, as it will never
+    be processed: the ledger moves to its end when it already reaches its start, across the
+    skips it reaches too (`db.ledger_reach`). Otherwise a range of the session's current
+    generation (`_current_generation`) is recorded as a skip (`db.ledger_skip_range`), crossed
+    once the work before it commits; a range queued before a reset is left alone, as it says
+    nothing about the transcript's new bytes."""
     if not job.session_id or job.end_offset is None:
         return
     if db.ledger_reach(conn, job.session_id) >= job.start_offset:
         db.ledger_commit(conn, job.session_id, job.end_offset, None)
+    elif _current_generation(conn, job):
+        db.ledger_skip_range(conn, job.session_id, job.start_offset, job.end_offset)
 
 
 def _record_drop(conn: sqlite3.Connection, job: jobs.Job, reason: str, now: float) -> None:
@@ -201,13 +279,25 @@ def _record_drop(conn: sqlite3.Connection, job: jobs.Job, reason: str, now: floa
     last queue file is removed: the ledger as `_commit_dropped` moves it, and the run's
     outcome. A job that never reached `start_run` gets a run row then, started at its
     creation, so the drop is on record; a dropped run takes no place in the hourly budget
-    (`db.runs_since`). Doing it
-    again changes nothing, so a drop interrupted after this is finished by the next worker's
-    recovery (`jobs.reclaim_stale`)."""
+    (`db.runs_since`).
+
+    A job that applied its own work is not dropped: a run recorded done keeps it and the
+    ledger, and a marked job's run left open or marked for another try is closed as done
+    (`_close_applied_run`), which keeps its place in the hourly budget. A job that applied only
+    some of its segments and never reached the commit that ends it is closed as done with the
+    reason `PARTIAL_REASON`, so the failure stays listed (`status`). Its range still goes out
+    of the way as for a drop: a job that stopped partway never commits the rest, and for one
+    whose own commit ended it the ledger is already past it. Work other jobs did does not
+    count. Doing it again changes nothing, so a drop interrupted after this is finished by the
+    next worker's recovery (`jobs.reclaim_stale`)."""
     with db.transaction(conn):
+        if _run_outcome(conn, job.id) == "done":
+            return
+        applied = _close_applied_run(conn, job, now, PARTIAL_REASON)
         _commit_dropped(conn, job)
-        db.run_closed(conn, job.id, job.account, job.repo_id, job.created, "dropped", reason,
-                      now)
+        if not applied:
+            db.run_closed(conn, job.id, job.account, job.repo_id, job.created, "dropped",
+                          reason, now)
 
 
 def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: float,
@@ -315,7 +405,7 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
     (`start_run`) is put back unchanged and the outcome is "budget"."""
     job = c.job
     if _already_done(conn, job):
-        _close_open_run(conn, job.id, clock())
+        _close_moot_run(conn, job, "already-done", clock())
         if jobs.finish(paths, c):
             outcome = "already-done"
         else:
@@ -328,9 +418,20 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
             return "dropped"
         log(paths, "job-lost", job=job.id, step="drop")
         return "lost"
+    if job.kind == "merge" and _close_applied_run(conn, job, clock()):
+        # An earlier attempt applied the merge and stopped, or failed, before its done write:
+        # asked again, the model would judge what is left of the group.
+        if jobs.finish(paths, c):
+            outcome = "done"
+        else:
+            outcome = "lost"
+            log(paths, "job-lost", job=job.id, step="finish")
+        log(paths, "job-finished", job=job.id, outcome=outcome, reason="already-applied")
+        return outcome
     if job.kind == "merge":
         group, why = upkeep.prepare_merge(conn, job)
         if not group:  # nothing to ask the model: no run, no budget
+            _close_moot_run(conn, job, "nothing-to-merge", clock())  # an earlier attempt's run
             outcome = "nothing-to-merge" if jobs.finish(paths, c) else "lost"
             log(paths, "job-finished", job=job.id, outcome=outcome, reason=why)
             return outcome
@@ -355,9 +456,11 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
             upkeep.process_merge(job, deps)
         else:
             pipeline.process_job(job, replace(deps, materialize=_delivery(deps, job, account)))
-        # Recorded before the queue file goes: a worker that stops in between leaves the file
-        # for recovery, which finds the job already done.
-        db.run_finished(conn, job.id, "done", None, clock())
+        # Recorded, and the job's applied mark forgotten, before the queue file goes: a worker
+        # that stops in between leaves the file for recovery, which finds the run done.
+        with db.transaction(conn):
+            db.run_finished(conn, job.id, "done", None, clock())
+            db.forget_job_applied(conn, job.id)
         if jobs.finish(paths, c):
             outcome = "done"
         else:
@@ -367,7 +470,7 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
         reason = type(exc).__name__
         outcome = handle_failure(paths, c, exc, clock(), conn)
     if outcome != "done":
-        db.run_finished(conn, job.id, outcome, reason, clock())
+        _finish_run(conn, job.id, outcome, reason, clock())
     log(paths, "job-finished", job=job.id, outcome=outcome, reason=reason)
     return outcome
 
@@ -397,7 +500,10 @@ def _loop(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, cfg:
         # The hourly budget is checked per job (`start_run`), so a retried job keeps its place.
         if _cooling_down(conn, account, now):
             return "usage-limit"
-        c = jobs.claim(paths, account, now)
+        # A job whose run the budget already counts is taken first: it keeps its place, so an
+        # older job the budget has no place for does not hold it back.
+        c = jobs.claim(paths, account, now,
+                       prefer=db.jobs_counted_since(conn, account, now - HOUR_S))
         if c is None:
             return "empty"
         try:
@@ -425,26 +531,28 @@ def _account_problem(env: Mapping[str, str], account: str, home: str) -> Optiona
     account the model runs would bill, or when a named account cannot be bound; None when
     they agree.
 
-    A named account is unbound in a scrubbed environment without the configuration variable.
     A worker started by hand (its environment lacks the `CLAUDALYST_WORKER` mark a spawned
     worker carries) is unbound unless its shell resolves to the account
-    (`accounts.shell_account`): a scrubbed shell without the variable cannot tell, not even
-    the default account. A spawned worker inherits its session's environment as is."""
+    (`accounts.shell_account`), whatever the shell names: a scrubbed shell without the variable
+    cannot tell, not even the default account. A spawned worker inherits its session's
+    environment as is: a named account is unbound in a scrubbed environment without the
+    configuration variable, and a variable naming another account is a mismatch."""
     if account != accounts.DEFAULT and not os.path.isabs(account):
         return "account-invalid"
-    if account != accounts.DEFAULT and not env.get("CLAUDE_CONFIG_DIR", ""):
-        if not accounts.from_transcript(env):
-            return "account-unbound"  # scrubbed and unnamed: the model run could not be bound
     expected = (account if account == accounts.DEFAULT
                 else os.path.normpath(os.path.abspath(account)))
-    if env.get("CLAUDE_CONFIG_DIR", ""):
-        resolved = accounts.resolve_account(env, None, Path(home))
-        if resolved.skip_reason is not None or resolved.key != expected:
-            return "account-mismatch"
     if env.get("CLAUDALYST_WORKER") != "1":
         shell = accounts.shell_account(env, Path(home))
         if shell is None or shell.skip_reason is not None or shell.key != expected:
             return "account-unbound"
+        return None
+    if account != accounts.DEFAULT and not env.get("CLAUDE_CONFIG_DIR", ""):
+        if not accounts.from_transcript(env):
+            return "account-unbound"  # scrubbed and unnamed: the model run could not be bound
+    if env.get("CLAUDE_CONFIG_DIR", ""):
+        resolved = accounts.resolve_account(env, None, Path(home))
+        if resolved.skip_reason is not None or resolved.key != expected:
+            return "account-mismatch"
     return None
 
 

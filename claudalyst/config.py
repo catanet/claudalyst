@@ -151,11 +151,25 @@ def _overrides(cls: Any, raw: Mapping[str, Any],
 
 def load_config(path: Path) -> Config:
     """The configuration at `path` (the store root's config file), defaults for anything absent
-    or invalid. An invalid `prefix` is logged to the store's log beside `path`."""
+    or invalid, and for a file that cannot be read (`read_config`). An invalid `prefix` is
+    logged to the store's log beside `path`."""
+    cfg = read_config(path)
+    return Config() if cfg is None else cfg
+
+
+def read_config(path: Path) -> Optional[Config]:
+    """The configuration at `path`, as `load_config` gives it, but None when the file is there
+    and reading it fails (an `OSError` other than its absence): what it holds is then unknown,
+    not the defaults. A file that does not exist, or whose text is not a JSON object, gives
+    the defaults, as every later read of it would."""
     try:
         with open(str(path), encoding="utf-8") as handle:
             raw = json.load(handle)
-    except (OSError, ValueError, RecursionError):  # RecursionError: nested past the parser
+    except FileNotFoundError:
+        return Config()
+    except OSError:
+        return None
+    except (ValueError, RecursionError):  # RecursionError: nested past the parser
         return Config()
     if not isinstance(raw, dict):
         return Config()

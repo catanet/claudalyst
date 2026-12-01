@@ -22,7 +22,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import (Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence,
+from typing import (Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set,
                     TextIO, Tuple)
 
 from . import db, deliver, hook, items, lifetime, review, settings, sync
@@ -32,7 +32,7 @@ from .gate import skip_reason
 from .identity import Repo, inside, resolve_repo
 from .locks import Lock
 from .log import LOG_NAME, log
-from .materialized import checkouts
+from .materialized import Rows, checkouts, has_rows
 from .paths import (MARKER_TEXT, StorePaths, current_platform, ensure_dirs, home_from_env,
                     purge_in_progress, store_paths, store_root)
 from .profile import environment_tag
@@ -55,7 +55,7 @@ HEAD_RECORDS = 40
 LINE_MAX = 64 * 1024  # a longer line in a transcript's head is skipped
 RECENT_RUNS = 10
 RECENT_FAILURES = 5
-PAUSED_AT = "paused-at:"  # meta key prefix: when the repository was paused (read by pipeline)
+PAUSED_AT = hook.PAUSED_AT  # meta key prefix: when the repository was paused (read by pipeline)
 MTIME_SLACK_S = 2.0  # a file system may round a modification time down by this much
 
 USAGE = ("usage: claudalyst worker --account KEY | upkeep --account KEY [--force] | "
@@ -562,26 +562,29 @@ def _capture(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
 
 
 def _queue_before_pause(ctx: _Context, conn: sqlite3.Connection, repo: Repo,
-                        cwd: str) -> float:
+                        cwd: str) -> Tuple[float, List[str]]:
     """Queue what each recorded session of the repository wrote before the pause, up to its
     transcript's current complete size (`hook.enqueue_segment`, oldest session first), under
-    the account it was recorded with; returns a time after every job's creation. The jobs run
-    although the repository is paused (`pipeline.paused_for`), at the account's next worker."""
+    the account it was recorded with. Returns a time after every job's creation, and every
+    session it looked at, whether its transcript could be measured or not (not written yet,
+    moved away, or unreadable for now): any of them may write on while paused, so they take
+    part in the pause (`hook.note_paused`). The jobs run although the repository is paused
+    (`pipeline.paused_for`), at the account's next worker."""
     base = time.time()
     ticks = itertools.count()
     hctx = replace(_hook_context(ctx), clock=lambda: base + next(ticks) * 0.001)
-    for row in conn.execute("SELECT session_id, transcript_path, account FROM sessions "
-                            "WHERE repo_id = ? ORDER BY last_seen, rowid",
-                            (repo.id,)).fetchall():
+    rows = conn.execute("SELECT session_id, transcript_path, account FROM sessions "
+                        "WHERE repo_id = ? ORDER BY last_seen, rowid", (repo.id,)).fetchall()
+    for row in rows:
         path = db.session_path(row["transcript_path"])
         try:
             grown = os.stat(path).st_size > db.ledger_get(conn, row["session_id"]).enqueued_offset
-        except OSError:
+        except OSError:  # not written yet, moved away, or unreadable for now: nothing queued
             continue
         if grown and skip_reason(ctx.env, path, repo, False, ctx.cfg.exclude_globs) is None:
             hook.enqueue_segment(hctx, conn, "pause", Account(db.account_key(row["account"]), None, None),
                                  repo, cwd, row["session_id"], path, None)
-    return max(time.time(), hctx.clock())
+    return max(time.time(), hctx.clock()), [row["session_id"] for row in rows]
 
 
 def _paused_at(conn: sqlite3.Connection, repo_id: str) -> Optional[float]:
@@ -594,48 +597,160 @@ def _paused_at(conn: sqlite3.Connection, repo_id: str) -> Optional[float]:
 def _skip_paused_period(conn: sqlite3.Connection, repo_id: str,
                         paused_at: Optional[float]) -> None:
     """Mark the repository's sessions that ran during the pause as enqueued up to their
-    transcript's current complete size, so the bytes written while learning was paused are
-    never learned from. A session ran during the pause when it started at or after
-    `paused_at` or its transcript changed since then; an older session keeps its offset, for
-    `backfill`. Without a recorded pause time every session is advanced. A session whose row
-    was last seen before the pause is older unless its transcript's `stat` shows a change
-    since then; one whose `stat` fails keeps its offset and is never marked. A missing
-    transcript (or a path through a file) is passed over; one that ran during the pause but
-    cannot be read is marked (`hook.UNMEASURED`), so its first size measurement afterwards
-    ends the paused period instead (`hook.enqueue_segment`). A measurement here ends any mark
-    an earlier resume left."""
+    transcript's current complete size (`_end_paused_period`), so the bytes written while
+    learning was paused are never learned from. A session ran during the pause when it
+    started at or after `paused_at` or its transcript changed since then; an older session
+    keeps its offset, for `backfill`. Without a recorded pause time every session is
+    advanced. A session whose row was last seen before the pause is older unless its
+    transcript's `stat` shows a change since then. When that `stat` fails, a session that
+    took part in this pause (`hook.note_paused`: the pause looked at it, measurable or not,
+    or a capture found the repository paused) is marked
+    (`hook.mark_unmeasured`), since it may have written meanwhile; any other keeps its offset
+    and is never marked, and a mark an earlier resume left on it loses the size that resume
+    saw (`hook.forget_resume_size`). The notes of the pause go. A session a capture noted as
+    taking part in this pause counts as one of the repository's sessions although its start
+    recorded another identity of its folder (one with no remote yet, or known by its path
+    while git was slow)."""
+    at = db.meta_get(conn, PAUSED_AT + repo_id)
     for row in conn.execute("SELECT session_id, transcript_path, last_seen FROM sessions "
-                            "WHERE repo_id = ?", (repo_id,)).fetchall():
+                            "WHERE repo_id = ? OR session_id IN (SELECT substr(key, ?) "
+                            "FROM meta WHERE substr(key, 1, ?) = ? AND value = ?)",
+                            (repo_id, len(hook.PAUSED_IN) + 1, len(hook.PAUSED_IN),
+                             hook.PAUSED_IN, at)).fetchall():
+        session_id = row["session_id"]
         path = Path(db.session_path(row["transcript_path"]))
+        took_part = at is not None and db.meta_get(conn, hook.PAUSED_IN + session_id) == at
+        conn.execute("DELETE FROM meta WHERE key = ?", (hook.PAUSED_IN + session_id,))
         if paused_at is not None and row["last_seen"] < paused_at:
             try:
                 if os.stat(str(path)).st_mtime < paused_at - MTIME_SLACK_S:
                     continue
             except OSError:
+                if took_part:
+                    hook.mark_unmeasured(conn, session_id, str(path))
+                else:
+                    hook.forget_resume_size(conn, session_id)
                 continue
-        try:
-            end = complete_size(path)
-        except (FileNotFoundError, NotADirectoryError):
-            continue
-        except OSError:
-            db.meta_set(conn, hook.UNMEASURED + row["session_id"], "1")
-            continue
-        conn.execute("DELETE FROM meta WHERE key = ?", (hook.UNMEASURED + row["session_id"],))
-        db.ledger_skip(conn, row["session_id"], end)
+        _end_paused_period(conn, session_id, path)
+
+
+def _end_paused_period(conn: sqlite3.Connection, session_id: str, path: Path) -> None:
+    """End, at a resume, the paused period of a session that ran during the pause: the range
+    up to its transcript's complete size now is marked taken (`db.ledger_skip`), and a record
+    still unfinished now was begun while paused, so it stays paused through its line end
+    (`hook.mark_unfinished`). A transcript measured below its enqueued offset was replaced by
+    a shorter file, or shrank and grew again while paused: what it holds is kept as paused
+    for the shrink (`db.ledger_skip_shorter`). A transcript that cannot be read, or is
+    missing (or behind a path through a file), is marked with the size its `stat` gives
+    (`hook.mark_unmeasured`), so its first measurement afterwards ends the paused period
+    instead and queues what follows (`hook.enqueue_segment`): a missing one restored later
+    has its paused bytes skipped. A measurement here ends any mark an earlier resume left."""
+    try:
+        end = complete_size(path)
+        seen = os.stat(str(path)).st_size
+    except OSError:
+        hook.mark_unmeasured(conn, session_id, str(path))
+        return
+    if end < db.ledger_get(conn, session_id).enqueued_offset:
+        db.ledger_skip_shorter(conn, session_id, end)
+    else:
+        db.ledger_skip(conn, session_id, end)
+    hook.mark_unfinished(conn, session_id, seen, end)
+
+
+def _unrecorded_sessions(ctx: _Context, conn: sqlite3.Connection, repo: Repo, since: float,
+                         here: Dict[str, bool]) -> List[Tuple[str, Path, float]]:
+    """The transcripts of the repository's sessions that no session start recorded under it
+    (one may have found the store busy while the repository was paused, or recorded another
+    identity of the same folder: one with no remote yet, or known by its path while git was
+    slow), changed at or after `since`, as `(session id, path, modification time)`. They are
+    found as `backfill` finds them, in the projects folders of every account the store
+    recorded a session for and of this shell's, by the folder each transcript names. `here`
+    keeps, for each such folder, whether it resolves to this repository, so a later scan with
+    it seldom runs git."""
+    keys = {db.account_key(r["account"])
+            for r in conn.execute("SELECT DISTINCT account FROM sessions")}
+    shell = shell_account(ctx.env, ctx.home)
+    if shell is not None and shell.skip_reason is None:
+        keys.add(shell.key)
+    found = []  # type: List[Tuple[str, Path, float]]
+    for key in sorted(keys):
+        projects = config_root_for(key, ctx.home) / "projects"
+        for mtime, name, path in _transcripts(projects, since):
+            session_id = name[:-len(".jsonl")]
+            if (not _SESSION_ID.match(session_id)
+                    or db.session_repo(conn, session_id) == repo.id):
+                continue
+            cwd = _recorded_cwd(path, session_id)
+            if cwd is None:
+                continue
+            if cwd not in here:
+                here[cwd] = os.path.isdir(cwd) and _belongs(cwd, repo.id)
+            if here[cwd]:
+                found.append((session_id, path, mtime))
+    return found
+
+
+class _Scan(NamedTuple):
+    paused_at: Optional[float]  # the pause it was made for; None: not paused, nothing found
+    begun: float  # when it began
+    found: List[Tuple[str, Path, float]]
+    here: Dict[str, bool]  # recorded folder -> resolves to this repository
+
+
+def _scan_before_resume(ctx: _Context, repo: Repo) -> _Scan:
+    """The repository's unrecorded sessions changed since its pause began
+    (`_unrecorded_sessions`), read before the resume's write transaction, which may wait for
+    the lock: the scan reads transcript heads and runs git."""
+    begun = time.time()
+    here = {}  # type: Dict[str, bool]
+    with closing(ctx.connect()) as conn:
+        row = db.repo_get(conn, repo.id)
+        paused_at = _paused_at(conn, repo.id)
+        if row is None or not row.paused or paused_at is None:
+            return _Scan(None, begun, [], here)
+        found = _unrecorded_sessions(ctx, conn, repo, paused_at - MTIME_SLACK_S, here)
+    return _Scan(paused_at, begun, found, here)
+
+
+def _end_unrecorded(ctx: _Context, conn: sqlite3.Connection, repo: Repo, scan: _Scan,
+                    paused_at: float) -> None:
+    """End, under the resume's write transaction, the paused period of the sessions no
+    session start recorded under this repository (`_unrecorded_sessions`): those the scan
+    before it found, and those changed since that scan began, found again here with its
+    folders so git seldom runs under the lock. A scan made for another pause counts for
+    nothing: all changed since this pause began are found here. A session recorded under this
+    repository since is left to `_skip_paused_period`. A note that a session takes part in
+    this pause goes; one for another repository's pause stays for that resume."""
+    same = scan.paused_at == paused_at
+    since = max(scan.begun, paused_at) if same else paused_at
+    late = _unrecorded_sessions(ctx, conn, repo, since - MTIME_SLACK_S, scan.here)
+    paths = {session_id: path for session_id, path, _ in (scan.found if same else []) + late}
+    at = db.meta_get(conn, PAUSED_AT + repo.id)
+    for session_id, path in paths.items():
+        if db.meta_get(conn, hook.PAUSED_IN + session_id) == at:
+            conn.execute("DELETE FROM meta WHERE key = ?", (hook.PAUSED_IN + session_id,))
+        if db.session_repo(conn, session_id) != repo.id:
+            _end_paused_period(conn, session_id, path)
 
 
 def _pause(args: Sequence[str], ctx: _Context, stdout: TextIO, paused: bool) -> int:
     """Pause or resume learning for the current folder, under the identity the hook uses
     (a plain folder is learned from by its path, so it can be paused).
 
-    Pausing first queues what the repository's sessions wrote before it, and records the pause
-    time in `meta` (`paused-at:<repo>`). Resuming skips what the sessions that ran during the
-    pause wrote meanwhile, and clears the pause time. The state check, the queueing and the
-    change are one write transaction, so overlapping pauses and resumes run one after another."""
+    Pausing first queues what the repository's sessions wrote before it, records the pause
+    time in `meta` (`paused-at:<repo>`), and notes the sessions that take part in the pause.
+    Resuming skips what the sessions that ran during the pause wrote meanwhile, including
+    sessions no session start recorded under the repository (`_scan_before_resume`,
+    `_end_unrecorded`), and clears the pause time. Pausing queues only the sessions recorded
+    under it: one recorded under another identity of its folder loses its text from before
+    the pause when it writes during it. The state check, the queueing and the change are one write
+    transaction, so overlapping pauses and resumes run one after another."""
     if _parse(args)[0]:
         raise _Usage()
     cwd = _cwd()
     repo = resolve_repo(cwd, timeout=GIT_TIMEOUT_S)
+    scan = None if paused else _scan_before_resume(ctx, repo)
     with closing(ctx.connect()) as conn, db.transaction(conn):
         # One write transaction from the check to the change: a second pause or resume waits
         # for this one and then sees its result.
@@ -643,12 +758,18 @@ def _pause(args: Sequence[str], ctx: _Context, stdout: TextIO, paused: bool) -> 
         was_paused = row is not None and row.paused
         if paused and not was_paused:
             now = time.time()
+            taking_part = []  # type: List[str]
             if inside(repo.root, cwd):  # never queue for a folder outside its root
-                now = _queue_before_pause(ctx, conn, repo, cwd)
+                now, taking_part = _queue_before_pause(ctx, conn, repo, cwd)
             db.meta_set(conn, PAUSED_AT + repo.id, repr(now))
+            for session_id in taking_part:
+                hook.note_paused(conn, session_id, repo.id)
             db.set_paused(conn, repo.id, True)
         elif not paused and was_paused:
-            _skip_paused_period(conn, repo.id, _paused_at(conn, repo.id))
+            paused_at = _paused_at(conn, repo.id)
+            _skip_paused_period(conn, repo.id, paused_at)
+            if paused_at is not None and scan is not None:
+                _end_unrecorded(ctx, conn, repo, scan, paused_at)
             db.set_paused(conn, repo.id, False)
             conn.execute("DELETE FROM meta WHERE key = ?", (PAUSED_AT + repo.id,))
         else:
@@ -936,22 +1057,70 @@ def _is_store(paths: StorePaths) -> bool:
     return version >= 1
 
 
-def _purge_checkout(ctx: _Context, conn: sqlite3.Connection, repo_id: str,
-                    root: str) -> Tuple[bool, List[Path]]:
-    """Remove the learned folders of one checkout of a repository (`sync.remove_all_learned`).
-    Returns whether that finished, and the folders kept because they hold files the user
-    changed or added (`user-files-kept`). Not finished when the lock was busy or a removal
-    failed or met a link: the rows are then still the record of which folders are ours."""
+def _checkout_repo(conn: sqlite3.Connection, repo_id: str, root: str) -> Repo:
     row = db.repo_get(conn, repo_id)
-    repo = (Repo(repo_id, "path", "", root, None) if row is None
+    return (Repo(repo_id, "path", "", root, None) if row is None
             else Repo(row.id, row.kind, row.identity, root, row.common_dir))
+
+
+def _purge_checkout(ctx: _Context, conn: sqlite3.Connection, repo_id: str, root: str) -> bool:
+    """Remove the learned folders of one checkout of a repository (`sync.remove_all_learned`);
+    True when that finished. A folder left in place holds files the user changed or added
+    (`user-files-kept`), or its SKILL.md no longer carries the id it recorded (`no-id`,
+    `foreign-id`): it is added to `purge-kept` in the transaction that drops its row
+    (`sync.record_purge_kept`), so a purge stopped at any point still names it once it
+    finishes (an ordinary run that settles a removal the purge left records it too). Not
+    finished when the lock was busy or a removal failed or met a link: the rows are then still
+    the record of which folders are ours."""
+    repo = _checkout_repo(conn, repo_id, root)
     user_skills = ctx.home / ".claude" / "skills"
-    report = sync.remove_all_learned(conn, ctx.paths, repo, ctx.home, user_skills)
     skills = sync.skills_dir_for(repo, ctx.home, user_skills)
-    kept = [skills / c.folder for c in report.conflicts
-            if c.kind == sync.USER_FILES_KEPT and skills is not None]
+
+    def kept(folder: str) -> None:
+        if skills is not None:
+            sync.record_purge_kept(conn, skills / folder)
+
+    report = sync.remove_all_learned(conn, ctx.paths, repo, ctx.home, user_skills, kept)
     return not report.busy and not any(
-        c.kind in (sync.UNSAFE_PATH, sync.IO_ERROR) for c in report.conflicts), kept
+        c.kind in (sync.UNSAFE_PATH, sync.IO_ERROR) for c in report.conflicts)
+
+
+def _still_kept(conn: sqlite3.Connection, ctx: _Context) -> List[Path]:
+    """The recorded kept folders a finished purge names: those still there, not empty, and
+    that no row records (a record that outlived a refused purge can name a folder the user
+    deleted since, or one a later sync wrote again). One the user emptied since it was kept
+    is removed here (`_removed_if_empty`), as a removal removes a recorded folder found empty."""
+    recorded = set()  # type: Set[Path]
+    user_skills = ctx.home / ".claude" / "skills"
+    for repo_id, root in checkouts(conn):
+        skills = sync.skills_dir_for(_checkout_repo(conn, repo_id, root), ctx.home, user_skills)
+        if skills is not None:
+            rows = Rows(conn, repo_id, root)
+            recorded.update(skills / f for state in rows.by_state.values() for f in state)
+    return [f for f in sync.purge_kept(conn)
+            if os.path.lexists(str(f)) and f not in recorded and not _removed_if_empty(f)]
+
+
+def _removed_if_empty(folder: Path) -> bool:
+    """Remove a recorded kept folder that is now empty; True when it went. Only a folder
+    reached without a link (its real path is the recorded one) is removed: anything else, and
+    a folder that is not empty, stays and is named."""
+    path = str(folder)
+    try:
+        if os.path.realpath(path) != path or not stat.S_ISDIR(os.lstat(path).st_mode):
+            return False
+        os.rmdir(path)
+    except OSError:
+        return False
+    return True
+
+
+def _skipped_missing(conn: sqlite3.Connection, repo_id: str, root: str) -> bool:
+    """True when rows of the checkout are left after its purge finished. That purge drops every
+    row it reaches, so the checkout or its skills folder was not there: moved, renamed, or
+    unmounted (an unmounted mount point can leave an empty folder). Its learned folders come
+    back with it, and the user deletes them by hand."""
+    return has_rows(conn, repo_id, root)
 
 
 def _shown_path(path: Path, home: Path) -> str:
@@ -1002,11 +1171,14 @@ def _remove_store(paths: StorePaths, release: Callable[[], None]) -> bool:
         failed = True
     if failed or _store_entries_left(paths):
         return False
-    for last in [Path(str(paths.db) + s) for s in ("", "-wal", "-shm", "-journal")]:
+    # The sidecars before the database (the caller closed it, checkpointed): a sidecar that
+    # cannot go keeps the database, with the notices a retry prints.
+    for last in [Path(str(paths.db) + s) for s in ("-journal", "-wal", "-shm", "")]:
         try:
             _unlink(last)
         except OSError:
             failed = True
+            break
     if failed:
         return False  # the marker stays while the database does, so a retry still finds a store
     try:
@@ -1094,22 +1266,29 @@ def _purge(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
     if hold is None:
         raise review.Refused("store-busy")
     try:
-        kept = _purge_held(ctx, hold)
+        kept, missing = _purge_held(ctx, hold)
     finally:
         hold()
     _say(stdout, "purged")
     for folder in kept:
         _say(stdout, "kept %s: it holds files changed or added since Claudalyst wrote it; "
                      "delete it by hand" % _shown_path(folder, ctx.home))
+    for root in missing:
+        _say(stdout, "skipped %s: the checkout or its .claude/skills folder was not found; "
+                     "delete its learned folders by hand if they come back"
+             % _shown_path(root, ctx.home))
     return 0
 
 
-def _purge_held(ctx: _Context, hold: lifetime.ExclusiveHold) -> List[Path]:
+def _purge_held(ctx: _Context, hold: lifetime.ExclusiveHold) -> Tuple[List[Path], List[Path]]:
     """The purge itself, under the exclusive store-lifetime hold, which it refreshes before
-    each checkout; the learned folders kept for the user's files. A hold found lost at a
-    refresh (another purge took it over) stops the purge there, and right before the store is
-    removed, a shared holder that got in meanwhile (`hold.confirm`) stops it too: both refuse
-    it as `store-busy`, with the store and its marker kept for a retry."""
+    each checkout; the learned folders kept for the user's files, with those an earlier purge
+    that did not finish kept (`_still_kept`), and the checkouts skipped because they were
+    missing while learned folders were recorded there (`_skipped_missing`).
+    A hold found lost at a refresh (another purge took it over) stops the purge there, and
+    right before the store is removed, a shared holder that got in meanwhile (`hold.confirm`)
+    stops it too: both refuse it as `store-busy`, with the store and its marker kept for a
+    retry."""
     locks = _take_store_locks(ctx)
     if locks is None:
         raise review.Refused("store-busy")
@@ -1121,25 +1300,41 @@ def _purge_held(ctx: _Context, hold: lifetime.ExclusiveHold) -> List[Path]:
     try:
         _mark_purging(ctx.paths)
         complete = True
-        kept = []  # type: List[Path]
+        missing = []  # type: List[Path]
         with closing(ctx.connect()) as conn:
+            # Until the store is gone, an ordinary run that settles a removal this purge left
+            # records a folder it keeps (`sync._purge_recorder`), so a retry still names it.
+            db.meta_set(conn, sync.PURGE_STARTED, "1")
             for repo_id, root in checkouts(conn):  # a main checkout, its work trees, clones
                 if not hold.refresh():
                     raise review.Refused("store-busy")
-                done, left = _purge_checkout(ctx, conn, repo_id, root)
+                done = _purge_checkout(ctx, conn, repo_id, root)
                 complete = done and complete
-                kept.extend(left)
+                if done and Path(root) not in missing and _skipped_missing(conn, repo_id, root):
+                    missing.append(Path(root))
+            kept = _still_kept(conn, ctx)
+            # Everything into the database file, so its sidecars can go first.
+            complete = _checkpointed(conn) and complete
         if not hold.confirm():
             raise review.Refused("store-busy")
         if not complete or not _remove_store(ctx.paths, release):
             raise review.Refused("purge-incomplete")
-        return kept
+        return kept, missing
     finally:
         release()
         try:
             _unlink(ctx.paths.purging)  # a purge that did not finish blocks nobody
         except OSError:
             pass
+
+
+def _checkpointed(conn: sqlite3.Connection) -> bool:
+    """Copy the write-ahead log into the database file; False when that did not finish."""
+    try:
+        busy, log, done = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+    except sqlite3.Error:
+        return False
+    return not busy and log == done
 
 
 COMMANDS = frozenset((

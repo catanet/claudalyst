@@ -3,7 +3,7 @@
 import math
 import re
 from collections import Counter
-from typing import List, Optional, Pattern, Tuple
+from typing import Dict, List, Optional, Pattern, Sequence, Tuple, Union
 
 REDACTED = "[REDACTED]"
 
@@ -155,19 +155,30 @@ def _redact_run(match: "re.Match") -> str:
     return REDACTED if _run_is_secret(match.group(0)) else match.group(0)
 
 
-def _home_regex(home: str) -> Optional[Pattern]:
-    home = (home or "").rstrip("/\\")
-    if len(home) < 2:
+Homes = Union[str, Sequence[str]]  # one home folder, or every one the process knows
+
+
+def _home_regex(homes: Homes) -> Optional[Pattern]:
+    """One pattern for every spelling of every home, longest first, so a home nested in
+    another is replaced whole. A drive-letter home matches in any case."""
+    forms = {}  # type: Dict[str, bool]
+    for home in ([homes] if isinstance(homes, str) else homes):
+        home = (home or "").rstrip("/\\")
+        if len(home) < 2:
+            continue
+        back = home.replace("/", "\\")
+        fold = bool(re.match(r"[A-Za-z]:", home))
+        for form in (home, home.replace("\\", "/"), back, back.replace("\\", "\\\\")):
+            forms[form] = forms.get(form, False) or fold
+    if not forms:
         return None
-    back = home.replace("/", "\\")
-    forms = {home, home.replace("\\", "/"), back, back.replace("\\", "\\\\")}
-    body = "|".join(re.escape(f) for f in sorted(forms, key=len, reverse=True))
-    flags = re.IGNORECASE if re.match(r"[A-Za-z]:", home) else 0
-    return re.compile("(?:" + body + r")(?![\w.-])", flags)
+    body = "|".join(("(?i:" + re.escape(f) + ")") if forms[f] else re.escape(f)
+                    for f in sorted(forms, key=len, reverse=True))
+    return re.compile("(?:" + body + r")(?![\w.-])")
 
 
-def scrub(text: str, home: str) -> str:
-    """Remove secrets and replace the home folder with `~`.
+def scrub(text: str, home: Homes) -> str:
+    """Remove secrets and replace the home folder (or each of several) with `~`.
 
     The home folder is replaced before the high-entropy layer, so a redaction
     can never cut into the home path.
@@ -199,7 +210,7 @@ _HOME_PATTERNS = [
 ]
 
 
-def has_home_path(text: str, home: str) -> bool:
+def has_home_path(text: str, home: Homes) -> bool:
     """True if the text holds an absolute home path."""
     home_re = _home_regex(home)
     if home_re is not None and home_re.search(text):

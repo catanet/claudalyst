@@ -234,10 +234,14 @@ class _Collected:
 
     def read(self, rel: str) -> Optional[bytes]:
         """Like peek, for a manifest: the digest of its bytes is remembered for the
-        fingerprint. A file read again whose bytes changed meanwhile marks the scan partial,
-        since what was parsed from the first read may not match the bytes fingerprinted."""
+        fingerprint. A file read again whose bytes changed, or that is gone, meanwhile marks
+        the scan partial, since what was parsed from the first read may not match the bytes
+        fingerprinted."""
         data = self.peek(rel)
-        if data is not None:
+        if data is None:
+            if rel in self.hashed:
+                self.partial = True
+        else:
             digest = hashlib.sha256(data).digest()
             if self.hashed.get(rel, digest) != digest:
                 self.partial = True
@@ -582,6 +586,33 @@ def _solc_tag(out: _Collected, major: str, minor: str) -> None:
     out.add("solc", "%s.%s" % (major, minor))
 
 
+_REGEX_AFTER = frozenset("=(,:;[!&|?{+-*%<>~^\n")
+
+
+def _regex_end(text: str, index: int) -> int:
+    """Index just past a regex literal that starts at the `/` at `index`, or -1 when that
+    `/` is not one: a literal follows an operator or a line start, closes on its line, and
+    may hold quotes and `/` inside a `[...]` class."""
+    back = index - 1
+    while back >= 0 and text[back] in " \t":
+        back -= 1
+    if back >= 0 and text[back] not in _REGEX_AFTER:
+        return -1
+    size, pos, in_class = len(text), index + 1, False
+    while pos < size and text[pos] != "\n":
+        char = text[pos]
+        if char == "\\":
+            pos += 1
+        elif char == "[":
+            in_class = True
+        elif char == "]":
+            in_class = False
+        elif char == "/" and not in_class:
+            return pos + 1
+        pos += 1
+    return -1
+
+
 def _strip_js_comments(text: str) -> str:
     """Remove `//` and `/* */` comments that sit outside string literals."""
     result = []  # type: List[str]
@@ -606,6 +637,10 @@ def _strip_js_comments(text: str) -> str:
             end = text.find("*/", index + 2)
             index = size if end < 0 else end + 1
             result.append(" ")
+        elif char == "/" and _regex_end(text, index) > 0:
+            end = _regex_end(text, index)
+            result.append(text[index:end])
+            index = end - 1
         else:
             result.append(char)
         index += 1
@@ -626,6 +661,8 @@ def _balanced_end(text: str, start: int) -> int:
                 quote = ""
         elif char in "\"'`":
             quote = char
+        elif char == "/" and _regex_end(text, index) > 0:
+            index = _regex_end(text, index) - 1
         elif char == "{":
             depth += 1
         elif char == "}":
@@ -654,6 +691,10 @@ def _in_strings(text: str) -> bytearray:
         elif char in "\"'`":
             quote = char
             inside[index] = 1
+        elif char == "/" and _regex_end(text, index) > 0:
+            end = _regex_end(text, index)
+            inside[index:end] = b"\x01" * (end - index)
+            index = end - 1
         index += 1
     return inside
 
@@ -906,20 +947,35 @@ def scan(root: Path) -> Profile:
     return Profile(tags=ordered, fingerprint=digest.hexdigest(), partial=out.partial)
 
 
-def _readme(root: Path, limit: int = MAX_README_BYTES) -> Optional[bytes]:
-    """The first README file among the first MAX_LIST_ENTRIES entries of the root."""
+def _readme_read(root: Path, limit: int = MAX_README_BYTES) -> Tuple[Optional[bytes], bool]:
+    """(the first README file among the first MAX_LIST_ENTRIES entries of the root, whether
+    the folder or a README in it could not be read)."""
     try:
         real_root = Path(root).resolve()
         with Dir.root(str(real_root)) as folder, closing(folder.names()) as listing:
             names = sorted(itertools.islice(listing, MAX_LIST_ENTRIES))
     except (OSError, RuntimeError):
-        return None
+        return None, True
+    failed = False
     for name in names:
         if name.lower().split(".")[0] == "readme":
-            data = _read(real_root, name, cap=limit, strict=False)
+            data, outcome = _fetch(real_root, name, cap=limit, strict=False)
             if data is not None:
-                return data
-    return None
+                return data, failed
+            failed = failed or outcome == FAILED
+    return None, failed
+
+
+def _readme(root: Path, limit: int = MAX_README_BYTES) -> Optional[bytes]:
+    """The first README file among the first MAX_LIST_ENTRIES entries of the root."""
+    return _readme_read(root, limit)[0]
+
+
+def readme_absent(root: Path) -> bool:
+    """Whether the repository is confirmed to have no README: none was found and nothing
+    that could be one failed to read."""
+    data, failed = _readme_read(root)
+    return data is None and not failed
 
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")

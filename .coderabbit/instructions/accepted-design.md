@@ -47,6 +47,20 @@ billed, or a removed lesson coming back without the person acting.
   modification time. Bare `capture` picks the latest session of the repository on the shell's
   account, while the learn skill always passes `--session`.
 - **Pause.** While paused, session work is skipped, but folder edits are imported at resume.
+  Privacy comes first: a missed lesson is accepted, learning paused text is not. Known limits:
+  - A session whose start was never recorded, or recorded another identity of its folder (before
+    a remote was added, or while git was slow), is found at resume only in the account folders
+    the store recorded and the shell's own. One that changed during the pause loses its text
+    from before the pause.
+  - A transcript replaced by a shorter file is not learned again below the paused stretch it
+    reaches.
+  - A transcript replaced during the pause is detected only by its size: a range queued before
+    the replacement is read from the new file if the worker finds that file at least as long as
+    what was queued.
+  - A session whose transcript a resume cannot find or `stat` ends its paused period at its next
+    measurement: what it writes between the resume and then is not learned. A transcript the
+    pause could not measure loses its text from before the pause too, unless the resume finds it
+    unchanged since the pause.
 - **Delivery and versions.** A failed delivery after a successful apply is retried at the next
   session start; it is not a job failure. Superseded versions live in the version history.
 

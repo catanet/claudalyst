@@ -841,7 +841,7 @@ class FileWorkTest(unittest.TestCase):
         self.assertNotIn(UNCONFIRMED_LINE, md.read_text(encoding="utf-8"))
         self.assertEqual(self.work(), [])
 
-    @unittest.skipIf(os.geteuid() == 0, "root reads any folder")
+    @unittest.skipIf(getattr(os, "geteuid", lambda: 1)() == 0, "root reads any folder")
     def test_an_unreadable_folder_in_the_store_copy_keeps_the_work(self):
         skill = self.published()
         extra = self.env.paths.skills / skill.id / "extra"

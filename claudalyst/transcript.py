@@ -195,7 +195,10 @@ def _human_text(content) -> Tuple[str, bool]:
 
 
 def complete_size(path: Path) -> int:
-    """Bytes up to and including the last newline; 0 when there is none."""
+    """Bytes up to and including the last newline; 0 when there is none.
+
+    The backward scan is unbounded, so the read is proportional to the unfinished last record.
+    """
     with open(str(path), "rb") as f:
         f.seek(0, 2)
         size = f.tell()

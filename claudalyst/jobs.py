@@ -10,7 +10,7 @@ import time
 import uuid
 from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
+from typing import AbstractSet, Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from claudalyst.fsutil import atomic_write_text
 from claudalyst.log import log
@@ -239,14 +239,16 @@ def enqueue(paths: StorePaths, job: Job) -> Path:
     raise OSError("could not enqueue job")
 
 
-def claim(paths: StorePaths, account: str, now: float) -> Optional[Claimed]:
-    """Move the oldest eligible job of this account to running/; None when none is left."""
-    eligible = [(job.created, path.name, path, job)
+def claim(paths: StorePaths, account: str, now: float,
+          prefer: AbstractSet[str] = frozenset()) -> Optional[Claimed]:
+    """Move the oldest eligible job of this account to running/, an eligible job named in
+    `prefer` before any other; None when none is left."""
+    eligible = [(job.id not in prefer, job.created, path.name, path, job)
                 for path, job in _scan(paths, paths.jobs_pending, "pending")
                 if job.account == account and job.not_before <= now]
-    eligible.sort()
+    eligible.sort(key=lambda entry: entry[:3])
     paths.jobs_running.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for _created, _name, path, scanned in eligible:
+    for _other, _created, _name, path, scanned in eligible:
         job_id = scanned.id
         token = uuid.uuid4().hex
         target = paths.jobs_running / ("%s.%s.json" % (job_id, token))

@@ -41,7 +41,12 @@ BUSY_TIMEOUT_S = 0.2  # a busy store makes the hook skip its work
 CATCH_UP_SESSIONS = 5  # recent sessions a session start looks at for transcript growth
 _NOT_LEARNED_LATER = ("paused", "excluded")  # the skipped period is never learned from
 ROOT_MISMATCH = "root-mismatch"  # the repository's top folder does not hold the session's
-UNMEASURED = "resume-unmeasured:"  # meta key prefix: a session resume could not measure
+UNMEASURED = "resume-unmeasured:"  # meta key prefix: a session whose paused period is open
+_SIZE_AT_RESUME = "size="  # a resume mark's value: the transcript's byte size it saw
+_NO_SIZE = "unknown"  # a resume mark's value: no size bounds its paused period
+RESUME_SCAN_BYTES = 65536  # the bytes read per step when looking for a line end
+PAUSED_AT = "paused-at:"  # meta key prefix `cli pause` writes: when the repository was paused
+PAUSED_IN = "paused-in:"  # meta key prefix: the `PAUSED_AT` value of a pause a session was in
 _STORE_ERRORS = (sqlite3.Error, OSError, db.SchemaTooNew)
 
 
@@ -167,16 +172,15 @@ def _catch_up(conn: sqlite3.Connection, ctx: HookContext, account: Account, repo
         (repo.id, db.account_value(account.key), session_id, CATCH_UP_SESSIONS)).fetchall()
     for row in reversed(recent):
         path = db.session_path(row["transcript_path"])
-        if db.meta_get(conn, UNMEASURED + row["session_id"]) is not None:
-            # A session resume could not measure is measured now even without growth, so its
-            # mark ends there, or goes with a transcript that is gone (`enqueue_segment`).
-            enqueue_segment(ctx, conn, "session-start", account, repo, cwd,
-                            row["session_id"], path, None)
-            continue
-        try:
-            grown = os.stat(path).st_size > db.ledger_get(conn, row["session_id"]).enqueued_offset
-        except OSError:
-            continue
+        # A session resume could not measure is measured now even without growth, so its
+        # mark ends there, or goes with a transcript that is gone (`enqueue_segment`).
+        grown = db.meta_get(conn, UNMEASURED + row["session_id"]) is not None
+        if not grown:
+            try:
+                grown = (os.stat(path).st_size
+                         > db.ledger_get(conn, row["session_id"]).enqueued_offset)
+            except OSError:
+                continue
         if grown and skip_reason(ctx.env, path, repo, False, ()) is None:
             enqueue_segment(ctx, conn, "session-start", account, repo, cwd,
                             row["session_id"], path, None)
@@ -323,13 +327,93 @@ def _gone(path: str) -> bool:
     return False
 
 
+def mark_unmeasured(conn: sqlite3.Connection, session_id: str, transcript: str) -> None:
+    """Mark a session whose transcript a resume could not measure (`UNMEASURED`), because it
+    is unreadable or missing, with the transcript's byte size then when a `stat` gives one:
+    its paused period runs through the line that holds the last byte of that size, which its
+    next measurement places (`_paused_end`). Without a size, that measurement stands in for
+    the resume."""
+    try:
+        value = _SIZE_AT_RESUME + str(os.stat(transcript).st_size)
+    except OSError:
+        value = _NO_SIZE
+    db.meta_set(conn, UNMEASURED + session_id, value)
+
+
+def mark_unfinished(conn: sqlite3.Connection, session_id: str, seen: int, end: int) -> None:
+    """After a resume measured a session's transcript at complete size `end` and byte size
+    `seen`: a record still unfinished then (`seen` past `end`) was begun while paused, so its
+    whole line is paused, through a line end a later measurement places (the mark keeps
+    `seen`, `_paused_end`); otherwise the session's mark goes."""
+    if seen > end:
+        db.meta_set(conn, UNMEASURED + session_id, _SIZE_AT_RESUME + str(seen))
+    else:
+        conn.execute("DELETE FROM meta WHERE key = ?", (UNMEASURED + session_id,))
+
+
+def forget_resume_size(conn: sqlite3.Connection, session_id: str) -> None:
+    """Keep a session's resume mark, if it has one, without the size an earlier resume saw.
+    A later resume that cannot tell whether the transcript changed during its pause calls
+    this: bytes past that size may have been written during the later pause, so the next
+    measurement ends the paused period at the size it measures."""
+    conn.execute("UPDATE meta SET value = ? WHERE key = ?", (_NO_SIZE, UNMEASURED + session_id))
+
+
+def note_paused(conn: sqlite3.Connection, session_id: str, repo_id: str) -> None:
+    """Record that a session takes part in its repository's current pause (`PAUSED_IN`, with
+    the pause's `PAUSED_AT` value): the pause looked at it, whether its transcript could be
+    measured or not, or a capture measured it while paused. A resume that cannot `stat` such
+    a session's transcript marks it
+    (`mark_unmeasured`) instead of keeping its offset as for a session older than the pause.
+    Without a recorded pause time nothing is noted."""
+    at = db.meta_get(conn, PAUSED_AT + repo_id)
+    if at is not None:
+        db.meta_set(conn, PAUSED_IN + session_id, at)
+
+
+def _paused_end(transcript: str, mark: str, end: int, start: int, seen: int
+                ) -> Tuple[int, Optional[str]]:
+    """Where the paused period of a marked session ends, and the mark it leaves (None: no
+    mark), given its transcript's complete size `end` and byte size `seen`, both measured now,
+    and the ledger's enqueued offset `start` (a line end, at most `end`).
+
+    The paused period runs through the line holding the last byte the resume saw: the mark's
+    size, or `seen` when the mark holds none (this measurement stands in for the resume) or
+    when the transcript is smaller now. A record unfinished at the resume was begun while
+    paused, so its whole line is paused. The scan reads forward from that byte to the first
+    line end, with no fixed window. When that line is not complete within `end`, or the
+    transcript cannot be read, the period ends at `end` and the mark keeps the size for the
+    next measurement. A size at or below `start` ends nothing."""
+    digits = mark[len(_SIZE_AT_RESUME):] if mark.startswith(_SIZE_AT_RESUME) else ""
+    limit = min(int(digits), seen) if digits.isascii() and digits.isdigit() else seen
+    if limit <= start:
+        return start, None
+    at = limit - 1  # the last byte seen: its line ends at the first line end from here
+    try:
+        with open(transcript, "rb") as handle:
+            handle.seek(at)
+            while at < end:
+                chunk = handle.read(min(RESUME_SCAN_BYTES, end - at))
+                if not chunk:
+                    break
+                found = chunk.find(b"\n")
+                if found >= 0:
+                    return at + found + 1, None
+                at += len(chunk)
+    except OSError:
+        pass
+    return end, _SIZE_AT_RESUME + str(limit)
+
+
 def _unreadable(ctx: HookContext, conn: sqlite3.Connection, event: str, session_id: str,
                 transcript: str) -> Tuple[Optional[Job], Optional[str]]:
     """Skip a capture whose transcript could not be measured. A transcript that is gone is
-    never measured again, so the session's resume mark (`UNMEASURED`) is deleted with it."""
+    never measured again, so the session's resume mark (`UNMEASURED`) is deleted with it. The
+    mark and the transcript's absence are read under the write lock, as the mark is deleted,
+    so a pause and resume cannot mark the session again in between."""
     key = UNMEASURED + session_id
-    if _gone(transcript) and db.meta_get(conn, key) is not None:
-        with db.transaction(conn):
+    with db.transaction(conn):
+        if db.meta_get(conn, key) is not None and _gone(transcript):
             conn.execute("DELETE FROM meta WHERE key = ?", (key,))
     log(ctx.paths, "capture-skipped", hook=event, reason="transcript-unreadable",
         session=session_id)
@@ -367,57 +451,74 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
     """Enqueue the part of a transcript that no job covers yet as one job.
 
     Returns `(job, None)`, or `(None, why)` when nothing was enqueued. The range runs from the
-    ledger's enqueued offset to the end of the last complete line and is marked taken in the
-    same transaction, so ranges are fixed and never overlap. The transcript is declared shorter
+    ledger's enqueued offset to the end of the last complete line, measured under the write
+    transaction that marks it taken, so ranges are fixed and never overlap, and no pause or
+    resume commits between the measurement and the range. The transcript is declared shorter
     (a range that ends before it starts, which the worker turns into a ledger reset) only when
-    its complete size, measured again under that transaction, is below the offset. `reason` is
-    a skip reason from `_NOT_LEARNED_LATER` (or None): nothing is enqueued for it, and the
-    range is marked taken so that resuming later does not learn from the skipped period. The
-    caller's pause check is only a fast path: the pause is read again under the transaction,
-    so a pause or resume that commits in between decides (`_pause_now`). A session marked
-    `resume-unmeasured:` (a resume could not measure its transcript) is not queued: its size,
-    measured again under the transaction and so after that resume, ends its paused period, so
-    the range up to it is marked taken and the mark is cleared (`paused-period`). A transcript
-    that is gone takes the mark with it (`_unreadable`). `hint` is stored in the job.
+    that complete size is below the offset. `reason` is a skip reason from `_NOT_LEARNED_LATER`
+    (or None): nothing is enqueued for it, and the range is marked taken so that resuming
+    later does not learn from the skipped period. The caller's pause check is only a fast
+    path: the pause is read again under the transaction (`_pause_now`), and a capture that
+    finds the repository paused notes the session as taking part in the pause
+    (`note_paused`). A session marked `resume-unmeasured:` (its paused period is still open)
+    has the range up to where that period ends marked taken (`_paused_end`: through the line
+    holding the last byte the resume saw, or without a size the last byte now), and what
+    follows is queued as usual (`paused-period` when nothing does); the mark stays while that
+    line is unfinished. A skipped or still paused stretch of a transcript measured below the
+    offset (replaced by a shorter file, or shrunk and grown again) is measured from its start
+    and kept for the shrink (`db.ledger_skip_shorter`), so the ledger restarts past it. A
+    transcript that is gone takes the mark with it (`_unreadable`). `hint` is stored in the
+    job.
     """
     if _weaker_than_recorded(conn, session_id, repo):
         log(ctx.paths, "capture-skipped", hook=event, reason="repo-uncertain",
             session=session_id)
         return None, "repo-uncertain"
-    end = _size_of(transcript)
-    if end is None:
-        return _unreadable(ctx, conn, event, session_id, transcript)
     with db.transaction(conn):
-        # Read and written under the write lock: two captures cannot take one range.
+        # Measured, read and written under the write lock: two captures cannot take one
+        # range, and a pause or resume commits before the measurement or after the range.
+        end = _size_of(transcript)
+        if end is None:
+            return _unreadable(ctx, conn, event, session_id, transcript)
         start = db.ledger_get(conn, session_id).enqueued_offset
         generation = db.ledger_generation(conn, session_id)
-        if end < start:
-            # Measured before the write lock, so another capture may since have queued past
-            # it: the transcript shrank only when its complete size now is below the offset.
-            fresh = _size_of(transcript)
-            if fresh is None:
+        mark = db.meta_get(conn, UNMEASURED + session_id)
+        if mark is not None:
+            # A resume left this session's paused period open. The period up to
+            # `_paused_end` is marked taken, unqueued, and what was written after it is queued
+            # as usual. A transcript now below the offset was replaced, or shrank and grew:
+            # its paused period, measured from its start, is kept for the shrink, and it is
+            # declared shorter below.
+            try:
+                seen = os.stat(transcript).st_size
+            except OSError:
                 return _unreadable(ctx, conn, event, session_id, transcript)
-            end = fresh
-        if db.meta_get(conn, UNMEASURED + session_id) is not None:
-            # Resume could not measure this transcript. The resume committed its mark before
-            # this transaction began, while `end` may have been measured before the resume:
-            # the size measured now is where the paused period ends, so everything up to it
-            # is marked taken, unqueued.
-            resumed = _size_of(transcript)
-            if resumed is None:
-                return _unreadable(ctx, conn, event, session_id, transcript)
-            db.ledger_skip(conn, session_id, resumed)
-            conn.execute("DELETE FROM meta WHERE key = ?", (UNMEASURED + session_id,))
-            log(ctx.paths, "capture-skipped", hook=event, reason="paused-period",
-                session=session_id)
-            return None, "paused-period"
+            shorter = end < start
+            cut, left = _paused_end(transcript, mark, end, 0 if shorter else start, seen)
+            if left is None:
+                conn.execute("DELETE FROM meta WHERE key = ?", (UNMEASURED + session_id,))
+            else:
+                db.meta_set(conn, UNMEASURED + session_id, left)
+            if shorter:
+                db.ledger_skip_shorter(conn, session_id, cut)
+            else:
+                db.ledger_skip(conn, session_id, cut)
+                start = db.ledger_get(conn, session_id).enqueued_offset
+                if end == start:
+                    log(ctx.paths, "capture-skipped", hook=event, reason="paused-period",
+                        session=session_id)
+                    return None, "paused-period"
         reason = _pause_now(ctx, conn, repo, transcript, reason)
         if reason is not None:
+            note_paused(conn, session_id, repo.id)
             log(ctx.paths, "capture-skipped", hook=event, reason=reason,
                 session=session_id)
+            # Resuming later must not learn from the period that was skipped, nor a shrink
+            # restart below it in a transcript now shorter than the offset.
             if end > start:
-                # Resuming later must not learn from the period that was skipped.
                 db.ledger_skip(conn, session_id, end)
+            elif end < start:
+                db.ledger_skip_shorter(conn, session_id, end)
             return None, reason
         if end == start:
             log(ctx.paths, "capture-skipped", hook=event, reason="no-new-data",

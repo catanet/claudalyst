@@ -176,6 +176,39 @@ class DbTests(unittest.TestCase):
         db.ledger_reset(self.conn, "s2", 0)  # a reset forgets the skips
         self.assertEqual(db.ledger_reach(self.conn, "s2"), 0)
 
+    def test_a_skipped_range_ahead_of_the_commit_waits_for_the_work_before_it(self):
+        db.ledger_skip_range(self.conn, "s1", 200, 300)
+        db.ledger_skip_range(self.conn, "s1", 200, 300)  # recorded again: nothing changes
+        db.ledger_skip_range(self.conn, "s1", 250, 250)  # an empty range: nothing to record
+        db.ledger_commit(self.conn, "s1", 150, "r150")
+        self.assertEqual(db.ledger_get(self.conn, "s1").offset, 150)
+        db.ledger_commit(self.conn, "s1", 200, "r200")
+        self.assertEqual(db.ledger_get(self.conn, "s1").offset, 300)
+        db.ledger_skip_range(self.conn, "s1", 100, 250)  # already committed: nothing to record
+        self.assertIsNone(db.meta_get(self.conn, db.LEDGER_SKIPS_PREFIX + "s1"))
+
+    def test_a_shrink_restarts_past_the_skipped_bytes_the_shorter_file_holds(self):
+        db.ledger_mark_enqueued(self.conn, "s1", 100)
+        db.ledger_skip(self.conn, "s1", 200)  # skipped while paused
+        db.ledger_mark_enqueued(self.conn, "s1", 300)
+        db.ledger_commit(self.conn, "s1", 300, "r300")  # a commit crosses the skip
+        db.ledger_skip_range(self.conn, "s1", 300, 400)  # a dropped job's range is not skipped
+        self.assertEqual([db.ledger_skipped_within(self.conn, "s1", n) for n in (50, 150, 450)],
+                         [0, 150, 200])
+        db.ledger_reset(self.conn, "s1", 150)  # what lies past the restart goes
+        self.assertEqual(db.ledger_skipped_within(self.conn, "s1", 450), 150)
+        db.ledger_reset(self.conn, "s1", 0)
+        self.assertEqual(db.ledger_skipped_within(self.conn, "s1", 450), 0)
+
+    def test_a_stretch_skipped_in_a_shorter_transcript_counts_only_for_the_shrink(self):
+        db.ledger_mark_enqueued(self.conn, "s1", 500)
+        db.ledger_skip_shorter(self.conn, "s1", 120)  # measured below the offset while paused
+        entry = db.ledger_get(self.conn, "s1")
+        self.assertEqual((entry.offset, entry.enqueued_offset, db.ledger_reach(self.conn, "s1")),
+                         (0, 500, 0))
+        self.assertEqual([db.ledger_skipped_within(self.conn, "s1", n) for n in (80, 200)],
+                         [80, 120])
+
     def test_runs_since_leaves_out_dropped_runs(self):
         now = 1_000_000.0
         db.run_started(self.conn, "j1", "acct", "repo", now - 10)

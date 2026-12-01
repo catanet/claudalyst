@@ -1,3 +1,4 @@
+import errno
 import unittest
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List
@@ -885,6 +886,54 @@ class SaveSkillTest(ReviewCase):
                 v = self.save(s, **fields)
                 self.assertEqual((v.ok, v.reason), (False, code))
                 self.assertEqual(got(self.conn, s.id).version, 1)
+
+    def test_a_retry_of_a_committed_save_succeeds_and_a_different_edit_is_stale(self):
+        s = self.skill()
+        fields = review.edit_fields(s)
+        fields["description"] = "Use when publishing a library"
+        with mock.patch.object(items, "do_files", side_effect=OSError(errno.ENOSPC, "full")):
+            first = review.save(self.conn, self.env.paths, s.id, dict(fields), self.ctx(s))
+        self.assertEqual((first.ok, first.reason), (True, review.FILES_PENDING))
+        saved = got(self.conn, s.id)
+        retry = review.save(self.conn, self.env.paths, s.id, dict(fields), self.ctx(s))
+        self.assertEqual((retry.ok, retry.reason), (True, None))
+        again = got(self.conn, s.id)
+        self.assertEqual((again.revision, again.version, again.confirmations),
+                         (saved.revision, saved.version, saved.confirmations))
+        mirror = (self.env.paths.skills / s.id / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn("publishing a library", mirror)  # the retry replayed the queued files
+        other = dict(fields, description="Use when shipping a library")
+        v = review.save(self.conn, self.env.paths, s.id, other, self.ctx(s))
+        self.assertEqual((v.ok, v.reason), (False, "stale"))
+        items.set_status(self.conn, s.id, "unconfirmed")
+        v = review.save(self.conn, self.env.paths, s.id, dict(fields), self.ctx(s))
+        self.assertEqual((v.ok, v.reason), (False, "stale"))  # the item changed since
+
+    def test_a_retry_is_checked_like_a_fresh_request(self):
+        s = self.skill()
+        fields = review.edit_fields(s)
+        fields["description"] = "Use when publishing a library"
+        with mock.patch.object(items, "do_files", side_effect=OSError(errno.ENOSPC, "full")):
+            review.save(self.conn, self.env.paths, s.id, dict(fields), self.ctx(s))
+        elsewhere = self.ctx(s, repo_id="repo-b", in_scope={})
+        v = review.save(self.conn, self.env.paths, s.id, dict(fields), elsewhere)
+        self.assertEqual((v.ok, v.reason), (False, "not-in-scope"))
+        v = review.save(self.conn, self.env.paths, s.id, dict(fields, files=["bogus.sh"]),
+                        self.ctx(s))
+        self.assertEqual((v.ok, v.reason), (False, "files-fixed"))
+        v = review.save(self.conn, self.env.paths, s.id,
+                        dict(fields, files=sorted(got(self.conn, s.id).files)), self.ctx(s))
+        self.assertEqual((v.ok, v.reason), (True, None))
+
+    def test_a_stale_request_with_a_lone_surrogate_is_refused_not_raised(self):
+        r = self.rule()
+        fields = review.edit_fields(r)
+        fields["why"] = "the CI rejects unformatted code, again"
+        self.assertTrue(review.save(self.conn, self.env.paths, r.id, dict(fields),
+                                    self.ctx(r)).ok)
+        v = review.save(self.conn, self.env.paths, r.id, dict(fields, why="bad \ud800 text"),
+                        self.ctx(r))
+        self.assertEqual((v.ok, v.reason), (False, "stale"))
 
     def test_a_skill_not_made_by_claudalyst_is_never_edited(self):
         s = self.skill(created_by_claudalyst=False)

@@ -14,7 +14,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple, Union
+from typing import Dict, Iterator, List, Optional, Set, Tuple, Union
 
 BUSY_TIMEOUT_S = 10.0
 SCHEMA_VERSION = 5
@@ -472,13 +472,14 @@ def ledger_mark_enqueued(conn: sqlite3.Connection, session_id: str, offset: int)
 
 
 LEDGER_SKIPS_PREFIX = "ledger-skips:"  # meta key prefix: a session's skips not yet committed
+LEDGER_SKIPPED_PREFIX = "ledger-skipped:"  # meta key prefix: every stretch a session skipped
 
 
-def _skips(conn: sqlite3.Connection, session_id: str) -> List[Tuple[int, int]]:
-    """The session's skipped stretches the committed offset has not crossed yet, as
-    `(start, end)` pairs sorted by start; an entry that is not such a pair is left out."""
+def _pairs(conn: sqlite3.Connection, key: str) -> List[Tuple[int, int]]:
+    """The `(start, end)` pairs stored under `key`, sorted by start; an entry that is not
+    such a pair is left out."""
     try:
-        value = json.loads(meta_get(conn, LEDGER_SKIPS_PREFIX + session_id) or "[]")
+        value = json.loads(meta_get(conn, key) or "[]")
     except ValueError:
         return []
     pairs = []  # type: List[Tuple[int, int]]
@@ -489,13 +490,32 @@ def _skips(conn: sqlite3.Connection, session_id: str) -> List[Tuple[int, int]]:
     return sorted(pairs)
 
 
-def _set_skips(conn: sqlite3.Connection, session_id: str,
-               skips: List[Tuple[int, int]]) -> None:
-    key = LEDGER_SKIPS_PREFIX + session_id
-    if skips:
-        meta_set(conn, key, json.dumps([list(pair) for pair in skips]))
+def _set_pairs(conn: sqlite3.Connection, key: str, pairs: List[Tuple[int, int]]) -> None:
+    if pairs:
+        meta_set(conn, key, json.dumps([list(pair) for pair in pairs]))
     else:
         conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+
+
+def _skips(conn: sqlite3.Connection, session_id: str) -> List[Tuple[int, int]]:
+    """The session's skipped stretches the committed offset has not crossed yet."""
+    return _pairs(conn, LEDGER_SKIPS_PREFIX + session_id)
+
+
+def _set_skips(conn: sqlite3.Connection, session_id: str,
+               skips: List[Tuple[int, int]]) -> None:
+    _set_pairs(conn, LEDGER_SKIPS_PREFIX + session_id, skips)
+
+
+def _joined(pairs: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """The pairs with the ones that overlap or adjoin joined into one."""
+    out = []  # type: List[Tuple[int, int]]
+    for start, end in sorted(pairs):
+        if out and start <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], end))
+        else:
+            out.append((start, end))
+    return out
 
 
 def _across(offset: int, skips: List[Tuple[int, int]]) -> int:
@@ -518,7 +538,9 @@ def ledger_skip(conn: sqlite3.Connection, session_id: str, offset: int) -> None:
     excluded stretch), and record it as a skip, joined to a skip it adjoins. The committed
     offset is not moved here: a job published without its ledger write is invisible to the
     ledger, so the skip is crossed only when a commit reaches its start (`ledger_commit`), and
-    never ahead of earlier outstanding work. Neither offset moves backward."""
+    never ahead of earlier outstanding work. Neither offset moves backward. The stretch is
+    also kept after a commit crosses it, for a transcript that shrinks
+    (`ledger_skipped_within`)."""
     with transaction(conn):
         start = ledger_get(conn, session_id).enqueued_offset
         if offset <= start:
@@ -530,6 +552,45 @@ def ledger_skip(conn: sqlite3.Connection, session_id: str, offset: int) -> None:
         else:
             skips.append((start, offset))
         _set_skips(conn, session_id, skips)
+        key = LEDGER_SKIPPED_PREFIX + session_id
+        _set_pairs(conn, key, _joined(_pairs(conn, key) + [(start, offset)]))
+
+
+def ledger_skip_shorter(conn: sqlite3.Connection, session_id: str, offset: int) -> None:
+    """Keep the stretch from 0 to `offset` as skipped, for a shrink only
+    (`ledger_skipped_within`): a paused or excluded stretch of a transcript measured below
+    its enqueued offset, so replaced by a shorter file or shrunk and grown again. Neither
+    offset moves: the next capture declares the transcript shorter, and the ledger restarts
+    past the stretch. What the shorter file kept from before is not learned again."""
+    if offset <= 0:
+        return
+    with transaction(conn):
+        key = LEDGER_SKIPPED_PREFIX + session_id
+        _set_pairs(conn, key, _joined(_pairs(conn, key) + [(0, offset)]))
+
+
+def ledger_skipped_within(conn: sqlite3.Connection, session_id: str, size: int) -> int:
+    """Where the ledger of a session whose transcript shrank to the complete size `size`
+    restarts: past the last stretch it skipped (`ledger_skip`, `ledger_skip_shorter`, while
+    paused or excluded) that the shorter transcript still holds, cut at `size`, so a
+    transcript that kept those bytes never has them queued; 0 when it holds none."""
+    ends = [min(end, size) for start, end in _pairs(conn, LEDGER_SKIPPED_PREFIX + session_id)
+            if start < size]
+    return max(ends, default=0)
+
+
+def ledger_skip_range(conn: sqlite3.Connection, session_id: str, start: int,
+                      end: int) -> None:
+    """Record the range from `start` to `end`, already enqueued, as a skip: it will never be
+    processed (a dropped job), so a commit that reaches its start crosses it
+    (`ledger_commit`), never ahead of the work before it. Neither offset moves here. A range
+    that is empty, already committed or already recorded changes nothing."""
+    with transaction(conn):
+        if end <= start or end <= ledger_get(conn, session_id).offset:
+            return
+        skips = _skips(conn, session_id)
+        if not any(s <= start and end <= e for s, e in skips):
+            _set_skips(conn, session_id, sorted(skips + [(start, end)]))
 
 
 def ledger_commit(conn: sqlite3.Connection, session_id: str, offset: int,
@@ -575,9 +636,13 @@ def ledger_generation(conn: sqlite3.Connection, session_id: str) -> int:
 
 def ledger_reset(conn: sqlite3.Connection, session_id: str, offset: int) -> None:
     """Set both offsets to a value, backward included, and forget the record id and the skips.
-    The session's generation goes up by one."""
+    Of the stretches kept for a shrink (`ledger_skipped_within`), only what lies before the
+    value stays. The session's generation goes up by one."""
     with transaction(conn):
         _set_skips(conn, session_id, [])
+        key = LEDGER_SKIPPED_PREFIX + session_id
+        _set_pairs(conn, key, [(start, min(end, offset)) for start, end in _pairs(conn, key)
+                               if start < offset])
         meta_set(conn, LEDGER_GENERATION_PREFIX + session_id,
                  str(ledger_generation(conn, session_id) + 1))
         conn.execute(
@@ -623,14 +688,56 @@ def run_closed(conn: sqlite3.Connection, job_id: str, account: str, repo_id: Opt
             (job_id, account_value(account), repo_id, started, at, outcome, reason))
 
 
+JOB_APPLIED_PREFIX = "job-applied:"  # meta key prefix: a job that applied its own work
+_JOB_APPLIED_PART = "part"  # the mark's value while the job applied only some of its work
+
+
+def mark_job_applied(conn: sqlite3.Connection, job_id: str, complete: bool = True) -> None:
+    """Record that the job applied its own work: all of it, or with `complete` false only some
+    of it (a segment of a job that has not reached its end). A partial mark never replaces a
+    complete one. Written in the transaction of the apply, so a worker that stops before it
+    records the run leaves the fact for the next one; the worker forgets it when it closes the
+    run (`forget_job_applied`)."""
+    if complete:
+        meta_set(conn, JOB_APPLIED_PREFIX + job_id, "1")
+        return
+    with transaction(conn):
+        conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING",
+                     (JOB_APPLIED_PREFIX + job_id, _JOB_APPLIED_PART))
+
+
+def job_applied(conn: sqlite3.Connection, job_id: str) -> bool:
+    """True when the job applied its own work, in full or in part (`mark_job_applied`), and
+    its run was not closed since."""
+    return meta_get(conn, JOB_APPLIED_PREFIX + job_id) is not None
+
+
+def job_applied_in_part(conn: sqlite3.Connection, job_id: str) -> bool:
+    """True when the job's mark says it applied only some of its work (`mark_job_applied`)."""
+    return meta_get(conn, JOB_APPLIED_PREFIX + job_id) == _JOB_APPLIED_PART
+
+
+def forget_job_applied(conn: sqlite3.Connection, job_id: str) -> None:
+    with transaction(conn):
+        conn.execute("DELETE FROM meta WHERE key = ?", (JOB_APPLIED_PREFIX + job_id,))
+
+
+_COUNTED_RUNS = ("FROM runs WHERE account = ? AND started >= ? "
+                 "AND (outcome IS NULL OR outcome != 'dropped')")
+
+
 def runs_since(conn: sqlite3.Connection, account: str, since: float) -> int:
     """The account's runs started at or after `since`, the hourly budget's count; a dropped
     run is left out, so a drop never takes a place in the budget."""
-    row = conn.execute(
-        "SELECT COUNT(*) AS n FROM runs WHERE account = ? AND started >= ? "
-        "AND (outcome IS NULL OR outcome != 'dropped')",
-        (account_value(account), since)).fetchone()
+    row = conn.execute("SELECT COUNT(*) AS n " + _COUNTED_RUNS,
+                       (account_value(account), since)).fetchone()
     return int(row["n"])
+
+
+def jobs_counted_since(conn: sqlite3.Connection, account: str, since: float) -> Set[str]:
+    """The jobs whose runs `runs_since` counts."""
+    return {row["job_id"] for row in conn.execute("SELECT job_id " + _COUNTED_RUNS,
+                                                  (account_value(account), since))}
 
 
 def recent_runs(conn: sqlite3.Connection, limit: int) -> List[sqlite3.Row]:

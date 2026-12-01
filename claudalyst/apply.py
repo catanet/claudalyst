@@ -55,7 +55,10 @@ one line, the word and character limits, and the tombstones of this repository a
 repository it lives in, any repository for a user-wide rule), or `Stale` is raised.
 
 A retire whose `replaced_by` names an existing rule raises `Stale` unless that rule is still live
-and in scope, read inside the transaction.
+and in scope, read inside the transaction. A retire whose replacement (the named rule, or the rule
+a `candidate:<n>` resolves to, which is an existing rule when the create states it again) is a
+rule this call retires, itself included, is `ignored` whatever order the retires run in: no rule
+is archived under a replacement archived in the same call.
 
 A `PatchRule.old` is a span that must start at exactly one position of the stored text at
 apply time (overlapping matches count, `validate.occurs_once`); the new text is the stored text
@@ -98,7 +101,8 @@ form `candidate:<n>` resolves to the first rule created from candidate n in this
   evidence   a new rule equal to an existing one added only evidence to it
   ignored    nothing changed: the rule was already archived, the repository already holds
              the shared item, the skip's `covered_by` is not a live item in scope for the
-             repository, or the retire is not of the candidate's target
+             repository, or the retire is not of the candidate's target or its replacement
+             is a rule this call retires
 A skip without `covered_by` changes nothing and is not listed.
 
 Besides the records `items.put` and `items.set_status` write, each confirmation,
@@ -109,7 +113,7 @@ change record, and a patch that changes the status records `status:unconfirmed`.
 import dataclasses
 import sqlite3
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 
 from . import db, items
 from .config import Config, load_config
@@ -143,6 +147,7 @@ class ApplyContext:
     max_skills: int = _DEFAULT_MAX_SKILLS
     prefix: str = _DEFAULT_PREFIX
     personal_rules: Optional[str] = None  # `hold` or `immediate`; None reads the configuration
+    job_id: Optional[str] = None  # marked as applied in part (`db.mark_job_applied`)
 
 
 @dataclass
@@ -369,7 +374,10 @@ def _patch_skill(ctx: ApplyContext, op: PatchSkill, files: _Files) -> Applied:
     return Applied("patch_skill", op.id, "patched")
 
 
-def _retire(ctx: ApplyContext, op: RetireRule, created: Dict[int, str]) -> Applied:
+def _retire(ctx: ApplyContext, op: RetireRule, created: Dict[int, str],
+            retiring: Set[str]) -> Applied:
+    """Archive the rule, unless its replacement is a rule this call retires (`retiring`, the
+    rule itself included): then nothing is replaced and the retire is ignored."""
     if (_off_target(ctx, op.candidate, None, op.id)
             or _target(ctx, op.id, ("archived",)) is not None):
         return Applied("retire_rule", op.id, "ignored")
@@ -384,9 +392,9 @@ def _retire(ctx: ApplyContext, op: RetireRule, created: Dict[int, str]) -> Appli
             replacement = created.get(int(match.group(1)))
             if replacement is None:
                 raise ValueError("replacement candidate created no rule: %s" % op.replaced_by)
-            if replacement == op.id:  # the new rule was this one: nothing is replaced
-                return Applied("retire_rule", op.id, "ignored")
-        elif _target(ctx, replacement, items.LIVE) is None:
+        if replacement in retiring:
+            return Applied("retire_rule", op.id, "ignored")
+        if not match and _target(ctx, replacement, items.LIVE) is None:
             raise Stale("replacement is not a live rule in scope: %s" % replacement)
         item.replaced_by = replacement
         items.put(ctx.conn, item)
@@ -456,7 +464,9 @@ def _write_files(ctx: ApplyContext, files: _Files) -> None:
 
 
 def apply_operations(ctx: ApplyContext, ops: List[Operation], skips: List[Skip]) -> List[Applied]:
-    """Apply the operations and skips of one answer all together or not at all."""
+    """Apply the operations and skips of one answer all together or not at all. The job in
+    `ctx.job_id` is marked as having applied part of its work (`db.mark_job_applied`, not
+    complete: the job's own commit that ends it says that) in the same transaction."""
     if ctx.conn.in_transaction:
         raise RuntimeError("apply_operations must not run inside an open transaction")
     if ctx.personal_rules is None:
@@ -487,6 +497,8 @@ def apply_operations(ctx: ApplyContext, ops: List[Operation], skips: List[Skip])
     with db.transaction(ctx.conn):
         if not items.claim_segment(ctx.conn, ctx.segment_ref, ctx.at):
             return []  # another run applied this segment: nothing is applied twice
+        if ctx.job_id:
+            db.mark_job_applied(ctx.conn, ctx.job_id, complete=False)
         for create in creates:
             applied = _create(ctx, create)
             created.setdefault(create.candidate, applied.item_id)
@@ -494,7 +506,8 @@ def apply_operations(ctx: ApplyContext, ops: List[Operation], skips: List[Skip])
         result.extend(_create_skill(ctx, op, files) for op in skill_creates)
         result.extend(_patch(ctx, op) for op in patches)
         result.extend(_patch_skill(ctx, op, files) for op in skill_patches)
-        result.extend(_retire(ctx, op, created) for op in retires)
+        retiring = {op.id for op in retires}
+        result.extend(_retire(ctx, op, created, retiring) for op in retires)
         result.extend(_share(ctx, op) for op in shares)
         result.extend(_unshare(ctx, op) for op in unshares)
         for skip in sorted(skips, key=lambda s: (s.candidate, s.covered_by or "")):

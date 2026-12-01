@@ -160,6 +160,14 @@ class TestLauncher(unittest.TestCase):
         self.assertEqual(done.returncode, 0)
         self.assertEqual(done.stdout, b"")
 
+    def test_bare_name_from_inside_hooks_folder_finds_the_entry_script(self):
+        _shim(self.bin, "python3", self.record)
+        done = subprocess.run(
+            ["/bin/sh", "launch.sh", "status"], input=b"",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env(),
+            cwd=str(ROOT / "hooks"), timeout=60)
+        self.assertEqual(done.returncode, 0, done.stdout)
+
     def test_worker_run_prints_nothing(self):
         _shim(self.bin, "python3", self.record)
         done = self.run_hook("session-start", CLAUDALYST_WORKER="1")

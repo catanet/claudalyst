@@ -5,7 +5,7 @@ import sqlite3
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, Optional
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 from unittest import mock
 
 from claudalyst import db, edits, items, materialized, review, sync, validate
@@ -46,6 +46,13 @@ class ChangesCase(SyncCase):
             return []
         lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
         return [line for line in lines if line.get("event") == event]
+
+    def pause(self, paused: bool = True) -> None:
+        """Pause or resume learning in the repository. `run_sync` still runs detection: as a
+        run that read the state before a pause completed."""
+        db.repo_insert_if_absent(self.conn, db.RepoRow(id=self.repo.id, kind="remote",
+                                                       identity="i", root="r", common_dir=None))
+        db.set_paused(self.conn, self.repo.id, paused)
 
     def tombstoned_here(self) -> List[str]:
         return [t.item_id for t in items.tombstones_for(self.conn, self.repo.id)
@@ -699,6 +706,29 @@ class SharedEditTest(ChangesCase):
         self.assertEqual(parsed.item_id, fork.id)
         self.assertIn("my way", text)
 
+    def test_an_edit_in_another_checkout_keeps_what_the_copy_took_in_the_first(self):
+        shared = self.valid("shared", repos=[self.repo.id, self.repo2.id])
+        moved = self.get(shared)
+        moved.body = moved.body.replace("Check shared.", "Check shared again.")
+        items.put(self.conn, moved)  # the original's version number meets the copy's below
+        wt = fake_worktree(self.root, self.work / "wt")
+        wt_repo = resolve_repo(str(wt))
+        self.run_sync()
+        self.run_sync(repo=wt_repo)
+        self.edit_skill_md("shared", "1. Do shared.", "1. Do shared my way.")
+        self.run_sync()  # the copy, made in this checkout
+        self.edit_skill_md("shared", "my way.", "my way, twice.")
+        self.run_sync()  # imported into the copy
+        path = wt / ".claude" / "skills" / (PREFIX + "shared") / "SKILL.md"
+        path.write_text(path.read_text(encoding="utf-8").replace("None known.", "Watch out."),
+                        encoding="utf-8")
+        report = self.run_sync(repo=wt_repo)
+        self.assertEqual((report.imported, report.conflicts), ([PREFIX + "shared"], []))
+        [copy] = self.copies()
+        for text in (copy.body, path.read_text(encoding="utf-8")):
+            self.assertIn("my way, twice.", text)
+            self.assertIn("Watch out.", text)
+
     def test_a_copy_left_half_written_is_taken_up_by_the_next_run(self):
         real_put = materialized.Rows.put
         for crash in ("write", "row"):
@@ -730,6 +760,41 @@ class SharedEditTest(ChangesCase):
                 self.assertEqual(parsed.item_id, fork.id)
                 self.assertIn("my way", text)
                 self.assertEqual(self.run_sync(repo=self.repo2).written, [])
+
+
+class PauseTest(ChangesCase):
+    def test_a_pause_completed_after_the_run_decided_to_learn_holds_edits_until_resume(self):
+        root2 = fake_repo(self.work / "other", remote="https://example.test/acme/other.git")
+        shared = self.valid("shared", repos=[self.repo.id, resolve_repo(str(root2)).id])
+        own = self.valid("own")
+        self.valid("gone")
+        self.run_sync()
+        self.pause()
+        texts = {name: self.edit_skill_md(name, "1. Do %s." % name, "1. Do %s my way." % name)
+                 for name in ("shared", "own")}
+        shutil.rmtree(str(self.folder("gone")))
+        report = self.run_sync()
+        self.assertEqual((report.imported, report.tombstoned, report.written), ([], [], []))
+        for name, text in texts.items():
+            self.assertEqual(self.skill_md(name).read_text(encoding="utf-8"), text)
+        self.assertEqual((self.get(own).body, self.get(shared).body), (own.body, shared.body))
+        self.assertEqual(([i for i in items.live(self.conn) if i.forked_from],
+                          self.tombstoned_here()), ([], []))
+        self.pause(False)
+        report = self.run_sync()
+        self.assertEqual((sorted(report.imported), report.tombstoned),
+                         ([PREFIX + "own", PREFIX + "shared"], [PREFIX + "gone"]))
+        self.assertIn("my way", self.get(own).body)
+
+    def test_a_formatting_edit_during_a_pause_is_left_as_written_until_resume(self):
+        self.valid("x")
+        self.run_sync()
+        self.pause()
+        text = self.edit_skill_md("x", "1. Do x.", "1. Do x.   ")
+        self.assertEqual(self.run_sync().written, [])
+        self.assertEqual(self.skill_md("x").read_text(encoding="utf-8"), text)
+        self.pause(False)
+        self.assertEqual(self.run_sync().written, [PREFIX + "x"])
 
 
 class ProposeTest(ChangesCase):
@@ -834,6 +899,67 @@ class ProposeTest(ChangesCase):
         self.assertNotIn("my way", self.skill_md("x").read_text(encoding="utf-8"))
         self.assertEqual((self.get(item).version, self.proposed()), (item.version, []))
 
+    def test_a_pause_completed_after_the_run_decided_to_learn_keeps_the_proposal_held(self):
+        self.edited()
+        held = self.proposed()
+        self.pause()
+        text = self.edit_skill_md("x", "1. Do x my way.", "1. Do x another way.")
+        self.assertEqual(self.run_sync().written, [])
+        self.assertEqual((self.proposed(), self.skill_md("x").read_text(encoding="utf-8")),
+                         (held, text))
+        self.pause(False)
+        self.run_sync()
+        [after] = self.proposed()
+        self.assertIn("another way", after.body)
+
+    def test_a_folder_refused_or_put_back_during_a_pause_keeps_its_proposal(self):
+        self.edited("refused", "1. Do refused my way.")
+        self.edited("back", "1. Do back my way.")
+        held = sorted(p.id for p in self.proposed())
+        self.pause()
+        self.edit_skill_md("refused", "my way.", "my way, see %s/notes." % self.home)
+        self.edit_skill_md("back", "1. Do back my way.", "1. Do back.")
+        report = self.run_sync()
+        self.assertEqual((report.conflicts, report.written), ([], []))
+        self.assertEqual(sorted(p.id for p in self.proposed()), held)
+        self.assertEqual(self.log_events("edit-rejected"), [])
+        self.pause(False)
+        report = self.run_sync()
+        self.assertEqual([c.folder for c in report.conflicts], [PREFIX + "refused"])
+        self.assertEqual((self.proposed(), len(self.log_events("edit-rejected"))), ([], 1))
+
+    def test_an_edit_of_a_skill_removed_or_changed_while_judged_is_not_proposed(self):
+        real = edits._Detector._propose
+        for change in ("remove", "save"):
+            with self.subTest(change=change):
+                item = self.valid("x-" + change)
+                self.run_sync()
+                text = self.edit_skill_md(item.name, "1. Do %s." % item.name,
+                                          "1. Do %s my way." % item.name)
+
+                def change_first(detector, *args, item=item, change=change, **kw):
+                    other = self.env.conn()
+                    try:
+                        if change == "remove":
+                            review.remove(other, self.env.paths, item.id, self.repo.id)
+                        else:
+                            moved = items.get(other, item.id)
+                            assert moved is not None
+                            moved.body = moved.body.replace("None known.", "Watch out.")
+                            items.put(other, moved)
+                    finally:
+                        other.close()
+                    return real(detector, *args, **kw)
+
+                with mock.patch.object(edits._Detector, "_propose", change_first):
+                    self.assertEqual(self.run_sync().written, [])
+                self.assertEqual(
+                    (self.proposed(), self.skill_md(item.name).read_text(encoding="utf-8")),
+                    ([], text))
+                self.run_sync()
+                self.assertEqual([(p.item_id, p.version) for p in self.proposed()],
+                                 [(item.id, self.get(item).version)] if change == "save" else [])
+
     def test_putting_the_folder_back_drops_the_proposal(self):
         self.edited()
         self.edit_skill_md("x", "1. Do x my way.", "1. Do x.")
@@ -878,7 +1004,10 @@ class ProposeTest(ChangesCase):
                 self.assertEqual((parsed.item_id, "my way" in text), (target, True))
                 self.assertEqual(self.proposed(), [])
 
-    def test_an_edit_after_accepting_a_copy_is_proposed_for_the_copy(self):
+    def copy_proposed(self) -> Tuple[str, db.Proposal]:
+        """A shared skill whose edit here was accepted as this repository's copy, then edited
+        again before the next sync took the folder up: (the copy's id, the proposal held for
+        the copy)."""
         root2 = fake_repo(self.work / "other", remote="https://example.test/acme/other.git")
         repo2 = resolve_repo(str(root2))
         shared = self.valid("shared", repos=[self.repo.id, repo2.id])
@@ -893,6 +1022,10 @@ class ProposeTest(ChangesCase):
         self.assertEqual(report.conflicts, [])
         [second] = self.proposed()
         self.assertEqual(second.item_id, fork)
+        return fork, second
+
+    def test_an_edit_after_accepting_a_copy_is_proposed_for_the_copy(self):
+        fork, second = self.copy_proposed()
         self.assertIn("twice", second.body)
         self.accept(second)
         report = self.run_sync()
@@ -902,6 +1035,42 @@ class ProposeTest(ChangesCase):
         assert parsed is not None
         self.assertEqual((parsed.item_id, "twice" in text), (fork, True))
         self.assertEqual((self.run_sync().written, self.proposed()), ([], []))
+
+    def test_a_folder_put_back_after_a_second_accepted_copy_edit_is_held_not_overwritten(self):
+        fork, second = self.copy_proposed()
+        self.accept(second)
+        put_back = self.edit_skill_md("shared", "1. Do shared my way, twice.",
+                                      "1. Do shared my way.")
+        report = self.run_sync()
+        self.assertEqual((report.written, report.conflicts), ([], []))
+        self.assertEqual(self.skill_md("shared").read_text(encoding="utf-8"), put_back)
+        [third] = self.proposed()
+        self.assertEqual((third.item_id, "twice" in third.body), (fork, False))
+
+    def test_rejecting_an_edit_of_a_copy_writes_the_copy_back(self):
+        fork, second = self.copy_proposed()
+        review.reject(self.conn, self.env.paths, second.id)
+        self.assertEqual(self.run_sync().written, [PREFIX + "shared"])
+        text = self.skill_md("shared").read_text(encoding="utf-8")
+        parsed = parse_skill_md(text)
+        assert parsed is not None
+        self.assertEqual((parsed.item_id, "twice" in text, self.proposed()), (fork, False, []))
+
+    def test_a_folder_put_back_after_its_copy_was_copied_again_is_held_for_the_new_copy(self):
+        fork, second = self.copy_proposed()
+        items.add_repo(self.conn, fork, resolve_repo(str(self.work / "other")).id)
+        target = self.accept(second)  # the copy lives elsewhere now: accepted as its own copy
+        landed = items.get(self.conn, target)
+        assert landed is not None
+        self.assertEqual(landed.forked_from, fork)
+        put_back = self.edit_skill_md("shared", "1. Do shared my way, twice.",
+                                      "1. Do shared my way.")
+        report = self.run_sync()
+        self.assertEqual((report.written, report.conflicts), ([], []))
+        self.assertEqual(self.skill_md("shared").read_text(encoding="utf-8"), put_back)
+        self.assertTrue((self.folder("shared") / "notes.md").is_file())
+        [third] = self.proposed()
+        self.assertEqual((third.item_id, "twice" in third.body), (target, False))
 
     def before_its_transaction(self, action: Callable[[sqlite3.Connection], object]):
         """Run `action` on a second connection when this connection next opens a write

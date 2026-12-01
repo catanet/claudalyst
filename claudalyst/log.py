@@ -5,10 +5,10 @@ import os
 import stat
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 from claudalyst.locks import Lock
-from claudalyst.paths import StorePaths
+from claudalyst.paths import StorePaths, known_homes
 from claudalyst.scrub import scrub
 
 LOG_NAME = "claudalyst.log"
@@ -16,7 +16,7 @@ MAX_BYTES = 1024 * 1024
 ROTATE_STALE_S = 10.0  # a rotation lock older than this was left by a process that stopped
 
 
-def _clean(value: Any, home: str) -> Any:
+def _clean(value: Any, home: Sequence[str]) -> Any:
     if isinstance(value, str):
         return scrub(value, home)
     if isinstance(value, dict):
@@ -29,10 +29,12 @@ def _clean(value: Any, home: str) -> Any:
 
 
 def _oversized(target: Path) -> bool:
+    """True for a regular file past `MAX_BYTES`; a link or anything else is never rotated."""
     try:
-        return target.stat().st_size > MAX_BYTES
+        st = os.lstat(str(target))
     except OSError:
         return False
+    return stat.S_ISREG(st.st_mode) and st.st_size > MAX_BYTES
 
 
 def _rotate(folder: Path, target: Path) -> None:
@@ -67,7 +69,7 @@ def log(paths: StorePaths, event: str, **fields: Any) -> None:
     a named pipe) is left alone and nothing is written.
     """
     try:
-        home = str(Path.home())
+        home = known_homes(os.environ)  # the entry points' home and every other one
         record = {"ts": round(time.time(), 3), "event": event}
         record.update(fields)
         line = json.dumps(_clean(record, home), ensure_ascii=False, sort_keys=True)

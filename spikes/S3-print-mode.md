@@ -8,7 +8,7 @@ Owner-run. Confirms that the argument list in `claudalyst/runner.py` (`print_mod
 2. From an empty scratch folder, run one call with exactly that argument list, a tiny schema (for example an object with one string property) and a short prompt on stdin. Make sure `CLAUDE_CODE_EFFORT_LEVEL` is unset in that shell.
 3. Record the envelope's top-level keys, and whether `structured_output` is present.
 4. Check that no session file was created for the call.
-5. Control: run the same prompt style without `--tools` and `--disallowedTools`, asking for something that needs a harmless built-in tool (for example, reading a named scratch file) and, if an MCP server is configured, a harmless MCP tool. Confirm both are used. Then run the same prompts with the exact `print_mode_argv` and confirm neither tool is available.
+5. Control: run the same prompt style without `--tools` and `--disallowedTools`, asking for something that needs a harmless built-in tool (for example, reading a named scratch file) and, if an MCP server is configured, a harmless MCP tool. Confirm both are used. Then run the same prompts with the exact `print_mode_argv` and confirm neither tool is available. Without an MCP tool confirmed working in the control there is no positive control: record the MCP check as not tested, and keep it apart from the built-in tool result.
 6. When a usage-limit failure next occurs, record the exact text, the exit code, and whether `is_error` and `api_error_status` are set. Note whether a reset time follows a `|`.
 
 ## Expected
@@ -16,7 +16,8 @@ Owner-run. Confirms that the argument list in `claudalyst/runner.py` (`print_mod
 - Every flag is accepted.
 - `structured_output` is present and matches the schema.
 - No session file is created for the call.
-- No tool use is possible, including MCP tools.
+- No built-in tool use is possible.
+- No MCP tool use is possible, recorded only when the control used a working MCP tool; otherwise "not tested".
 - The usage-limit text matches `USAGE_LIMIT_PATTERNS`, or `classify_failure` is corrected.
 
 ## If something differs

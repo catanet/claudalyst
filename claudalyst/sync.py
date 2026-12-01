@@ -49,6 +49,7 @@ the skill would have, which is only text and is never used as a path.
 
 import errno
 import hashlib
+import json
 import os
 import re
 import sqlite3
@@ -59,7 +60,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
-from . import items
+from . import db, items
 from .config import Config, valid_prefix
 from .edits import detect
 from .identity import Repo
@@ -70,7 +71,7 @@ from .paths import StorePaths
 from .rules import applies_here
 from .safedir import (MAX_READ, NOT_EMPTY, SKILL_FILE, Dir, Unsafe, digest_rel, prune_dirs,
                       remove_recorded, sha, split, unlink_if, walk, walk_create)
-from .skillfile import parse_skill_md, render_skill_md, safe_relative_path
+from .skillfile import MAX_PATH_SEGMENTS, parse_skill_md, render_skill_md, safe_relative_path
 
 LOCK_STALE_S = 600.0
 
@@ -409,7 +410,9 @@ def _settle_pending(skills: Dir, rows: Rows, folder: str, pending: Row,
     of the pending and the done hash the disk matches; a stale file this code removed, and a
     new file not yet written, are unlisted. A file that matches neither is reported
     `foreign-file` and keeps a hash it does not match (the pending one when promoted, else the
-    done one, if any), so it reads as a user edit and is never deleted.
+    done one, if any), so it reads as a user edit and is never deleted. The folders such a
+    removed file lay in, where the pending write puts a file, are removed while empty: a run
+    interrupted while clearing them (`_update`) left them, and unlisted they own nothing.
     """
     _clean_scratch(skills, pending, report)
     try:
@@ -427,6 +430,8 @@ def _settle_pending(skills: Dir, rows: Rows, folder: str, pending: Row,
             rows.drop(folder, PENDING)
             return
         on_disk = {rel: digest_rel(staged, rel) for rel in set(pending.files) | set(old)}
+        prune_dirs(staged, [rel for rel in old if rel not in pending.files and on_disk[rel] is None
+                            and any(rel.startswith(p + "/") for p in pending.files)])
     written = done is None or (
         SKILL_FILE in pending.files and on_disk[SKILL_FILE] == pending.files[SKILL_FILE])
     files = {}  # type: Dict[str, str]
@@ -448,8 +453,10 @@ def _settle_pending(skills: Dir, rows: Rows, folder: str, pending: Row,
         rows.finish(done._replace(files=files))
 
 
-def _settle(skills: Dir, rows: Rows, report: SyncReport) -> Set[str]:
-    """Settle `pending` and `removing` rows, each folder on its own.
+def _settle(skills: Dir, rows: Rows, report: SyncReport,
+            kept: Optional[Callable[[str], None]] = None) -> Set[str]:
+    """Settle `pending` and `removing` rows, each folder on its own (`kept` as in
+    `_remove_folder`).
 
     Returns the folders that could not be settled; they are left alone for this run.
     """
@@ -462,7 +469,7 @@ def _settle(skills: Dir, rows: Rows, report: SyncReport) -> Set[str]:
             blocked.add(folder)
     for folder, removing in sorted(rows.by_state[REMOVING].items()):
         try:
-            _remove_folder(skills, rows, folder, removing, report)
+            _remove_folder(skills, rows, folder, removing, report, kept)
         except OSError as exc:
             _record_failure(report, folder, exc)
             blocked.add(folder)
@@ -512,14 +519,16 @@ def _update(fdir: Dir, rows: Rows, owned: Row, new: Row, wanted: Dict[str, bytes
     `pending` row is committed, and only while it still has its recorded content; a run
     interrupted after that removal finds the folder free (settle unlists the file). The same
     holds the other way: a folder standing where a wanted file goes is cleared first when it
-    holds only dropped files with their recorded content (`_under_the_way`), and an empty one
-    left by an interrupted run is removed; a folder holding anything else is the user's and the
-    skill is reported `foreign-file`.
+    holds only dropped files with their recorded content (`_under_the_way`) and every folder in
+    it, itself included, holds a file the row lists (`_owned_folders`); a run interrupted after
+    that removal leaves the emptied folders to settle (`_settle_pending`). A folder holding
+    anything else, or one no recorded file lies in (an empty one the user made), is the user's
+    and the skill is reported `foreign-file`.
     """
     stale = sorted(set(owned.files) - set(wanted))
     in_the_way = _in_the_way(fdir, owned, stale, wanted)
     under = _under_the_way(fdir, owned, stale, wanted)
-    clear = []  # type: List[str]
+    clear = set()  # type: Set[str]
     todo = []  # type: List[str]
     for rel in wanted:
         parts, leaf = split(rel)
@@ -533,9 +542,11 @@ def _update(fdir: Dir, rows: Rows, owned: Row, new: Row, wanted: Dict[str, bytes
                 todo.append(rel)
                 continue
             if stat.S_ISDIR(st.st_mode):
-                if _tree(fdir, rel)[0] - under:
+                present, folders = _tree(fdir, rel)
+                ours = _owned_folders(owned, rel)
+                if present - under or not ours.issuperset(folders + [rel]):
                     raise _Skip(FOREIGN_FILE)  # it holds what this code did not write
-                clear.append(rel)
+                clear |= ours
                 todo.append(rel)  # written once the folder in the way is gone
                 continue
             if not stat.S_ISREG(st.st_mode):
@@ -563,8 +574,7 @@ def _update(fdir: Dir, rows: Rows, owned: Row, new: Row, wanted: Dict[str, bytes
     for rel in sorted(in_the_way) + sorted(under):
         if not unlink_if(fdir, rel, owned.files[rel]):
             raise Unsafe("%s changed" % rel, rel)
-    for rel in clear:
-        _remove_empty_tree(fdir, rel)
+    _remove_folders(fdir, clear)
     for rel in sorted(todo):
         if rel != SKILL_FILE:
             parts, leaf = split(rel)
@@ -614,9 +624,17 @@ def _under_the_way(fdir: Dir, owned: Row, stale: List[str], wanted: Dict[str, by
     return found
 
 
+# Folder levels _tree descends below where it starts. A supporting file has at most
+# MAX_PATH_SEGMENTS segments, so nothing this code writes lies deeper; the cap keeps the open
+# folders (one per level) far below any descriptor limit however deep a user's chain goes.
+_TREE_DEPTH = MAX_PATH_SEGMENTS
+
+
 def _tree(fdir: Dir, rel: str) -> Tuple[Set[str], List[str]]:
     """(every entry that is not a folder, every folder) below fdir/rel, links never followed,
-    as paths relative to fdir; nothing when rel is not a folder."""
+    as paths relative to fdir; nothing when rel is not a folder. A folder _TREE_DEPTH levels
+    down is not entered and counts as an entry that is not a folder, so a caller sees something
+    it did not write there (`foreign-file`) instead of running out of descriptors."""
     files = set()  # type: Set[str]
     folders = []  # type: List[str]
     parts, leaf = split(rel)
@@ -628,26 +646,45 @@ def _tree(fdir: Dir, rel: str) -> Tuple[Set[str], List[str]]:
         top = parent.child(leaf)
         if top is None:
             return files, folders
-        pending = [(stack.enter_context(top), rel)]
-        while pending:
-            folder, where = pending.pop()
-            for name in sorted(folder.listdir()):
-                path = where + "/" + name
-                found = folder.stat(name)
-                if found is not None and stat.S_ISDIR(found.st_mode):
-                    inner = folder.child(name)
-                    if inner is not None:
-                        folders.append(path)
-                        pending.append((stack.enter_context(inner), path))
-                else:
-                    files.add(path)
+        # Depth first, one open folder per level: a folder is closed once its entries are done,
+        # so a wide tree never holds its siblings open (on an error the stack closes the rest).
+        levels = [(stack.enter_context(top), rel, iter(sorted(top.listdir())))]
+        while levels:
+            folder, where, names = levels[-1]
+            name = next(names, None)
+            if name is None:
+                levels.pop()
+                folder.close()
+                continue
+            path = where + "/" + name
+            found = folder.stat(name)
+            if found is not None and stat.S_ISDIR(found.st_mode) and len(levels) < _TREE_DEPTH:
+                inner = folder.child(name)
+                if inner is not None:
+                    folders.append(path)
+                    levels.append((stack.enter_context(inner), path,
+                                   iter(sorted(inner.listdir()))))
+            else:
+                files.add(path)
     return files, folders
 
 
-def _remove_empty_tree(fdir: Dir, rel: str) -> None:
-    """Remove the folder fdir/rel and the folders inside it, deepest first, once they hold no
-    file; OSError when one is not empty (something was put there meanwhile)."""
-    for path in sorted(_tree(fdir, rel)[1], key=lambda p: -p.count("/")) + [rel]:
+def _owned_folders(owned: Row, rel: str) -> Set[str]:
+    """rel and the folders below it that hold a file the row lists: the folders there this code
+    made, the only ones it may remove."""
+    depth = rel.count("/") + 1
+    found = set()  # type: Set[str]
+    for path in owned.files:
+        if path.startswith(rel + "/"):
+            parts, _ = split(path)
+            found.update("/".join(parts[:n]) for n in range(depth, len(parts) + 1))
+    return found
+
+
+def _remove_folders(fdir: Dir, folders: Set[str]) -> None:
+    """Remove the given folders below fdir, deepest first, once they hold nothing; OSError when
+    one is not empty (something was put there meanwhile)."""
+    for path in sorted(folders, key=lambda p: (-p.count("/"), p)):
         parts, leaf = split(path)
         with ExitStack() as stack:
             parent = walk(fdir, parts, stack, False)
@@ -704,13 +741,17 @@ def _materialize(skills: Dir, rows: Rows, folder: str, item: Item, text: str,
 
 
 def _remove_folder(skills: Dir, rows: Rows, name: str, row: Optional[Row],
-                   report: SyncReport) -> bool:
+                   report: SyncReport, kept: Optional[Callable[[str], None]] = None) -> bool:
     """Remove an undesired folder this code recorded writing; True when the folder is gone.
 
     Only the recorded files whose content still matches are deleted. The row becomes
     `removing` before anything is deleted and is dropped when the work is finished; a failure
-    raises OSError and leaves the row for the next run. A folder that is not recorded for the
-    id it carries is reported and left alone (False). A folder that was already gone is True.
+    raises OSError and leaves the row for the next run. A folder carrying an id it is not
+    recorded for is reported `foreign-id`, and a recorded folder that carries no id (its id
+    line was removed) `no-id`; either is left alone (False). A recorded folder the user
+    emptied completely is this code's own, as `_materialize` treats it, and is removed. A
+    folder already gone is True. `kept` is called with the name of a recorded folder left in
+    place (`user-files-kept`, `no-id`, `foreign-id`) in the transaction that drops its row.
     """
     st = skills.stat(name)
     if st is None:
@@ -730,28 +771,39 @@ def _remove_folder(skills: Dir, rows: Rows, name: str, row: Optional[Row],
         return True
     with fdir:
         found = _folder_id(fdir)
-        if row is None or not (found == row.item_id or (row.state == REMOVING and found is None)):
+        emptied = found is None and row is not None and not fdir.listdir()
+        if row is None or not (found == row.item_id or emptied
+                               or (row.state == REMOVING and found is None)):
             if found is not None:
                 report.add(name, FOREIGN_ID)
+            elif row is not None:
+                report.add(name, NO_ID)
             if row is not None:
-                rows.drop(name)
+                _drop_kept(rows, name, kept)
             return False
         working = row if row.state == REMOVING else rows.start_removal(row)
-        kept = remove_recorded(fdir, working.files)
+        changed = remove_recorded(fdir, working.files)
     try:
         skills.rmdir(name)
     except OSError as exc:
         if exc.errno not in NOT_EMPTY:
             raise
     gone = skills.stat(name) is None
-    if kept:
+    if changed:
         report.add(name, FOREIGN_FILE)
     if gone:
         report.removed.append(name)
+        rows.drop(name)
     else:
         report.add(name, USER_FILES_KEPT)
-    rows.drop(name)
+        _drop_kept(rows, name, kept)
     return gone
+
+
+def _drop_kept(rows: Rows, name: str, kept: Optional[Callable[[str], None]]) -> None:
+    """Drop the rows of a recorded folder left in place, recording it through `kept` in the
+    same transaction: a crash between the two never loses the folder's record."""
+    rows.drop(name, also=None if kept is None else (lambda: kept(name)))
 
 
 def _apply(skills: Dir, rows: Rows, cfg: Config,
@@ -902,7 +954,9 @@ def _sync_locked(conn, paths: StorePaths, repo: Repo, cfg: Config, home: Path,
             usable, skills = _skills_folder(repo, stack, bool(desired), report)
             if not usable:
                 return
-            blocked = _settle(skills, rows, report) if skills is not None else set()
+            blocked = (_settle(skills, rows, report, _purge_recorder(conn, repo, home,
+                                                                     user_skills_dir))
+                       if skills is not None else set())
             if learning:
                 _detect(conn, paths, repo, skills, desired, blocked, home, report, cfg)
             else:
@@ -949,7 +1003,8 @@ def settle(conn, repo: Repo, cfg: Config, home: Path, user_skills_dir: Path) -> 
         with ExitStack() as stack:
             _, skills = _skills_folder(repo, stack, False, report)
             if skills is not None:
-                _settle(skills, Rows(conn, repo.id, repo.root), report)
+                _settle(skills, Rows(conn, repo.id, repo.root), report,
+                        _purge_recorder(conn, repo, home, user_skills_dir))
     except OSError as exc:
         _record_failure(report, ".claude/skills", exc)
     return report
@@ -1020,15 +1075,54 @@ def verified_ids(conn, repo: Repo) -> Set[str]:
     return found
 
 
-def remove_all_learned(conn, paths: StorePaths, repo: Repo, home: Path,
-                       user_skills_dir: Path) -> SyncReport:
+# --- what a purge keeps --------------------------------------------------------------------
+
+PURGE_STARTED = "purge-started"  # `meta`: a purge started; it goes with the store it removes
+PURGE_KEPT = "purge-kept"  # `meta`: the folders a purge kept, named again by its retry
+
+
+def purge_kept(conn) -> List[Path]:
+    """The folders recorded in `purge-kept` by a purge, this one or an earlier one that did not
+    finish (their rows are gone)."""
+    try:
+        listed = json.loads(db.meta_get(conn, PURGE_KEPT) or "[]")
+    except ValueError:
+        listed = []
+    return [Path(p) for p in listed if isinstance(p, str)] if isinstance(listed, list) else []
+
+
+def record_purge_kept(conn, folder: Path) -> None:
+    """Add a kept folder to `purge-kept` (joining the caller's transaction)."""
+    listed = purge_kept(conn)
+    if folder not in listed:
+        db.meta_set(conn, PURGE_KEPT, json.dumps([str(f) for f in listed + [folder]]))
+
+
+def _purge_recorder(conn, repo: Repo, home: Path,
+                    user_skills_dir: Path) -> Optional[Callable[[str], None]]:
+    """The `kept` recorder a settle passes `_remove_folder` while a purge that started has not
+    finished (`purge-started` is set until its store is gone): a `removing` row that purge
+    left, settled by an ordinary run before the purge is retried, records its folder when the
+    folder is kept, so the retry still names it. None otherwise."""
+    skills = skills_dir_for(repo, home, user_skills_dir)
+    if skills is None or db.meta_get(conn, PURGE_STARTED) is None:
+        return None
+    return lambda name: record_purge_kept(conn, skills / name)
+
+
+def remove_all_learned(conn, paths: StorePaths, repo: Repo, home: Path, user_skills_dir: Path,
+                       kept: Optional[Callable[[str], None]] = None) -> SyncReport:
     """Remove every learned folder this code owns in the repository, under its lock.
 
     Settles first, then removes each folder with a `done` row whose id its SKILL.md carries,
     deleting only the files the row lists that still match their hashes (`removed`; a folder
-    kept for the user's files is `user-files-kept`). `busy` is set, and nothing touched, when
+    kept for the user's files is `user-files-kept`, and one whose SKILL.md no longer carries
+    the recorded id `foreign-id` or `no-id`; `kept` is called with each such folder's name
+    in the transaction that drops its row). `busy` is set, and nothing touched, when
     the lock is held. A failed removal is an `io-error` and keeps its row for a later call.
-    A repository whose root is gone, or that has no skills folder, has nothing to remove.
+    A repository whose root is gone, or that has no skills folder, has nothing to remove and
+    keeps every row, so a caller can tell it was skipped (a missing or unmounted checkout
+    whose folders come back with it): a finished call drops every row it reaches.
     `sqlite3.Error` escapes after the lock is released, as in `sync_repo`.
     """
     report = SyncReport()
@@ -1042,12 +1136,12 @@ def remove_all_learned(conn, paths: StorePaths, repo: Repo, home: Path,
                 if skills is None:
                     return
                 rows = Rows(conn, repo.id, repo.root)
-                blocked = _settle(skills, rows, report)
+                blocked = _settle(skills, rows, report, kept)
                 for folder, row in sorted(rows.by_state[DONE].items()):
                     if folder in blocked:
                         continue
                     try:
-                        _remove_folder(skills, rows, folder, row, report)
+                        _remove_folder(skills, rows, folder, row, report, kept)
                     except OSError as exc:
                         _record_failure(report, folder, exc)
         except FileNotFoundError:

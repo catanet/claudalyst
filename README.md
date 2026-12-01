@@ -244,7 +244,8 @@ You can also edit a learned skill's folder in the repository directly. At the ne
    - **Stores it never purges:** a store gets its marker file only when Claudalyst creates the folder or finds it empty. A store made before the marker existed, or a folder that already held other files, keeps working but is never purged automatically. Check such a folder and delete it by hand.
    - **What it removes:** the learned skill folders it wrote in every checkout it knows, then the store.
    - **What stays:** the line in each repository's `.git/info/exclude`, and a small lock folder named `.<store folder name>.lifetime` next to the store, which keeps concurrent commands safe. Both are harmless, and you can delete them by hand.
-   - **What it keeps:** a learned skill folder holding files you changed or added after Claudalyst wrote it. Purge keeps it, names it on a `kept ...` line after `purged`, and you delete it by hand.
+   - **What it keeps:** a learned skill folder holding files you changed or added after Claudalyst wrote it, including one whose `SKILL.md` no longer carries the id line Claudalyst wrote. Purge keeps it, names it on a `kept ...` line after `purged`, and you delete it by hand. When a purge stops before it finishes (incomplete or interrupted), the purge that finishes still names the folders it kept that are still there. A learned skill folder you emptied completely is removed.
+   - **What it skips:** a checkout, or its `.claude/skills` folder, that is missing at purge time (moved, renamed or unmounted). Purge still succeeds, names the checkout on a `skipped ...` line after `purged`, and you delete its learned skill folders in `.claude/skills` by hand once it is back.
 2. Run `/plugin uninstall claudalyst@claudalyst`.
 
 Uninstalling alone leaves the store and the learned skill folders in place.

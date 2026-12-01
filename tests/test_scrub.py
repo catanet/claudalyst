@@ -5,6 +5,7 @@ import random
 import re
 import uuid
 import unittest
+from pathlib import Path
 from typing import Any, Callable, List
 from unittest import mock
 
@@ -79,6 +80,11 @@ class TestScrub(unittest.TestCase):
 
     def test_home_prefix_of_other_folder_is_kept(self):
         self.assertIn("/tmp/h/me2", scrub("/tmp/h/me2/x", "/tmp/h/me"))
+
+    def test_several_homes_are_replaced_longest_first(self):
+        homes = ["/tmp/h", "/tmp/h/me", "C:\\Users\\a"]
+        self.assertEqual(scrub("/tmp/h/me/x /tmp/h/y c:/users/a/z", homes), "~/x ~/y ~/z")
+        self.assertTrue(has_home_path("at /tmp/h/me/x", ["/nowhere/x", "/tmp/h/me"]))
 
     def test_uuid_is_kept(self):
         u = str(uuid.uuid4())
@@ -411,6 +417,26 @@ class TestLog(unittest.TestCase):
             record = json.loads(text.splitlines()[-1])
             self.assertEqual(record["event"], "e")
 
+    def test_log_scrubs_the_home_the_entry_points_resolve(self):
+        # A relative HOME is skipped by `home_from_env` for the absolute USERPROFILE.
+        with temp_env() as env, mock.patch.dict(os.environ, {"HOME": "."}):
+            log(env.paths, "e", account=str(env.home / ".claude"))
+            text = (env.paths.logs / "claudalyst.log").read_text(encoding="utf-8")
+            self.assertNotIn(str(env.home), text)
+            self.assertEqual(json.loads(text.splitlines()[-1])["account"],
+                             str(Path("~") / ".claude"))
+
+    def test_log_scrubs_every_home_the_process_knows(self):
+        # With HOME unset, the USERPROFILE home and the one the system records both count.
+        with temp_env() as env:
+            account = env.home.parent / "account"
+            os.environ.pop("HOME")
+            with mock.patch("claudalyst.paths._account_home", return_value=str(account)):
+                log(env.paths, "e", profile=str(env.home / "a"), account=str(account / "b"))
+            text = (env.paths.logs / "claudalyst.log").read_text(encoding="utf-8")
+            self.assertNotIn(str(env.home), text)
+            self.assertNotIn(str(account), text)
+
     def test_log_rotates_past_one_megabyte(self):
         with temp_env() as env:
             path = env.paths.logs / "claudalyst.log"
@@ -473,6 +499,19 @@ class TestLog(unittest.TestCase):
                              "history\n")
             self.assertEqual(json.loads(path.read_text(encoding="utf-8")[1024 * 1024 + 1:])
                              ["event"], "after")
+
+    @unittest.skipIf(os.name == "nt", "POSIX symbolic links")
+    def test_a_link_at_the_log_is_never_rotated(self):
+        with temp_env() as env:
+            big = self.oversized(env)
+            elsewhere = env.home / "elsewhere.log"
+            os.replace(str(big), str(elsewhere))
+            big.symlink_to(elsewhere)
+            log(env.paths, "after")
+            self.assertTrue(big.is_symlink())
+            self.assertEqual((env.paths.logs / "claudalyst.log.1").read_text(encoding="utf-8"),
+                             "history\n")
+            self.assertEqual(elsewhere.stat().st_size, 1024 * 1024 + 1)
 
     def test_a_stale_rotation_lock_is_taken_over(self):
         with temp_env() as env:

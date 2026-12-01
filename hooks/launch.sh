@@ -3,7 +3,11 @@
 # Shell builtins only, so it works with an empty PATH. A hook event never fails (exit 0);
 # a command-line command that cannot be run prints one `claudalyst: <code>` line and exits 1.
 
-ROOT=$(cd "${0%/*}/.." && pwd)
+case "$0" in
+    */*) HERE=${0%/*} ;;
+    *) HERE=. ;;
+esac
+ROOT=$(cd "$HERE/.." && pwd)
 CHECK='import sys; sys.exit(sys.version_info < (3, 9))'
 
 # Fails a command, never a hook event.

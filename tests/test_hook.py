@@ -195,9 +195,12 @@ class TestSessionStart(HookCase):
         held = Lock(self.te.paths.locks / settings.LOCK_NAME, settings.LOCK_STALE_S)
         self.assertTrue(held.acquire())
         waits = []  # type: List[float]
+        # Only the settings module's clock is replaced: other waits in the hook (a git child
+        # process waited on with a timeout, for one) are not the carry's and are not counted.
+        settings_time = SimpleNamespace(monotonic=settings.time.monotonic, sleep=waits.append)
         for blocked in ("lock", "write"):
             with self.subTest(blocked=blocked), \
-                    mock.patch.object(settings.time, "sleep", side_effect=waits.append), \
+                    mock.patch.object(settings, "time", settings_time), \
                     mock.patch.object(settings, "atomic_write_text",
                                       side_effect=OSError(13, "denied")):
                 out = self.capture(payload, "session-start")
@@ -849,6 +852,38 @@ class TestCapture(HookCase):
         self.capture(payload, "session-end")
         self.assertEqual([j["id"] for j in self.pending()], [again["id"]])
 
+    def test_a_transcript_found_shorter_while_paused_restarts_past_its_paused_text(self) -> None:
+        repo, repo_id = self.repo("a")
+        with closing(self.te.conn()) as conn:
+            db.repo_put(conn, db.RepoRow(id=repo_id, kind="remote", identity="x", root="r",
+                                         common_dir=None))
+        for how in ("paused capture", "resume mark"):
+            with self.subTest(how=how):
+                sid = how.replace(" ", "-")
+                payload = self.payload(repo, sid, self.transcript(sid, 5))
+                self.capture(payload)
+                worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
+                path = self.transcript(sid, 2)  # replaced by a shorter file while paused
+                paused_end = complete_size(path)
+                with closing(self.te.conn()) as conn:
+                    if how == "paused capture":
+                        db.set_paused(conn, repo_id, True)
+                    else:  # a resume could not measure it: its next measurement ends the pause
+                        db.meta_set(conn, hook.UNMEASURED + sid, "unknown")
+                self.now += 100.0
+                self.capture(payload)
+                with closing(self.te.conn()) as conn:
+                    db.set_paused(conn, repo_id, False)
+                with open(str(path), "a", encoding="utf-8") as handle:  # after the resume
+                    handle.write('{"type": "user", "n": 9}\n')
+                self.now += 100.0
+                self.capture(payload, "session-end")  # declared shorter
+                worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
+                self.capture(payload, "session-end")
+                self.assertEqual([(j["start_offset"], j["end_offset"]) for j in self.pending()],
+                                 [(paused_end, complete_size(path))])
+                worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
+
     def test_two_captures_cannot_take_the_same_range(self) -> None:
         repo, _ = self.repo("a")
         payload = self.payload(repo, "s1", self.transcript("s1", 3))
@@ -867,26 +902,29 @@ class TestCapture(HookCase):
             self.capture(payload)
         self.assertEqual(len(self.pending()), 1)
 
-    def test_a_capture_overtaken_after_its_measure_queues_no_inverted_range(self) -> None:
+    def test_a_capture_measures_under_the_write_lock(self) -> None:
         repo, _ = self.repo("a")
         path = self.transcript("s1", 3)
         payload = self.payload(repo, "s1", path)
         real = hook._size_of
-        racing = []  # type: List[bool]
+        measured = []  # type: List[int]
 
         def measure_then_race(transcript: str) -> Optional[int]:
             size = real(transcript)
-            if not racing:  # another hook measures the grown file and queues first
-                racing.append(True)
+            if not measured:  # the file grows and another hook tries to capture meanwhile
+                measured.append(size or 0)
                 with open(str(path), "a", encoding="utf-8") as handle:
                     handle.write('{"type": "user", "n": 9}\n')
-                self.capture(payload, "session-end")
+                with mock.patch.object(hook, "BUSY_TIMEOUT_S", 0.01):
+                    self.capture(payload, "session-end")
             return size
 
         with mock.patch.object(hook, "_size_of", measure_then_race):
             self.capture(payload)
-        self.assertEqual([j for j in self.pending() if j["end_offset"] < j["start_offset"]], [])
-        self.assertEqual(self.enqueued_offset("s1"), complete_size(path))
+        self.assertTrue(self.logged("hook-skipped", reason="store-busy"))
+        self.capture(payload, "session-end")
+        self.assertEqual(sorted((j["start_offset"], j["end_offset"]) for j in self.pending()),
+                         [(0, measured[0]), (measured[0], complete_size(path))])
 
     def path_repo(self, folder: Path) -> Repo:
         return Repo(id="p" * 16, kind="path", identity=str(folder), root=str(folder),
@@ -919,7 +957,8 @@ class TestCapture(HookCase):
         self.assertEqual(len(self.pending()), 1)
         self.assertEqual(len(self.spawned), 1)
 
-    def test_capture_never_parses_and_reads_a_bounded_tail(self) -> None:
+    def test_capture_never_parses_and_reads_a_bounded_tail_for_ordinary_tails(self) -> None:
+        """Bounds reads when the unfinished tail is short; a huge unfinished record is read in full."""
         repo, _ = self.repo("a")
         reads = []  # type: List[int]
         real_open = open
@@ -1136,22 +1175,22 @@ class TestMain(HookCase):
 
     @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
     def test_a_named_pipe_at_the_log_never_blocks(self) -> None:
-        import threading
         self.te.paths.logs.mkdir(parents=True, exist_ok=True)
         os.mkfifo(str(self.te.paths.logs / "claudalyst.log"))
-        errors = []  # type: List[BaseException]
-
-        def work() -> None:
-            try:
-                log(self.te.paths, "x")
-            except BaseException as exc:
-                errors.append(exc)
-
-        thread = threading.Thread(target=work, daemon=True)
-        thread.start()
-        thread.join(30)
-        self.assertFalse(thread.is_alive())
-        self.assertEqual(errors, [])
+        script = ("import sys; from pathlib import Path\n"
+                  "from claudalyst.log import log; from claudalyst.paths import store_paths\n"
+                  "log(store_paths(Path(sys.argv[1])), 'x')\n")
+        env = {"HOME": str(self.te.home), "PYTHONPATH": str(ROOT), "PATH": self.te.env["PATH"]}
+        proc = subprocess.Popen([sys.executable, "-c", script, str(self.te.paths.root)],
+                                env=env, cwd=str(self.te.home), stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE)
+        try:
+            _, err = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()  # a blocking open fails here instead of hanging the suite
+            proc.communicate()
+            self.fail("log blocked on the named pipe")
+        self.assertEqual(proc.returncode, 0, err)
 
     def test_broken_store_is_silent(self) -> None:
         repo, _ = self.repo("a")

@@ -1,7 +1,10 @@
 """The worker: slots, the retry policy, the hourly budget and the lock discipline."""
 
+import io
+import itertools
 import json
 import os
+import sqlite3
 import time
 import unittest
 from dataclasses import replace
@@ -9,17 +12,17 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, cast
 from unittest import mock
 
-from claudalyst import db, deliver, items, jobs, lifetime, transcript, worker
+from claudalyst import cli, db, deliver, items, jobs, lifetime, transcript, worker
 from claudalyst.condense import condense
 from claudalyst.config import Config, Limits
 from claudalyst.identity import resolve_repo
 from claudalyst.paths import store_paths
 from claudalyst.runner import MalformedOutput, RunnerError, TransientError, UsageLimitError
 from claudalyst.skillfile import parse_skill_md
-from tests.fixtures.sessions import SessionBuilder, control_correction
+from tests.fixtures.sessions import CORRECTION, SessionBuilder, control_correction
 from tests.helpers import ScriptedRunner, fake_repo, stub_env, temp_env
-from tests.test_pipeline import (CONFIRM, REQUEST, SKILL_NAME, JudgeRunner, procedure,
-                                 screen_answer, skill_op, write_answer)
+from tests.test_pipeline import (CONFIRM, REQUEST, SKILL_NAME, JudgeRunner, candidate,
+                                 create_op, procedure, screen_answer, skill_op, write_answer)
 
 ACCOUNT = "default"
 SCREEN_EMPTY = {"candidates": [], "purpose": None}
@@ -313,6 +316,17 @@ class BudgetAndQueueTests(WorkerCase):
         self.assertEqual([j["id"] for j in self.pending()], ["job-b"])  # a second job waits
         self.assertIsNone(self.run_row("job-b"))
 
+    def test_a_ready_retry_holding_a_place_runs_before_an_older_job_without_one(self):
+        cfg = replace(Config(), hourly_job_budget=1)
+        self.enqueue("retry", created=5.0)
+        self.work(runner=ScriptedRunner([TransientError("down")]), cfg=cfg)
+        self.enqueue("older", created=1.0, session_id="other-session")
+        runner = ScriptedRunner([SCREEN_EMPTY])
+        self.work(runner=runner, clock=self.later(2 * worker.BACKOFF_S[0]), cfg=cfg)
+        self.assertEqual(self.run_row("retry")["outcome"], "done")
+        self.assertEqual([j["id"] for j in self.pending()], ["older"])
+        self.assertIsNone(self.run_row("older"))
+
     def test_a_purge_holding_the_store_stops_the_worker_before_it_claims(self):
         self.enqueue()
         release = lifetime.acquire_exclusive(self.paths)
@@ -413,6 +427,30 @@ class BudgetAndQueueTests(WorkerCase):
                                                1e12, self.conn), "dropped")
         self.assertEqual(db.ledger_get(self.conn, self.builder.session_id).offset, 100)
 
+    def drop_range(self, start: int, end: int, generation: int = 0) -> None:
+        """Queue the capture job of a session range on its last attempt and fail it."""
+        sid = self.builder.session_id
+        self.enqueue(jobs.segment_job_id(sid, start, generation), start_offset=start,
+                     end_offset=end, attempts=worker.MAX_RETRIES)
+        self.assertEqual(worker.handle_failure(self.paths, self.claim(), RunnerError("x"),
+                                               1e12, self.conn), "dropped")
+
+    def test_a_range_dropped_beyond_outstanding_work_is_crossed_once_that_work_commits(self):
+        sid = self.builder.session_id
+        db.ledger_mark_enqueued(self.conn, sid, 100)  # the first range, 0..100, is in backoff
+        db.ledger_skip(self.conn, sid, 150)  # a paused stretch follows it
+        self.drop_range(150, 200)
+        self.assertEqual(db.ledger_get(self.conn, sid).offset, 0)
+        db.ledger_commit(self.conn, sid, 100, None)  # the first range succeeds
+        self.assertEqual(db.ledger_get(self.conn, sid).offset, 200)
+
+    def test_a_range_dropped_from_before_a_reset_skips_nothing_after_it(self):
+        sid = self.builder.session_id
+        db.ledger_reset(self.conn, sid, 0)  # the transcript shrank; its new bytes are queued
+        self.drop_range(150, 200, generation=0)
+        db.ledger_commit(self.conn, sid, 150, None)
+        self.assertEqual(db.ledger_get(self.conn, sid).offset, 150)
+
     def test_a_dropped_run_row_is_not_taken_off_a_retried_jobs_count(self):
         now = time.time()
         db.run_closed(self.conn, "job-1", ACCOUNT, self.repo.id, now - 10, "dropped", "x", now)
@@ -462,18 +500,20 @@ class BudgetAndQueueTests(WorkerCase):
         self.assertEqual(self.pending() + self.running(), [])
         self.assertTrue([r for r in self.events("job_dropped") if r["job"] == "job-1"])
 
-    def merge_job(self, job_id: str = "m1"):
-        """Two similar user rules and a queued merge job over them; returns (keep, gone)."""
+    def merge_job(self, job_id: str = "m1", attempts: int = 0,
+                  texts=("Run the formatter before every commit.",
+                         "Run the formatter before each commit.")):
+        """Similar user rules (two by default) and a queued merge job over them; returns
+        them."""
         pair = [items.Item(id=items.new_id("rule"), kind="rule", status="unconfirmed",
                            user_scope=True, repos=[], requirements=[], origin_repo="user",
-                           text=text) for text in ("Run the formatter before every commit.",
-                                                   "Run the formatter before each commit.")]
+                           text=text) for text in texts]
         for item in pair:
             items.put(self.conn, item)
         jobs.enqueue(self.paths, jobs.Job(
             id=job_id, kind="merge", account=ACCOUNT, cwd="", repo_id="", env_tag="",
-            created=10.0, payload={"key": "group:x", "reason": "similar",
-                                   "ids": [i.id for i in pair]}))
+            created=10.0, attempts=attempts,
+            payload={"key": "group:x", "reason": "similar", "ids": [i.id for i in pair]}))
         return pair
 
     def test_merge_job_runs_the_merge_step_and_counts_against_the_budget(self):
@@ -524,15 +564,49 @@ class BudgetAndQueueTests(WorkerCase):
     def test_a_recovered_job_that_was_applied_closes_its_run_once(self):
         self.enqueue()
         db.run_started(self.conn, "job-1", ACCOUNT, self.repo.id, time.time())
-        db.ledger_commit(self.conn, self.builder.session_id, self.size, None)
+        with db.transaction(self.conn):  # applied by this job: its commit carries its mark
+            db.ledger_commit(self.conn, self.builder.session_id, self.size, None)
+            db.mark_job_applied(self.conn, "job-1")
         self.work(runner=ScriptedRunner([]))
         row = self.run_row("job-1")
         self.assertEqual(row["outcome"], "done")
         self.assertIsNotNone(row["finished"])
         self.assertEqual(self.pending() + self.running(), [])
+        self.assertFalse(db.job_applied(self.conn, "job-1"))
         self.enqueue()  # recovered again: the finished record stays as it was
         self.work(runner=ScriptedRunner([]), clock=self.later(60))
         self.assertEqual(tuple(self.run_row("job-1")), tuple(row))
+
+    def test_a_job_that_applied_nothing_is_not_recorded_done_when_its_work_becomes_moot(self):
+        # Its worker stopped in the model call, or the call failed; then other work committed
+        # past its range, or the person archived an item of its group.
+        moot = {"segment": "already-done", "merge": "nothing-to-merge"}
+        for kind, attempts, left in itertools.product(moot, (0, worker.MAX_RETRIES),
+                                                      ("open", "retry")):
+            with self.subTest(kind=kind, attempts=attempts, left=left):
+                job_id = "%s-%d-%s" % (kind, attempts, left)
+                gone = self.merge_job(job_id, attempts)[1] if kind == "merge" else None
+                if gone is None:
+                    self.enqueue(job_id, attempts=attempts, session_id=job_id)
+                c = self.claim(now=time.time())
+                worker.start_run(self.conn, c.job, ACCOUNT, 100, time.time())
+                if left == "retry":
+                    db.run_finished(self.conn, job_id, "retry", "RunnerError", time.time())
+                if gone is not None:
+                    items.set_status(self.conn, gone.id, "archived")
+                else:
+                    db.ledger_commit(self.conn, job_id, self.size, None)
+                self.work(runner=ScriptedRunner([]), clock=self.later(3 * 3600))
+                self.assertEqual(self.pending() + self.running(), [])
+                if attempts == worker.MAX_RETRIES:
+                    want = ("dropped", "retries-exhausted")  # recovery retires it
+                elif left == "retry":
+                    want = ("retry", "RunnerError")  # how its last attempt ended stays
+                else:
+                    want = (moot[kind], None)  # closed as the job ended
+                row = self.run_row(job_id)
+                self.assertEqual((row["outcome"], row["reason"]), want)
+                self.assertIsNotNone(row["finished"])
 
     def test_an_applied_job_records_its_run_before_its_queue_file_goes(self):
         self.enqueue()
@@ -540,7 +614,184 @@ class BudgetAndQueueTests(WorkerCase):
                 self.assertRaises(SystemExit):
             self.work(runner=ScriptedRunner([SCREEN_EMPTY]))
         self.assertEqual(self.run_row("job-1")["outcome"], "done")
+        self.assertFalse(db.job_applied(self.conn, "job-1"))  # forgotten with the record
         self.assertEqual(len(self.running()), 1)  # left for the next worker's recovery
+
+    def test_a_job_applied_on_its_last_attempt_stays_done_when_recovery_retires_it(self):
+        self.enqueue(attempts=worker.MAX_RETRIES)
+        with mock.patch.object(jobs, "finish", side_effect=SystemExit(1)), \
+                self.assertRaises(SystemExit):
+            self.work(runner=ScriptedRunner([SCREEN_EMPTY]))
+        self.work(runner=ScriptedRunner([]), clock=self.later(3 * 3600))
+        self.assertEqual(self.pending() + self.running(), [])
+        self.assertEqual(self.run_row("job-1")["outcome"], "done")
+
+    def test_a_job_whose_claim_is_lost_after_it_was_recorded_done_stays_done(self):
+        self.enqueue()
+        with mock.patch.object(jobs, "finish", return_value=False):
+            self.work(runner=ScriptedRunner([SCREEN_EMPTY]))
+        self.assertEqual(self.run_row("job-1")["outcome"], "done")
+
+    def test_a_segment_applied_before_its_done_write_failed_is_closed_as_done(self):
+        real = db.run_finished
+
+        def fail_done(conn, job_id, outcome, *args):
+            if outcome == "done":
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(conn, job_id, outcome, *args)
+
+        for attempts in (0, worker.MAX_RETRIES):
+            with self.subTest(attempts=attempts):
+                job_id = self.enqueue("job-%d" % attempts, attempts=attempts,
+                                      session_id="session-%d" % attempts)
+                with mock.patch.object(db, "run_finished", fail_done):
+                    self.work(runner=ScriptedRunner([SCREEN_EMPTY]))
+                self.work(runner=ScriptedRunner([]), clock=self.later(4 * 3600))
+                self.assert_closed_as_applied(job_id)
+
+    def learned_first(self, path: Path) -> list:
+        """The answers that store a rule from `CORRECTION` in the first segment of `path`."""
+        segment = transcript.split_at_compactions(transcript.parse(path).events)[0]
+        lines = condense(segment, str(self.proj), str(self.env.home), Limits()).user_lines
+        n = next(k for k, v in lines.items() if v == CORRECTION)
+        return [screen_answer(candidate(CORRECTION, [n])), write_answer(create_op())]
+
+    def stop_after_a_segment_applied(self, attempts: int) -> None:
+        """Run job-1 to the point where its segment stored a rule, then stop the worker in the
+        delivery that comes before the commit that ends the job."""
+        self.enqueue(attempts=attempts)
+        answers = self.learned_first(self.transcript)
+        with mock.patch.object(deliver, "deliver_safely", side_effect=SystemExit(1)), \
+                self.assertRaises(SystemExit):
+            self.work(runner=ScriptedRunner(answers))
+        rules = self.conn.execute("SELECT id FROM items WHERE kind = 'rule'").fetchall()
+        self.assertEqual(len(rules), 1)
+
+    def listed_failures(self) -> List[str]:
+        """The jobs `status` lists among its failures."""
+        out = io.StringIO()
+        self.assertEqual(cli.main(["status"], self.env.env, out), 0)
+        return [run["job"] for run in json.loads(out.getvalue())["failures"]]
+
+    def assert_closed_as_applied(self, job_id: str, partial: bool = False) -> None:
+        """The job is finished, its run closed and counted in the hour, and its mark forgotten;
+        `status` lists it as a failure only when it applied just part of its work."""
+        self.assertEqual(self.pending() + self.running(), [])
+        row = self.run_row(job_id)
+        self.assertIsNotNone(row["finished"])
+        if not partial:
+            self.assertEqual((row["outcome"], row["reason"]), ("done", None))
+        self.assertIn(job_id, db.jobs_counted_since(self.conn, ACCOUNT, 0.0))
+        self.assertFalse(db.job_applied(self.conn, job_id))
+        self.assertEqual(job_id in self.listed_failures(), partial)
+
+    def test_a_segment_applied_before_its_job_ended_is_closed_as_partial_by_recovery(self):
+        self.stop_after_a_segment_applied(worker.MAX_RETRIES)
+        self.work(runner=ScriptedRunner([]), clock=self.later(3 * 3600))
+        self.assert_closed_as_applied("job-1", partial=True)
+        # Its range never ends with its own commit: it goes out of the way as for a drop.
+        self.assertEqual(db.ledger_get(self.conn, self.builder.session_id).offset, self.size)
+
+    def test_a_segment_applied_on_an_earlier_attempt_stays_applied_when_its_last_one_fails(self):
+        self.stop_after_a_segment_applied(worker.MAX_RETRIES - 1)
+        # Recovered and run again on its last attempt, which fails after the model calls.
+        with mock.patch.object(deliver, "deliver_safely", side_effect=RuntimeError("boom")):
+            self.work(runner=ScriptedRunner([]), clock=self.later(3 * 3600))
+        self.assert_closed_as_applied("job-1", partial=True)
+
+    def test_a_job_that_applied_some_segments_stays_a_failure_and_a_complete_one_does_not(self):
+        real = db.run_finished
+
+        def fail_done(conn, job_id, outcome, *args):
+            if outcome == "done":
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(conn, job_id, outcome, *args)
+
+        # The first segment stores a rule; then the second segment's model call fails, the
+        # worker is killed in it, or it learns nothing and only the done write fails.
+        for end in ("fails", "killed", "complete"):
+            with self.subTest(end=end):
+                builder = SessionBuilder(str(self.proj), session_id="session-" + end)
+                for said in (CORRECTION, "Never print in library code, use logging instead."):
+                    if said != CORRECTION:
+                        builder.compact()  # the second correction starts the second segment
+                    builder.user("write a helper that lists the config files")
+                    builder.say("I will do that.")
+                    builder.edit("src/files.py")
+                    builder.user(said)
+                    builder.say("Understood, switched.")
+                    builder.edit("src/files.py")
+                    builder.user("good, now add a test for it")
+                    builder.say("Added the test.")
+                path = builder.write(self.env.home / ("%s.jsonl" % end))
+                size = transcript.complete_size(path)
+                job_id = self.enqueue("job-" + end, attempts=worker.MAX_RETRIES,
+                                      session_id=builder.session_id,
+                                      transcript_path=str(path), end_offset=size)
+                first = self.learned_first(path)
+                if end == "killed":
+                    with self.assertRaises(SystemExit):
+                        self.work(runner=ScriptedRunner(first + [SystemExit(1)]))
+                    self.work(runner=ScriptedRunner([]), clock=self.later(3 * 3600))
+                elif end == "fails":
+                    self.work(runner=ScriptedRunner(first + [RunnerError("bad answer")]))
+                else:
+                    with mock.patch.object(db, "run_finished", fail_done):
+                        self.work(runner=ScriptedRunner(first + [SCREEN_EMPTY]))
+                self.assert_closed_as_applied(job_id, partial=end != "complete")
+                self.assertEqual(db.ledger_get(self.conn, builder.session_id).offset, size)
+
+    def test_a_merge_that_applied_is_not_asked_again_after_its_done_write_failed(self):
+        real = db.run_finished
+        failed = []  # type: List[str]
+
+        def fail_done_once(conn, job_id, outcome, *args):
+            if outcome == "done" and not failed:
+                failed.append(job_id)
+                raise sqlite3.OperationalError("disk I/O error")
+            return real(conn, job_id, outcome, *args)
+
+        # Three similar rules: what is left of the group after the merge is still a group.
+        keep, gone, _rest = self.merge_job(texts=("Run the formatter before every commit.",
+                                                  "Run the formatter before each commit.",
+                                                  "Run the formatter before any commit."))
+        answer = {"merges": [{"keep": keep.id, "absorb": [gone.id], "old": None, "new": None,
+                              "about": "repo"}]}
+        with mock.patch.object(db, "run_finished", fail_done_once):
+            self.work(runner=ScriptedRunner([answer]))
+        self.assertEqual([j["id"] for j in self.pending()], ["m1"])  # to be tried again
+        runner = ScriptedRunner([RunnerError("bad answer")])
+        self.work(runner=runner, clock=self.later(4 * 3600))
+        self.assertEqual(runner.calls, [])
+        self.assert_closed_as_applied("m1")
+        stored = items.get(self.conn, gone.id)
+        assert stored is not None
+        self.assertEqual(stored.status, "archived")
+
+    def test_a_merge_applied_before_its_worker_stopped_is_closed_as_done(self):
+        real = db.run_finished
+
+        def stop_at_done(conn, job_id, outcome, *args):
+            if outcome == "done":
+                raise SystemExit(1)
+            return real(conn, job_id, outcome, *args)
+
+        # A merge applied, on the first and on the last attempt, and an answer that merged
+        # nothing (the judgment is the job's work).
+        for attempts, merged in ((0, True), (worker.MAX_RETRIES, True), (0, False)):
+            with self.subTest(attempts=attempts, merged=merged):
+                job_id = "m%d%s" % (attempts, "" if merged else "-none")
+                keep, gone = self.merge_job(job_id, attempts)
+                answer = {"merges": [{"keep": keep.id, "absorb": [gone.id], "old": None,
+                                      "new": None, "about": "repo"}] if merged else []}
+                with mock.patch.object(db, "run_finished", stop_at_done), \
+                        self.assertRaises(SystemExit):
+                    self.work(runner=ScriptedRunner([answer]))
+                self.work(runner=ScriptedRunner([]), clock=self.later(3 * 3600))
+                self.assertEqual(self.pending() + self.running(), [])
+                row = self.run_row(job_id)
+                self.assertEqual((row["outcome"], row["finished"] is not None), ("done", True))
+                self.assertFalse(db.job_applied(self.conn, job_id))
 
     def test_inverted_range_is_not_done_and_resets_the_ledger(self):
         sid = self.builder.session_id
@@ -739,6 +990,15 @@ class EnvironmentTests(WorkerCase):
         self.assertEqual(worker._account_problem({}, account, home), "account-unbound")
         self.assertIsNone(worker._account_problem({}, ACCOUNT, home))
         self.assertIsNone(worker._account_problem({"CLAUDE_CONFIG_DIR": account}, account, home))
+
+    def test_a_hand_run_shell_bound_elsewhere_is_unbound_and_a_spawned_one_mismatched(self):
+        home = str(self.env.home)
+        bound = {"CLAUDE_CONFIG_DIR": str(self.env.home / "a")}
+        for asked in (str(self.env.home / "b"), ACCOUNT):
+            with self.subTest(asked=asked):
+                self.assertEqual(worker._account_problem(bound, asked, home), "account-unbound")
+                self.assertEqual(worker._account_problem(dict(bound, **SPAWNED), asked, home),
+                                 "account-mismatch")
 
     def test_a_hand_run_scrubbed_worker_claims_no_default_job(self):
         self.enqueue()

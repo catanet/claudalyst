@@ -24,7 +24,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from typing import Dict, List, NamedTuple, Optional, Tuple
+from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
 from . import db
 from .skillfile import SKILL_FILE, safe_relative_path
@@ -100,6 +100,13 @@ def done_rows(conn: sqlite3.Connection, repo_id: str, root: str) -> Dict[str, Ro
         "WHERE repo_id = ? AND checkout = ? AND state = 'done'", (repo_id, checkout_id(root)))}
 
 
+def has_rows(conn: sqlite3.Connection, repo_id: str, root: str) -> bool:
+    """True when a row of the repository, in any state, names the checkout that `checkouts`
+    lists as `root` (by its stored root, so a root that now resolves elsewhere still counts)."""
+    return any(root_from_value(r["checkout_root"]) == root for r in conn.execute(
+        "SELECT DISTINCT checkout_root FROM materialized WHERE repo_id = ?", (repo_id,)))
+
+
 def checkouts(conn: sqlite3.Connection) -> List[Tuple[str, str]]:
     """(repository id, checkout root) of every checkout that has rows."""
     found = set()  # type: set
@@ -163,8 +170,13 @@ class Rows:
             self._insert(row)
         self.by_state[row.state][row.folder] = row
 
-    def drop(self, folder: str, *states: str) -> None:
+    def drop(self, folder: str, *states: str,
+             also: Optional[Callable[[], None]] = None) -> None:
+        """Drop the folder's rows (in `states`, or all); `also` runs in the same transaction,
+        so what it records and the drop are stored together or not at all."""
         with db.transaction(self.conn):
+            if also is not None:
+                also()
             self._delete(folder, states or STATES)
 
     def finish(self, row: Row) -> None:

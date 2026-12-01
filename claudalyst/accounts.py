@@ -74,7 +74,9 @@ def from_transcript(env: Mapping[str, str]) -> bool:
 def resolve_account(env: Mapping[str, str], transcript_path: Optional[str],
                     home: Path) -> Account:
     """The session's account. A set `CLAUDE_CONFIG_DIR` decides alone and the transcript is
-    not consulted; a malformed value (blank, padded or relative) is an `account-unknown` skip.
+    not consulted; a malformed value (whitespace-only, padded or relative) is an
+    `account-unknown` skip. An absent or empty variable counts as not set: it falls back to the
+    transcript, and with no usable transcript root that is the default account, not a skip.
     Without it, the root the transcript sits under decides, and no usable root is the default
     account; a scrubbed session with no usable root is an `account-unknown` skip, never a
     guess."""

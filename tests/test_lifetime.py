@@ -2,11 +2,14 @@ import json
 import os
 import socket
 import unittest
+from typing import Callable, TypeVar
 from unittest import mock
 
 from claudalyst import lifetime
 from claudalyst.paths import store_paths
 from tests.helpers import temp_env
+
+T = TypeVar("T")
 
 
 class LifetimeTest(unittest.TestCase):
@@ -73,6 +76,53 @@ class LifetimeTest(unittest.TestCase):
         os.utime(str(path), (old, old))
         self.assertTrue(hold.refresh())
         self.assertIsNone(lifetime.acquire_shared(self.paths))
+
+    @unittest.skipIf(os.name == "nt", "flock is a POSIX lock")
+    def test_a_live_exclusive_hold_keeps_shared_holds_out_however_long_it_stalls(self):
+        hold = lifetime.acquire_exclusive(self.paths)
+        assert hold is not None
+        self.addCleanup(hold)
+        path = lifetime.lock_dir(self.paths) / "exclusive.lock"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        old = record["time"] - 700.0  # stalled past the stale age, with no refresh
+        path.write_text(json.dumps(dict(record, time=old)), encoding="utf-8")
+        os.utime(str(path), (old, old))
+        self.assertIsNone(lifetime.acquire_shared(self.paths))
+
+    def test_what_a_purge_that_died_left_keeps_nobody_out(self):
+        folder = lifetime.lock_dir(self.paths)
+        folder.mkdir(parents=True)
+        (folder / "exclusive.held").write_text("", encoding="utf-8")  # its OS lock went with it
+        shared = lifetime.acquire_shared(self.paths)
+        assert shared is not None
+        shared()
+        hold = lifetime.acquire_exclusive(self.paths)
+        assert hold is not None
+        hold()
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs a folder this user cannot list")
+    def test_a_lock_folder_that_cannot_be_listed_rules_out_no_shared_hold(self):
+        folder = lifetime.lock_dir(self.paths)
+        folder.mkdir(parents=True)
+
+        def unlisted(step: Callable[[], T]) -> T:
+            folder.chmod(0o300)  # entries can be made and reached, but not listed
+            try:
+                return step()
+            finally:
+                folder.chmod(0o700)
+
+        with self.subTest(step="acquire"):  # as purge starts
+            taken = unlisted(lambda: lifetime.acquire_exclusive(self.paths))
+            if taken is not None:
+                taken()
+            self.assertIsNone(taken)
+        with self.subTest(step="confirm"):  # right before purge removes the store
+            hold = lifetime.acquire_exclusive(self.paths)
+            assert hold is not None
+            self.addCleanup(hold)
+            self.assertFalse(unlisted(hold.confirm))
 
     def test_the_exclusive_hold_sees_a_shared_holder_that_arrived_meanwhile(self):
         hold = lifetime.acquire_exclusive(self.paths)

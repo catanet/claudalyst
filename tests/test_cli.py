@@ -662,7 +662,8 @@ class SaveTest(CliCase):
             rc, out = self.save(s, fields)
         lines = out.splitlines()
         self.assertEqual((rc, lines[0]), (0, "saved " + s.id))
-        self.assertIn(s.id, lines[1])  # and a notice that the file repair is pending
+        self.assertIn("pending", lines[1])  # a notice that the file repair is pending
+        self.assertIn(s.id, lines[1])
         self.assertEqual(self.stored(s.id).version, 2)
         queued = [tuple(r) for r in self.conn.execute("SELECT item_id, kind FROM file_work")]
         self.assertIn((s.id, "mirror"), queued)
@@ -724,15 +725,17 @@ class SaveTest(CliCase):
         item = self.rule()
         fifo = self.env.home / "pipe.json"
         os.mkfifo(str(fifo))
-        import threading
-        result = []  # type: List[Tuple[int, str]]
-        thread = threading.Thread(
-            target=lambda: result.append(self.run_cli("save", item.id, "--file", str(fifo))),
-            daemon=True)
-        thread.start()
-        thread.join(30)  # a blocking open fails here instead of hanging the suite
-        self.assertFalse(thread.is_alive())
-        self.assertRefusal(result[0], 1, "file-not-regular")
+        env, _ = stub_env(self.env.env, "ok")
+        proc = subprocess.Popen(
+            [sys.executable, str(ROOT / "hooks" / "run.py"), "save", item.id, "--file", str(fifo)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=str(self.env.home))
+        try:
+            out, _ = proc.communicate(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()  # a blocking open fails here instead of hanging the suite
+            proc.communicate()
+            self.fail("save blocked on the named pipe")
+        self.assertRefusal((proc.returncode, out.decode("utf-8")), 1, "file-not-regular")
 
     def test_a_missing_file_or_folder_is_refused(self):
         item = self.rule()

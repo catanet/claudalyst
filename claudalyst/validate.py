@@ -261,7 +261,8 @@ def _headings(body: str) -> List[Tuple[str, int, int]]:
     for line in body.split("\n"):
         end = start + len(line)
         marker = _FENCE.match(line)
-        if fence is None and marker is not None:
+        if fence is None and marker is not None and not (
+                marker.group(1)[0] == "`" and "`" in line[marker.end():]):
             fence = marker.group(1)
         elif fence is None:
             heading = _HEADING.match(line)

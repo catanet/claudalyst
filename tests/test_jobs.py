@@ -10,7 +10,7 @@ import time
 import unittest
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import AbstractSet, Any, Dict, Tuple
 from unittest import mock
 
 from claudalyst import jobs, locks
@@ -20,9 +20,10 @@ from tests.helpers import temp_env
 JOIN_TIMEOUT = 120.0
 
 
-def claimed(paths: StorePaths, account: str, now: float) -> jobs.Claimed:
+def claimed(paths: StorePaths, account: str, now: float,
+            prefer: AbstractSet[str] = frozenset()) -> jobs.Claimed:
     """The claim of the next eligible job, which must exist."""
-    c = jobs.claim(paths, account, now)
+    c = jobs.claim(paths, account, now, prefer)
     assert c is not None
     return c
 
@@ -881,6 +882,15 @@ class JobTests(unittest.TestCase):
             jobs.enqueue(t.paths, make_job("mid", created=200.0))
             order = [claimed(t.paths, "a", 1e12).job.id for _ in range(3)]
             self.assertEqual(order, ["old", "mid", "new"])
+
+    def test_claim_takes_a_preferred_job_before_older_ones(self):
+        with temp_env() as t:
+            jobs.enqueue(t.paths, make_job("old", created=100.0))
+            jobs.enqueue(t.paths, make_job("new", created=300.0))
+            jobs.enqueue(t.paths, make_job("later", created=200.0, not_before=500.0))
+            prefer = {"new", "later", "absent"}
+            order = [claimed(t.paths, "a", 100.0, prefer).job.id for _ in range(2)]
+            self.assertEqual(order, ["new", "old"])
 
     def test_claim_filters_account_and_not_before(self):
         with temp_env() as t:

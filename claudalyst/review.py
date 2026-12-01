@@ -15,6 +15,7 @@ that cannot be done.
 
 import dataclasses
 import difflib
+import hashlib
 import json
 import os
 import re
@@ -46,6 +47,7 @@ USER_LABEL = "Applies everywhere"
 LABEL_LIMIT = 120
 NOTHING = "Nothing new to review."
 FILES_PENDING = "files-pending"  # a committed save whose store files are queued for repair
+SAVED_PREFIX = "save-committed:"  # meta key prefix: an item's last committed save, by item id
 PROPOSALS_LABEL = "Proposed edits (proposal ID shows one; accept ID or reject ID)"
 MAX_PROPOSALS = 20  # a review lists at most this many proposals
 _DEFAULT_MAX_SKILLS = Config().max_skills_per_repo
@@ -786,6 +788,34 @@ def _field_problem(item: items.Item, fields: Mapping[str, Any]) -> Optional[Verd
     return None
 
 
+def _request_digest(item: items.Item, fields: Mapping[str, Any]) -> str:
+    """A digest of the contents a save requested: the editable fields, without the revision."""
+    names = _SKILL_FIELDS if item.kind == "skill" else _RULE_FIELDS
+    data = json.dumps([fields[n] for n in names])  # ascii-escaped: total for any str
+    return hashlib.sha256(data.encode("utf-8")).hexdigest()
+
+
+def _record_save(conn: sqlite3.Connection, item_id: str, base: int, digest: str) -> None:
+    """Inside the save's transaction: remember the request and the revision it left."""
+    stored = items.get(conn, item_id)
+    if stored is not None:
+        db.meta_set(conn, SAVED_PREFIX + item_id, json.dumps(
+            {"base": base, "digest": digest, "revision": stored.revision}))
+
+
+def _already_saved(conn: sqlite3.Connection, item: items.Item,
+                   fields: Mapping[str, Any]) -> bool:
+    """True when this exact request, from this base revision, is the item's last committed
+    save and nothing has changed the item since: a retry of a save that already succeeded."""
+    try:
+        record = json.loads(db.meta_get(conn, SAVED_PREFIX + item.id) or "null")
+    except ValueError:
+        return False
+    return (isinstance(record, dict) and record.get("base") == fields["revision"]
+            and record.get("revision") == item.revision
+            and record.get("digest") == _request_digest(item, fields))
+
+
 def _context_for(conn: sqlite3.Connection, ctx: OpContext, repo_id: str) -> OpContext:
     if repo_id == ctx.repo_id:
         return ctx
@@ -865,10 +895,12 @@ def save(conn: sqlite3.Connection, paths: StorePaths, item_id: str,
     (`validate.rule_text_problem`), so a removal landing in between is refused; the complete
     resulting item is scanned for secrets and home paths (`validate.item_scan_problem`), as
     every other write path scans it. `fields` carries the `revision` `edit_fields` printed; a
-    different stored revision is `stale`. `ctx` must describe a repository that holds the item
-    and have been built from the stored item; if the item changed since, `items.Conflict` is
-    raised and nothing is written. Once the change is committed the save has succeeded: when
-    writing the store's files then fails, the work stays queued for the next sync and the
+    different stored revision is `stale`, except a retry of the item's last committed save: the
+    same requested contents from the same revision, with nothing changed since, succeeds again
+    without writing and only replays the queued store files. `ctx` must describe a repository
+    that holds the item and have been built from the stored item; if the item changed since,
+    `items.Conflict` is raised and nothing is written. Once the change is committed the save has
+    succeeded: when writing the store's files then fails, the work stays queued for the next sync and the
     verdict carries `files-pending` (`FILES_PENDING`).
     """
     item = items.get(conn, item_id) if valid_id(item_id) else None
@@ -877,6 +909,15 @@ def save(conn: sqlite3.Connection, paths: StorePaths, item_id: str,
     if item.status not in items.LIVE:
         return Verdict(False, "no-target")
     problem = _field_problem(item, fields)
+    if problem is not None and problem.reason == "stale" and _already_saved(conn, item, fields):
+        # A retry is still a request: it must be in scope, a target and shaped as a fresh one.
+        if item_id not in ctx.in_scope:
+            return Verdict(False, "not-in-scope")
+        if item.kind == "skill" and not item.created_by_claudalyst:
+            return Verdict(False, "no-target")
+        if item.kind == "skill" and "files" in fields and fields["files"] != sorted(item.files):
+            return Verdict(False, "files-fixed")
+        return _write_files(conn, paths, item_id)
     if problem is not None:
         return problem
     seen = ctx.in_scope.get(item_id)
@@ -915,7 +956,13 @@ def save(conn: sqlite3.Connection, paths: StorePaths, item_id: str,
         items.promote_pending(conn, item_id)
         items.queue_files(conn, item, before if item.version != before.version else None)
         _mark_own(conn, item_id, before_marks)
+        _record_save(conn, item_id, before.revision, _request_digest(item, fields))
     log(paths, "item-saved", item=item_id)
+    return _write_files(conn, paths, item_id)
+
+
+def _write_files(conn: sqlite3.Connection, paths: StorePaths, item_id: str) -> Verdict:
+    """After a committed save: write the store files it queued, or report them pending."""
     try:
         items.do_files(conn, paths, [item_id])
     except (OSError, ValueError) as exc:
