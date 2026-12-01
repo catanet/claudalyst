@@ -1,0 +1,12 @@
+{
+  "name": "claudalyst",
+  "version": "0.1.0",
+  "description": "Learns rules and skills from your sessions and keeps them current.",
+  "author": {
+    "name": "Catalyst",
+    "email": "catanet@pm.me",
+    "url": "https://github.com/catanet"
+  },
+  "license": "MIT",
+  "keywords": ["learning", "rules", "skills", "memory"]
+}

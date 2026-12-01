@@ -1,0 +1,179 @@
+import os
+import time
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from claudalyst import fsutil
+from claudalyst.paths import (MARKER_TEXT, PURGE_STALE_S, ensure_dirs, purge_in_progress,
+                              store_paths, store_root)
+
+
+class StoreRootTests(unittest.TestCase):
+    def test_store_root_by_platform(self):
+        h = Path("/h")
+        self.assertEqual(store_root({"CLAUDALYST_HOME": "/s"}, "linux", h), Path("/s"))
+        self.assertEqual(store_root({"XDG_DATA_HOME": "/x"}, "linux", h), Path("/x/claudalyst"))
+        self.assertEqual(store_root({}, "linux", h), h / ".local/share/claudalyst")
+        self.assertEqual(store_root({}, "wsl", h), h / ".local/share/claudalyst")
+        self.assertEqual(store_root({}, "darwin", h), h / "Library/Application Support/claudalyst")
+        self.assertEqual(store_root({"LOCALAPPDATA": "/l"}, "win32", h), Path("/l") / "claudalyst")
+
+    def test_relative_base_folders_are_ignored(self):
+        h = Path("/h")
+        self.assertEqual(store_root({"XDG_DATA_HOME": "data"}, "linux", h),
+                         store_root({}, "linux", h))
+        self.assertEqual(store_root({"LOCALAPPDATA": "local"}, "win32", h),
+                         store_root({}, "win32", h))
+        self.assertTrue(store_root({"XDG_DATA_HOME": "data"}, "linux", h).is_absolute())
+
+    def test_purge_marker_counts_only_while_fresh(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = store_paths(Path(d) / "store")
+            ensure_dirs(p)
+            self.assertFalse(purge_in_progress(p))
+            p.purging.write_text("x", encoding="utf-8")
+            self.assertTrue(purge_in_progress(p))
+            old = time.time() - PURGE_STALE_S - 5
+            os.utime(str(p.purging), (old, old))
+            self.assertFalse(purge_in_progress(p))  # a purge that died does not block forever
+
+    def test_store_root_ignores_config_dir(self):
+        self.assertEqual(
+            store_root({"CLAUDE_CONFIG_DIR": "/c"}, "linux", Path("/h")),
+            store_root({}, "linux", Path("/h")),
+        )
+
+
+class StorePathsTests(unittest.TestCase):
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_store_folders_are_private_and_a_wide_root_is_tightened(self):
+        old = os.umask(0o000)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                p = store_paths(Path(d) / "store")
+                p.root.mkdir(mode=0o755)
+                p.root.chmod(0o755)
+                ensure_dirs(p)
+                folders = [p.root, p.skills, p.archive, p.logs, p.worker_cwd,
+                           p.jobs_pending, p.jobs_pending.parent, p.jobs_running, p.jobs_bad, p.locks]
+                for folder in folders:
+                    self.assertEqual(folder.stat().st_mode & 0o077, 0, str(folder.name))
+        finally:
+            os.umask(old)
+
+    def test_all_paths_sit_under_root_and_dirs_are_created(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = store_paths(Path(d) / "store")
+            ensure_dirs(p)
+            ensure_dirs(p)
+            for name in ("skills", "archive", "logs", "worker_cwd",
+                         "jobs_pending", "jobs_running", "jobs_bad", "locks"):
+                folder = getattr(p, name)
+                self.assertTrue(folder.is_dir(), name)
+                self.assertIn(p.root, folder.parents)
+            self.assertIn(p.root, p.db.parents)
+            self.assertIn(p.root, p.config.parents)
+
+
+class MarkerTests(unittest.TestCase):
+    def test_ensure_dirs_marks_the_folder_once_and_keeps_an_existing_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = store_paths(Path(d) / "store")
+            ensure_dirs(p)
+            self.assertEqual(p.marker.read_text(encoding="utf-8"), MARKER_TEXT)
+            p.marker.write_text("changed", encoding="utf-8")
+            ensure_dirs(p)
+            self.assertEqual(p.marker.read_text(encoding="utf-8"), "changed")
+
+    @unittest.skipIf(os.name == "nt", "needs symbolic links")
+    def test_a_link_at_the_marker_is_not_followed(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = store_paths(Path(d) / "store")
+            p.root.mkdir()
+            target = Path(d) / "target.txt"
+            p.marker.symlink_to(target)
+            ensure_dirs(p)
+            self.assertFalse(target.exists())
+
+
+class MarkerRuleTests(unittest.TestCase):
+    def test_an_empty_existing_root_is_marked(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = store_paths(Path(d) / "store")
+            p.root.mkdir()
+            ensure_dirs(p)
+            self.assertTrue(p.marker.is_file())
+
+    def test_a_root_with_other_entries_is_used_but_never_marked(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = store_paths(Path(d) / "store")
+            p.root.mkdir()
+            (p.root / "notes.txt").write_text("mine", encoding="utf-8")
+            ensure_dirs(p)
+            self.assertFalse(p.marker.exists())
+            self.assertTrue(p.logs.is_dir())  # the store still works there
+            ensure_dirs(p)
+            self.assertFalse(p.marker.exists())
+
+    def test_a_database_alone_does_not_earn_a_marker(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = store_paths(Path(d) / "store")
+            p.root.mkdir()
+            p.db.write_bytes(b"")
+            ensure_dirs(p)
+            self.assertFalse(p.marker.exists())
+
+    def test_a_relative_home_is_ignored_and_logged_once_the_store_exists(self):
+        h = Path("/h")
+        self.assertEqual(store_root({"CLAUDALYST_HOME": "rel/dir"}, "linux", h),
+                         h / ".local/share/claudalyst")
+        with tempfile.TemporaryDirectory() as d:
+            p = store_paths(Path(d) / "store")
+            ensure_dirs(p)
+            self.assertIn("home-relative", (p.logs / "claudalyst.log").read_text(encoding="utf-8"))
+            self.assertTrue(p.marker.is_file())  # logging did not stop a fresh root being marked
+
+    @unittest.skipIf(os.name == "nt", "needs symbolic links")
+    def test_a_linked_subfolder_gets_nothing_created_in_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            outside = Path(d) / "outside"
+            outside.mkdir()
+            p = store_paths(Path(d) / "store")
+            p.root.mkdir()
+            (p.root / "jobs").symlink_to(outside, target_is_directory=True)
+            (p.root / "skills").symlink_to(outside, target_is_directory=True)
+            ensure_dirs(p)
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertIn("store-link", (p.logs / "claudalyst.log").read_text(encoding="utf-8"))
+
+
+class AtomicWriteTests(unittest.TestCase):
+    def test_atomic_write_replaces_and_leaves_no_temp(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "a.txt"
+            fsutil.atomic_write_text(f, "one")
+            fsutil.atomic_write_text(f, "two")
+            self.assertEqual(f.read_text(encoding="utf-8"), "two")
+            self.assertEqual([x.name for x in Path(d).iterdir()], ["a.txt"])
+
+    def test_atomic_write_bytes(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "b.bin"
+            fsutil.atomic_write_bytes(f, b"\x00\x01")
+            self.assertEqual(f.read_bytes(), b"\x00\x01")
+
+    def test_atomic_write_failure_keeps_old_content(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "a.txt"
+            fsutil.atomic_write_text(f, "old")
+            with mock.patch("os.replace", side_effect=OSError("boom")):
+                with self.assertRaises(OSError):
+                    fsutil.atomic_write_text(f, "new")
+            self.assertEqual(f.read_text(encoding="utf-8"), "old")
+            self.assertEqual([x.name for x in Path(d).iterdir()], ["a.txt"])
+
+
+if __name__ == "__main__":
+    unittest.main()

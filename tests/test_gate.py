@@ -1,0 +1,287 @@
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, Optional, cast
+from unittest import mock
+
+from claudalyst import gate
+from claudalyst.gate import SegmentStats
+from claudalyst.identity import Repo
+from claudalyst.transcript import parse
+from tests.fixtures.sessions import SessionBuilder
+
+
+def events_of(builder):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = builder.write(Path(tmp) / "s.jsonl")
+        return parse(path).events
+
+
+def stats_of(builder):
+    return gate.segment_stats(events_of(builder))
+
+
+def make_repo(root="/work/demo", identity="example.com/acme/demo"):
+    return Repo(id="r1", kind="remote", identity=identity, root=root, common_dir=None)
+
+
+def suggestions(n):
+    b = SessionBuilder("/work/demo")
+    for i in range(n):
+        b.suggestion("s%d" % i)
+    return b
+
+
+class SegmentStatsCase(unittest.TestCase):
+    def test_counts_by_class(self):
+        b = SessionBuilder("/work/demo")
+        b.user("first")
+        b.queued_and_record("second")
+        b.slash("review", "x")
+        b.slash("clear")
+        b.bash("make", "boom", error=True)
+        b.skill("review")
+        s = stats_of(b)
+        self.assertEqual(s.human_turns, 2)
+        self.assertEqual(s.typed_turns, 2)
+        self.assertEqual(s.slash, 1)  # only the command that loads a skill
+        self.assertEqual(s.errors, 1)
+        self.assertEqual(s.skill_loads, 2)  # model load + slash load of a non-builtin
+
+    def test_a_slash_command_counts_only_when_it_loads_a_skill(self):
+        b = SessionBuilder("/work/demo")
+        b.slash("help")
+        b.slash("status")
+        self.assertEqual(stats_of(b).slash, 0)
+        b.slash("review", "x")
+        self.assertEqual(stats_of(b).slash, 1)
+
+    def test_machine_text_is_not_a_human_turn(self):
+        b = SessionBuilder("/work/demo")
+        b.task_notification("job done")
+        b.sdk_prompt("do the thing")
+        b.meta("reminder")
+        b.skill_body("review")
+        b.compact()
+        b.sidechain_user("subagent prompt")
+        s = stats_of(b)
+        self.assertEqual((s.human_turns, s.typed_turns, s.slash), (0, 0, 0))
+
+    def test_answer_and_denial_are_human_turns(self):
+        b = SessionBuilder("/work/demo")
+        b.answer("Which?", "the short one")
+        b.reject("Bash", "use make instead")
+        s = stats_of(b)
+        self.assertEqual(s.human_turns, 2)
+        self.assertEqual(s.typed_turns, 2)
+
+    def test_accepted_suggestion_is_human_turn_but_not_typed(self):
+        # The person accepted it, so it is a turn of theirs; its words are the
+        # model's, so it is not typed text.
+        b = SessionBuilder("/work/demo")
+        b.suggestion("run the tests")
+        s = stats_of(b)
+        self.assertEqual(s.human_turns, 1)
+        self.assertEqual(s.typed_turns, 0)
+
+    def test_paste_only_turn_is_not_typed(self):
+        b = SessionBuilder("/work/demo")
+        b.paste("", "pasted body")
+        s = stats_of(b)
+        self.assertEqual(s.human_turns, 1)
+        self.assertEqual(s.typed_turns, 0)
+
+    def test_empty_events(self):
+        s = gate.segment_stats([])
+        self.assertEqual((s.human_turns, s.typed_turns, s.slash, s.errors, s.skill_loads),
+                         (0, 0, 0, 0, 0))
+
+
+class GateCase(unittest.TestCase):
+    def test_no_human_turn_is_skipped_even_with_errors(self):
+        s = SegmentStats(human_turns=0, typed_turns=0, slash=5, errors=4, skill_loads=3)
+        self.assertEqual(gate.gate(s, 3), "no-human-turn")
+        self.assertEqual(gate.gate(s, 0), "no-human-turn")
+
+    def test_machine_only_session_is_skipped_end_to_end(self):
+        b = SessionBuilder("/work/demo")
+        b.task_notification("job done")
+        b.sdk_prompt("do the thing")
+        b.bash("make", "boom", error=True)
+        b.skill("review")
+        self.assertEqual(gate.gate(stats_of(b), 3), "no-human-turn")
+
+    def test_small_quiet_segment_is_skipped(self):
+        s = SegmentStats(human_turns=2, typed_turns=2, slash=0, errors=0, skill_loads=0)
+        self.assertEqual(gate.gate(s, 3), "too-small")
+
+    def test_error_or_skill_load_passes(self):
+        self.assertIsNone(gate.gate(SegmentStats(2, 2, 0, 1, 0), 3))
+        self.assertIsNone(gate.gate(SegmentStats(2, 2, 0, 0, 1), 3))
+
+    def test_three_turns_pass(self):
+        self.assertIsNone(gate.gate(SegmentStats(3, 3, 0, 0, 0), 3))
+        self.assertIsNone(gate.gate(SegmentStats(5, 5, 0, 0, 0), 3))
+
+    def test_slash_commands_count_toward_the_minimum(self):
+        self.assertIsNone(gate.gate(SegmentStats(1, 1, 2, 0, 0), 3))
+        self.assertEqual(gate.gate(SegmentStats(1, 1, 1, 0, 0), 3), "too-small")
+
+    def test_threshold_is_the_argument(self):
+        s = SegmentStats(2, 2, 0, 0, 0)
+        self.assertIsNone(gate.gate(s, 2))
+        self.assertEqual(gate.gate(s, 4), "too-small")
+
+    def test_segments_without_typed_text_are_never_screened(self):
+        three = stats_of(suggestions(3))
+        self.assertEqual(three.typed_turns, 0)
+        self.assertEqual(gate.gate(three, 3), "no-human-turn")
+
+        b = suggestions(1)
+        b.bash("make", "boom", error=True)
+        self.assertEqual(gate.gate(stats_of(b), 3), "no-human-turn")
+
+        b = SessionBuilder("/work/demo")
+        b.paste("", "pasted body")
+        b.skill("review")
+        self.assertEqual(gate.gate(stats_of(b), 3), "no-human-turn")
+
+        b = SessionBuilder("/work/demo")
+        b.reject("Bash", "")
+        b.skill("review")
+        self.assertEqual(gate.gate(stats_of(b), 3), "no-human-turn")
+
+    def test_one_typed_turn_among_suggestions_passes_the_first_check(self):
+        b = suggestions(2)
+        b.user("use make, not the script")
+        s = stats_of(b)
+        self.assertEqual((s.human_turns, s.typed_turns), (3, 1))
+        self.assertIsNone(gate.gate(s, 3))
+        b = suggestions(1)
+        b.user("use make, not the script")
+        self.assertEqual(gate.gate(stats_of(b), 3), "too-small")
+        b.bash("make", "boom", error=True)
+        self.assertIsNone(gate.gate(stats_of(b), 3))
+
+    def test_end_to_end_three_typed_turns(self):
+        b = SessionBuilder("/work/demo")
+        for t in ("one", "two", "three"):
+            b.user(t)
+        self.assertIsNone(gate.gate(stats_of(b), 3))
+
+
+class SkipReasonCase(unittest.TestCase):
+    def call(self, env=None, path: Optional[str] = "/home/u/.claude/projects/p/s.jsonl", repo=None, paused=False,
+             globs=(), agent_id=None):
+        return gate.skip_reason(env or {}, path, repo or make_repo(), paused, globs, agent_id)
+
+    def test_nothing_set_runs(self):
+        self.assertIsNone(self.call())
+        self.assertIsNone(self.call(path=None))
+
+    def test_worker(self):
+        self.assertEqual(self.call(env={"CLAUDALYST_WORKER": "1"}), "worker")
+
+    def test_worker_variable_must_be_one(self):
+        for v in ("", "0", "false"):
+            self.assertIsNone(self.call(env={"CLAUDALYST_WORKER": v}))
+
+    def test_subagent_by_agent_id(self):
+        self.assertEqual(self.call(agent_id="a1"), "subagent")
+        self.assertIsNone(self.call(agent_id=""))
+        self.assertIsNone(self.call(agent_id=None))
+
+    def test_subagent_by_path(self):
+        self.assertEqual(self.call(path="/h/.claude/projects/p/sess/subagents/agent-1.jsonl"),
+                         "subagent")
+        self.assertEqual(self.call(path="C:\\h\\projects\\p\\subagents\\agent-1.jsonl"), "subagent")
+
+    def test_subagents_must_be_a_whole_folder_name(self):
+        self.assertIsNone(self.call(path="/h/projects/mysubagents/s.jsonl"))
+        self.assertIsNone(self.call(path="/h/projects/p/subagents-notes.jsonl"))
+        self.assertIsNone(self.call(path="/h/projects/p/subagent/s.jsonl"))
+
+    def test_single_string_glob_is_one_pattern(self):
+        self.assertIsNone(self.call(globs="/other/*"))
+        self.assertEqual(self.call(globs="/work/*"), "excluded")
+        self.assertIsNone(self.call(globs="   "))
+
+    def test_star_string_is_not_split_into_characters(self):
+        # "x*" must not become ["x", "*"], where "*" would exclude everything.
+        repo = make_repo(root="/work/demo", identity="")
+        self.assertIsNone(self.call(repo=repo, globs="x*"))
+
+    def test_case_folds_where_the_file_system_does(self):
+        win = SimpleNamespace(name="nt")
+        mac = SimpleNamespace(platform="darwin")
+        repo = make_repo(root="C:/work/demo")
+        with mock.patch.object(gate, "os", win):
+            self.assertEqual(self.call(repo=repo, globs=["C:\\Work\\*"]), "excluded")
+        with mock.patch.object(gate, "os", SimpleNamespace(name="posix")), \
+                mock.patch.object(gate, "sys", mac):
+            self.assertEqual(self.call(repo=repo, globs=["C:/WORK/*"]), "excluded")
+
+    def test_case_matters_elsewhere(self):
+        posix = SimpleNamespace(name="posix")
+        linux = SimpleNamespace(platform="linux")
+        repo = make_repo(root="/work/demo")
+        with mock.patch.object(gate, "os", posix), mock.patch.object(gate, "sys", linux):
+            self.assertIsNone(self.call(repo=repo, globs=["/Work/*"]))
+            self.assertEqual(self.call(repo=repo, globs=["/work/*"]), "excluded")
+
+    def test_paused(self):
+        self.assertEqual(self.call(paused=True), "paused")
+        self.assertIsNone(self.call(paused=False))
+
+    def test_excluded_by_root_and_identity(self):
+        self.assertEqual(self.call(globs=["/work/*"]), "excluded")
+        self.assertEqual(self.call(globs=["example.com/acme/*"]), "excluded")
+        self.assertEqual(self.call(globs=["/work/demo"]), "excluded")
+
+    def test_not_excluded_when_no_glob_matches(self):
+        self.assertIsNone(self.call(globs=["/other/*", "example.com/other/*"]))
+        self.assertIsNone(self.call(globs=[]))
+        self.assertIsNone(self.call(globs=["/work/dem"]))
+
+    def test_trailing_separators_do_not_defeat_a_match(self):
+        self.assertEqual(self.call(globs=["/work/demo/"]), "excluded")
+        self.assertEqual(self.call(repo=make_repo(root="/work/demo/"), globs=["/work/demo"]),
+                         "excluded")
+        self.assertEqual(self.call(repo=make_repo(root="C:\\work\\demo\\"),
+                                   globs=["C:/work/demo"]), "excluded")
+
+    def test_blank_glob_matches_nothing(self):
+        for blank in ("", " ", "\t", "  \n"):
+            self.assertIsNone(self.call(globs=[blank]), repr(blank))
+            self.assertIsNone(self.call(repo=make_repo(identity=""), globs=[blank]), repr(blank))
+            self.assertIsNone(self.call(repo=make_repo(root="", identity=""), globs=[blank]))
+
+    def test_blank_glob_does_not_hide_a_real_one(self):
+        self.assertEqual(self.call(globs=["", "/work/*"]), "excluded")
+
+    def test_glob_with_surrounding_whitespace_still_matches(self):
+        self.assertEqual(self.call(globs=["  /work/demo  "]), "excluded")
+
+    def test_repository_without_remote_identity(self):
+        repo = Repo(id="r2", kind="path", identity="", root="/work/local", common_dir=None)
+        self.assertIsNone(self.call(repo=repo, globs=["example.com/*"]))
+        self.assertEqual(self.call(repo=repo, globs=["/work/*"]), "excluded")
+
+    def test_identity_none_is_safe(self):
+        repo = Repo(id="r2", kind="path", identity=cast(str, None), root="/work/local", common_dir=None)
+        self.assertIsNone(self.call(repo=repo, globs=["example.com/*"]))
+
+    def test_each_reason_alone_and_precedence(self):
+        args = dict(env={"CLAUDALYST_WORKER": "1"}, agent_id="a", paused=True, globs=["/work/*"])  # type: Dict[str, Any]
+        self.assertEqual(self.call(**args), "worker")
+        args["env"] = {}
+        self.assertEqual(self.call(**args), "subagent")
+        args["agent_id"] = None
+        self.assertEqual(self.call(**args), "paused")
+        args["paused"] = False
+        self.assertEqual(self.call(**args), "excluded")
+
+
+if __name__ == "__main__":
+    unittest.main()

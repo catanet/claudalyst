@@ -1,0 +1,814 @@
+"""The segment pipeline: one job from a transcript range to stored rules and skills.
+
+`process_job` resolves the repository, refreshes its profile, reads the job's part of the
+transcript, splits it at compactions and runs each segment through `run_segment`. The ledger is
+committed once, after every segment succeeded. A runner error, a bad model answer, an
+`items.Conflict` or an `apply.Stale` propagates to the worker, which retries the job; nothing
+here touches the ledger in that case.
+
+`run_segment` steps: gate; condense; screen each chunk (at most the candidate cap across all
+chunks); provenance check; write once when candidates remain; code checks on every operation;
+one rewrite for form failures; trigger test of each new skill; apply; materialize; count the
+loads of learned skills. At most three model calls per single-chunk segment before the trigger
+tests (the screen, the write and one rewrite), plus one trigger call per surviving `CreateSkill`.
+
+Three candidate gates decide what reaches the writer. `QUOTED_TYPES` is the rule-path gate: a
+candidate of these types carries a quote the provenance check verified, and only such a candidate
+may yield a rule operation (any other is dropped as `no-quote`). `SKILL_ONLY_TYPES` is the skill
+path: a `procedure` candidate has no quote, so it reaches the writer only when it cites at least
+one user line with typed text (otherwise `no-typed-evidence`), and then may yield only a
+`CreateSkill` or `PatchSkill`; its quote, if any, is kept only when it lies in a typed line it
+cites. `SHARE_TYPES` is the share gate: a `shared_skill` candidate reaches
+the writer only when it cites a user line with typed text (otherwise `no-typed-evidence`) and its
+target is one of the ids offered to the screener (otherwise `not-offered`); it may yield only a
+`share` of that target, and an `unshare` comes only from a quote-checked `correction` or
+`skill_feedback` candidate whose target is the unshared item. A stack match alone never shares:
+it only decides what is offered. Every other candidate type is dropped as `unsupported`.
+
+Each chunk's candidates are checked against the user lines that chunk shows, never a line of
+another chunk. A patch or retirement must target its candidate's `target` when the candidate names one
+(`wrong-target`). A skip with `covered_by` confirms the covering item only for a
+`QUOTED_TYPES` candidate; any other covered skip is kept as a plain skip.
+
+Residual risk of the skill path: a procedure candidate that cites a genuine typed line reaches the
+writer, and no code check verifies that the skill's content came from the person; that rests on
+the writer's judgment. The result is unconfirmed, scoped to the repository and marked in its
+file as not yet confirmed. At most one `CreateSkill` per candidate is kept, so a segment spends
+at most one trigger call per candidate (the candidate cap bounds it).
+
+Residual risk of the share gate: a shared-skill candidate that cites a genuine typed line that
+has nothing to do with the offered item still reaches the writer, and only the writer's judgment
+stops the share. No text from this repository enters the store through a share (the quote, if
+any, was found in a typed line), and `unshare` or the review command undoes it. Shared skills
+count against the per-repository cap. A repository cannot retire or contradict an item other
+repositories hold, and changes its content only when it is the item's origin
+(`shared-elsewhere`): the rewrite steers the writer to a covered skip, a rule for this
+repository, or `unshare` when the item does not apply here.
+
+The repository's paused flag is read again just before apply; a paused repository gets nothing
+from the segment, and the job ends there without committing the ledger. A pause stops only jobs
+created at or after its recorded time (`paused_for`): the work `pause` queued runs. The README
+opening is scrubbed before it enters the screen prompt, a purpose is taken only from a screen
+that was shown it and only when at least 80% of its content words (four or more letters) appear
+in that opening, and the stored purpose is cleared once the README is gone.
+
+Loads of learned skills are counted once per segment, from the segment's events, before any
+model step: whether the gate screens the segment or not, when a model step fails and when the
+segment is skipped as already applied. A skill's last-loaded time is its newest load event's
+time (the clock when none is usable) and never moves back. The counts and a
+`loads:<segment_ref>` marker in the store's `meta` table are written in one transaction, and a
+segment whose marker exists counts nothing (a segment that loaded no learned skill leaves no
+marker). Upkeep may prune old markers. A load counts when its recorded name equals
+`<prefix><name>` of a live Claudalyst skill in scope; the same rule feeds the writer's targets and
+`OpContext.loaded_learned`.
+
+Everything that is logged is a fixed reason code, a number or an id. Quotes, lessons, rule text,
+transcript text, paths and model output never reach the log.
+"""
+
+import dataclasses
+import datetime
+import re
+import unicodedata
+from collections import Counter
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
+
+from . import db, items, materialized, sharing
+from .accounts import config_root_for
+from .apply import Applied, ApplyContext, apply_operations
+from .condense import Condensed, condense
+from .config import Config
+from .gate import gate, segment_stats, skip_reason
+from .identity import Repo, resolve_repo
+from .jobs import Job
+from .knowledge import existing_knowledge
+from .log import log
+from .operations import (Candidate, CreateRule, CreateSkill, Operation, PatchRule, PatchSkill,
+                         RetireRule, Share, Skip, Unshare, parse_candidates, parse_write_answer)
+from .paths import StorePaths
+from .profile import readme_hash, readme_opening, scan
+from .prompts import (ScreenInput, WriteInput, build_screen_prompt, build_write_prompt,
+                      evidence_excerpt, user_line_numbers)
+from .runner import ModelRunner
+from .schemas import SCREEN_SCHEMA, WRITE_SCHEMA
+from .scrub import find_secret, has_home_path, scrub
+from .trigger import trigger_test
+from .transcript import Event, complete_size, parse, split_at_compactions, valid_record_id
+from .validate import QUOTED_TYPES, OpContext, Verdict, check_candidates, check_operation
+
+REPLACEMENT_PREFIX = "candidate:"
+PAUSED_AT = "paused-at:"  # meta key prefix `cli pause` writes: when the repository was paused
+
+
+def paused_for(conn: Any, repo_id: str, paused: bool, job: Job) -> bool:
+    """Whether a pause stops this job: the repository is paused and the job was created at or
+    after the recorded pause time. A job created before it holds work written before the pause
+    (`pause` queues it) and runs. Without a recorded pause time every job is stopped."""
+    if not paused:
+        return False
+    try:
+        at = float(db.meta_get(conn, PAUSED_AT + repo_id) or "")
+    except ValueError:
+        return True
+    return job.created >= at
+
+# `QUOTED_TYPES` (from `validate`): the candidate types whose quote the provenance check
+# verifies. Only these may yield a rule operation or confirm an item through a covered skip.
+
+# The candidate types that reach the writer without a quote, only to yield skill operations.
+SKILL_ONLY_TYPES = ("procedure",)
+
+# The candidate type that reaches the writer to yield a `share`, only when it cites typed text
+# and names an item that was offered.
+SHARE_TYPES = (sharing.SHARE_TYPE,)
+# A recorded load time may run this far ahead of the trusted clock; later times are clamped.
+CLOCK_SKEW_S = 300.0
+
+_RULE_OPS = (CreateRule, PatchRule, RetireRule)
+_OP_NAMES = {CreateRule: "create_rule", PatchRule: "patch_rule", RetireRule: "retire_rule",
+             CreateSkill: "create_skill", PatchSkill: "patch_skill", Share: "share",
+             Unshare: "unshare"}
+
+
+@dataclass
+class Deps:
+    paths: StorePaths
+    conn: Any
+    cfg: Config
+    runner: ModelRunner
+    clock: Callable[[], float]
+    home: str
+    materialize: Callable[[Repo], None] = lambda repo: None
+
+
+class RepoMismatch(Exception):
+    """The repository resolved from the job's folder is not the job's repository.
+
+    The worker retries the job; the ledger is left as it was.
+    """
+
+
+@dataclass
+class SegmentResult:
+    status: str  # skipped | nothing | applied
+    reason: Optional[str] = None
+    applied: List[Applied] = field(default_factory=list)
+    dropped: List[str] = field(default_factory=list)
+
+
+# What the writer can answer instead, added to a reason code in the rewrite feedback; the
+# second form is for an item this repository originated.
+_FEEDBACK_HELP = {
+    "shared-elsewhere": (" (the item came from another repository and is never changed from this "
+                         "one: a skip with covered_by when the candidate agrees with it, a "
+                         "create_rule for this repository (tied_to the skill's name for a skill) "
+                         "when it refines it, unshare only when it does not apply here at all)"),
+}
+_FEEDBACK_HELP_ORIGIN = {
+    "shared-elsewhere": (" (the item started in this repository and other repositories hold it "
+                         "too: unshare it when it misfired or is reversed here; a patch that "
+                         "confirms it is allowed; never retire it or patch it as contradicting)"),
+}
+
+
+def _op_name(op: Operation) -> str:
+    return _OP_NAMES.get(type(op), type(op).__name__.lower())
+
+
+def _repo_row(conn: Any, repo: Repo) -> db.RepoRow:
+    row = db.repo_get(conn, repo.id)
+    if row is not None:
+        return row
+    return db.RepoRow(id=repo.id, kind=repo.kind, identity=repo.stored_identity,
+                      root=repo.stored_root, common_dir=repo.stored_common_dir)
+
+
+def refresh_profile(conn: Any, repo: Repo) -> db.RepoRow:
+    """The stored repository row, rebuilt from the manifests when their fingerprint changed.
+
+    A partial scan never replaces a stored complete profile (its tags, purpose and fingerprint
+    stay and the next job scans again; the location fields still follow the current resolution);
+    with none stored, it stores its tags with an empty fingerprint.
+    """
+    row = db.repo_get(conn, repo.id)
+    profile = scan(Path(repo.root))
+    if profile.partial and row is not None and row.fingerprint:
+        located = dataclasses.replace(row, kind=repo.kind, identity=repo.stored_identity,
+                                      root=repo.stored_root, common_dir=repo.stored_common_dir)
+        if located != row:
+            db.repo_put(conn, located)
+        return located
+    fingerprint = "" if profile.partial else profile.fingerprint
+    if row is not None and row.fingerprint == fingerprint and fingerprint:
+        return row
+    row = dataclasses.replace(
+        _repo_row(conn, repo), kind=repo.kind, identity=repo.stored_identity,
+        root=repo.stored_root, common_dir=repo.stored_common_dir, tags=list(profile.tags),
+        fingerprint=fingerprint)
+    db.repo_put(conn, row)
+    return row
+
+
+_WORD = re.compile(r"[^\W\d_]{4,}")
+# The share of a purpose's content words the README opening must hold.
+_PURPOSE_GROUNDED = 0.8
+
+
+def _grounded(text: str, readme: str) -> bool:
+    """Whether at least 80% of the content words of `text` (lowercased, four or more letters)
+    appear in `readme`. A text with no content word is not grounded."""
+    words = _WORD.findall(text.lower())
+    page = readme.lower()
+    return bool(words) and sum(1 for w in words if w in page) >= _PURPOSE_GROUNDED * len(words)
+
+
+def _clean_purpose(value: Any, home: str, readme: str) -> Tuple[Optional[str], Optional[str]]:
+    """`(purpose, None)` for an acceptable one-line purpose built from the README opening it was
+    produced from, else `(None, reason code)`."""
+    if not isinstance(value, str):
+        return None, "empty"
+    text = " ".join(value.split())
+    if not text:
+        return None, "empty"
+    for view in (text, unicodedata.normalize("NFKC", text)):
+        if find_secret(view) is not None:
+            return None, "secret"
+        if has_home_path(view, home):
+            return None, "home-path"
+    if not _grounded(text, readme):
+        return None, "not-in-readme"
+    return text, None
+
+
+def _ref(value: str) -> Optional[int]:
+    """The candidate number in a `candidate:<n>` reference, else None."""
+    if value.startswith(REPLACEMENT_PREFIX) and value[len(REPLACEMENT_PREFIX):].isdigit():
+        return int(value[len(REPLACEMENT_PREFIX):])
+    return None
+
+
+def _epoch(ts: Optional[str]) -> Optional[float]:
+    """Seconds since the epoch for an ISO 8601 timestamp, or None when it cannot be read."""
+    if not isinstance(ts, str):
+        return None
+    try:
+        when = datetime.datetime.fromisoformat(ts[:-1] + "+00:00" if ts.endswith("Z") else ts)
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=datetime.timezone.utc)
+    return when.timestamp()
+
+
+class _Segment:
+    """The state of one segment while it runs."""
+
+    def __init__(self, events: List[Event], repo: Repo, job: Job, ref: str, deps: Deps) -> None:
+        self.events = events
+        self.repo = repo
+        self.job = job
+        self.ref = ref
+        self.deps = deps
+        self.cfg = deps.cfg
+        self.dropped = []  # type: List[str]
+        self.condensed = Condensed(text="")
+        self.row = _repo_row(deps.conn, repo)
+        self.tags = list(self.row.tags)
+        self.elsewhere = []  # type: List[items.Item]
+        # Skill loads by recorded name, read from the events whatever the gate decides.
+        self.loads = Counter(e.name for e in events if e.kind == "skill" and e.name)
+        # The newest time each recorded name was loaded, when the events carry a usable one.
+        self.load_times = {}  # type: Dict[str, float]
+        for e in events:
+            when = _epoch(e.ts) if e.kind == "skill" and e.name else None
+            if when is not None and when > self.load_times.get(e.name, when - 1):
+                self.load_times[e.name] = when
+
+    # ---------------------------------------------------------------- logging
+
+    def _log(self, event: str, **fields: Any) -> None:
+        log(self.deps.paths, event, segment=self.ref, job=self.job.id, repo=self.repo.id, **fields)
+
+    def _drop_candidate(self, chunk: int, index: int, reason: str) -> None:
+        self._log("candidate-dropped", stage="provenance", chunk=chunk, candidate=index,
+                  reason=reason)
+        self.dropped.append("provenance:%d:%s" % (index, reason))
+
+    def _drop_operation(self, stage: str, op: Operation, reason: str) -> None:
+        self._log("operation-dropped", stage=stage, candidate=op.candidate, op=_op_name(op),
+                  reason=reason)
+        self.dropped.append("%s:%d:%s" % (stage, op.candidate, reason))
+
+    # ----------------------------------------------------------------- inputs
+
+    def _removed_skills(self, tombstones: Sequence[items.Tombstone]) -> Dict[str, items.Item]:
+        removed = {}  # type: Dict[str, items.Item]
+        for t in tombstones:
+            if t.kind != "skill":
+                continue
+            item = items.get(self.deps.conn, t.item_id)
+            if item is not None:
+                removed[t.item_id] = item
+        return removed
+
+    # ----------------------------------------------------------------- screen
+
+    @staticmethod
+    def _typed(c: Candidate, lines: Dict[int, str]) -> bool:
+        """True when the candidate cites one of `lines` that holds text the person typed."""
+        return any(isinstance(n, int) and lines.get(n, "").strip() for n in c.evidence)
+
+    def _readme(self, root: Path) -> Tuple[Optional[str], Optional[str]]:
+        """(the README's hash, its scrubbed opening when it changed since the stored purpose)."""
+        current_hash = readme_hash(root)
+        if current_hash is None or current_hash == self.row.readme_hash:
+            return current_hash, None
+        raw = readme_opening(root, self.cfg.readme_chars)
+        opening = scrub(raw, self.deps.home).strip() if raw else ""
+        return current_hash, opening or None
+
+    def _screen(self) -> List[Candidate]:
+        conn, cfg = self.deps.conn, self.cfg
+        condensed = self.condensed
+        scope = items.in_scope(conn, self.repo.id)
+        self.elsewhere = sharing.candidates_elsewhere(
+            conn, self.repo.id, self.tags, self.job.env_tag, cfg.candidates_elsewhere_max)
+        offered = {i.id for i in self.elsewhere}
+        tombstones = items.tombstones_for(conn, self.repo.id)
+        removed = self._removed_skills(tombstones)
+        current_hash, opening = self._readme(Path(self.repo.root))
+        purpose = self.row.purpose if current_hash is not None else None
+        new_purpose = None  # type: Optional[str]
+        kept = []  # type: List[Candidate]
+        chunks = condensed.chunks
+        for position, text in enumerate(chunks):
+            cap_left = cfg.candidate_cap - len(kept)
+            if cap_left <= 0:
+                self._log("screen-stopped", chunk=position, reason="cap-reached")
+                break
+            prompt = build_screen_prompt(ScreenInput(
+                segment=text, chunk_index=position + 1, chunk_count=len(chunks),
+                cap_left=cap_left, repo_id=self.repo.id, tags=self.tags, purpose=purpose,
+                readme=opening,
+                skills=[i for i in scope if i.kind == "skill"],
+                rules=[i for i in scope if i.kind == "rule"], elsewhere=self.elsewhere,
+                tombstones=tombstones, hint=self.job.hint, removed_items=removed))
+            answer = self.deps.runner.run(prompt, model=cfg.screen_model, effort=cfg.screen_effort,
+                                          schema=SCREEN_SCHEMA, timeout=cfg.model_timeout_s)
+            candidates = parse_candidates(answer, position)
+            # Only the user lines this chunk shows count as evidence for its candidates.
+            numbers = user_line_numbers(text)
+            lines = {n: t for n, t in condensed.user_lines.items() if n in numbers}
+            eligible = []  # type: List[Tuple[int, Candidate]]
+            for n, c in enumerate(candidates):
+                if c.type not in QUOTED_TYPES + SKILL_ONLY_TYPES + SHARE_TYPES:
+                    self._drop_candidate(position, n, "unsupported")
+                elif c.type in SKILL_ONLY_TYPES + SHARE_TYPES and not self._typed(c, lines):
+                    self._drop_candidate(position, n, "no-typed-evidence")
+                elif c.type in SHARE_TYPES and c.target not in offered:
+                    self._drop_candidate(position, n, "not-offered")
+                elif c.type in SHARE_TYPES + SKILL_ONLY_TYPES:
+                    eligible.append((n, sharing.verified_quote(c, lines)))
+                else:
+                    eligible.append((n, c))
+            passed, dropped = check_candidates([c for _, c in eligible], lines, cap_left)
+            for d in dropped:
+                self._drop_candidate(position, eligible[d.index][0], d.reason)
+            kept.extend(passed)
+            if opening is not None:
+                proposed, problem = _clean_purpose(answer.get("purpose"), self.deps.home, opening)
+                if proposed is not None:
+                    new_purpose, opening = proposed, None
+                elif answer.get("purpose") is not None:
+                    self._log("purpose-rejected", reason=problem)
+        if new_purpose is not None:
+            db.repo_put(conn, dataclasses.replace(
+                _repo_row(conn, self.repo), purpose=new_purpose, readme_hash=current_hash))
+        elif current_hash is None and (self.row.purpose is not None or self.row.readme_hash):
+            db.repo_put(conn, dataclasses.replace(
+                _repo_row(conn, self.repo), purpose=None, readme_hash=None))
+        return kept
+
+    # ------------------------------------------------------------------ write
+
+    def _targets(self, kept: List[Candidate], scope: List[items.Item]) -> List[items.Item]:
+        loaded = self._loaded_ids(scope)
+        wanted = {c.target for c in kept if c.target}
+        shared = {c.target for c in kept if c.target and c.type in SHARE_TYPES}
+        return ([item for item in scope if item.id in wanted or item.id in loaded
+                 or (item.kind == "skill" and item.name in wanted)]
+                + [item for item in self.elsewhere if item.id in shared])
+
+    def _loaded_ids(self, scope: List[items.Item]) -> Set[str]:
+        """Ids of the live Claudalyst skills in scope that this segment loaded."""
+        return {i.id for i in scope if i.kind == "skill" and i.created_by_claudalyst
+                and self.cfg.prefix + i.name in self.loads}
+
+    def _write(self, kept: List[Candidate], feedback: Optional[str]) -> Tuple[List[Operation], List[Skip]]:
+        conn, cfg = self.deps.conn, self.cfg
+        scope = items.in_scope(conn, self.repo.id)
+        claude_md, memory = existing_knowledge(
+            Path(self.repo.root), config_root_for(self.job.account, Path(self.deps.home)),
+            self.job.transcript_path, self.deps.home, cwd=self.job.cwd)
+        tags = self.tags + ([self.job.env_tag] if self.job.env_tag else [])
+        prompt = build_write_prompt(WriteInput(
+            candidates=kept, evidence=[evidence_excerpt(self.condensed, c) for c in kept],
+            repo_id=self.repo.id,
+            targets=self._targets(kept, scope),
+            rules_in_scope=[i for i in scope if i.kind == "rule"], claude_md=claude_md,
+            memory_index=memory, tags=tags, feedback=feedback,
+            purpose=_repo_row(conn, self.repo).purpose))
+        answer = self.deps.runner.run(prompt, model=cfg.write_model, effort=cfg.write_effort,
+                                      schema=WRITE_SCHEMA, timeout=cfg.model_timeout_s)
+        return parse_write_answer(answer, len(kept))
+
+    def _op_context(self) -> OpContext:
+        scope = items.in_scope(self.deps.conn, self.repo.id)
+        return OpContext(
+            conn=self.deps.conn, repo_id=self.repo.id, tags=self.tags, env_tag=self.job.env_tag,
+            in_scope={i.id: i for i in scope}, offered={i.id for i in self.elsewhere},
+            loaded_learned=self._loaded_ids(scope),
+            home=self.deps.home, prefix=self.cfg.prefix, max_skills=self.cfg.max_skills_per_repo,
+            session_write=True)
+
+    def _off_target(self, op: Operation, c: Candidate, ctx: OpContext) -> bool:
+        """True for a patch or retirement of an item other than the candidate's `target`, when it
+        names one (by id, or a skill by its name with or without the prefix)."""
+        if not c.target or not isinstance(op, (PatchRule, PatchSkill, RetireRule)) \
+                or op.id == c.target:
+            return False
+        item = ctx.in_scope.get(op.id)
+        return not (item is not None and item.kind == "skill"
+                    and c.target in (item.name, self.cfg.prefix + item.name))
+
+    def _feedback_skill(self, c: Candidate, ctx: OpContext) -> Optional[items.Item]:
+        """The skill a `skill_feedback` candidate's target names (by id, by name, or by name with
+        the prefix) among the skills of this repository and the ones offered from others."""
+        if c.type != "skill_feedback" or not c.target:
+            return None
+        for item in list(ctx.in_scope.values()) + self.elsewhere:
+            if item.kind == "skill" and c.target in (item.id, item.name, self.cfg.prefix + item.name):
+                return item
+        return None
+
+    def _untied_feedback_rule(self, op: Operation, c: Candidate, ctx: OpContext) -> bool:
+        """True for a new rule from feedback on a store skill that is not a repository rule tied
+        to that skill's name."""
+        skill = self._feedback_skill(c, ctx) if isinstance(op, CreateRule) else None
+        return (isinstance(op, CreateRule) and skill is not None
+                and not (op.about == "repo" and op.tied_to in (skill.name, self.cfg.prefix + skill.name)))
+
+    def _check(self, ops: List[Operation],
+               kept: List[Candidate]) -> List[Tuple[Operation, Verdict]]:
+        """Each operation with its verdict. A rule operation on a candidate without a verified
+        quote (a procedure) is refused as `no-quote`, whatever else is right with it, and a
+        patch or retirement of an item other than its candidate's target as `wrong-target` (a form
+        failure), and so is a new rule from feedback on a store skill unless it is a repository
+        rule tied to that skill's name."""
+        ctx = self._op_context()
+        out = []  # type: List[Tuple[Operation, Verdict]]
+        for op in ops:
+            c = kept[op.candidate]
+            problem = sharing.operation_problem(op, c)
+            if problem is None and isinstance(op, _RULE_OPS) and c.type not in QUOTED_TYPES:
+                problem = "no-quote"
+            if problem is not None:
+                verdict = Verdict(False, problem)
+            elif self._off_target(op, c, ctx) or self._untied_feedback_rule(op, c, ctx):
+                verdict = Verdict(False, "wrong-target", form=True)
+            else:
+                verdict = check_operation(op, ctx)
+            out.append((op, verdict))
+        return out
+
+    def _feedback(self, failed: List[Tuple[Operation, Verdict]]) -> str:
+        scope = {i.id: i for i in items.in_scope(self.deps.conn, self.repo.id)}
+        lines = []
+        for op, verdict in failed:
+            target = scope.get(getattr(op, "id", ""))
+            origin = target is not None and target.origin_repo == self.repo.id
+            helps = _FEEDBACK_HELP_ORIGIN if origin else _FEEDBACK_HELP
+            lines.append("candidate %d, %s: %s%s" % (op.candidate, _op_name(op), verdict.reason,
+                                                    helps.get(verdict.reason or "", "")))
+        return "\n".join(lines)
+
+    def _write_and_validate(self, kept: List[Candidate]) -> Tuple[List[Operation], List[Skip]]:
+        """The operations that pass the code checks, and the skips of the answer they came from."""
+        ops, skips = self._write(kept, None)
+        checked = self._check(ops, kept)
+        form = [(op, v) for op, v in checked if not v.ok and v.form]
+        for op, v in checked:
+            if not v.ok and not v.form:
+                self._drop_operation("write", op, v.reason or "invalid")
+        if form:
+            self._log("rewrite-requested", count=len(form))
+            ops, skips = self._write(kept, self._feedback(form))
+            checked = self._check(ops, kept)
+            for op, v in checked:
+                if not v.ok:
+                    self._drop_operation("rewrite", op, v.reason or "invalid")
+        return self._consistent([op for op, v in checked if v.ok]), skips
+
+    def _consistent(self, ops: List[Operation]) -> List[Operation]:
+        """Drop what no longer makes sense together: a retirement that points at a rule that
+        was not created, every operation on a rule or skill that more than one operation targets,
+        every new skill whose name another new skill shares (apply ignores the order of an answer,
+        so no one of them can be preferred), all but the first (by name) new skill of a
+        candidate, and the new skills that do not fit under the cap of skills per repository."""
+        created = {op.candidate for op in ops if isinstance(op, CreateRule)}
+        kept = []  # type: List[Operation]
+        for op in ops:
+            if isinstance(op, RetireRule) and op.replaced_by is not None:
+                number = _ref(op.replaced_by)
+                if number is not None and number not in created:
+                    self._drop_operation("consistency", op, "replacement-dropped")
+                    continue
+            kept.append(op)
+        targets = Counter(self._target_key(op) for op in kept)
+        names = Counter(op.name for op in kept if isinstance(op, CreateSkill))
+        out = []  # type: List[Operation]
+        for op in kept:
+            if (isinstance(op, (PatchRule, RetireRule, PatchSkill, Share, Unshare))
+                    and targets[self._target_key(op)] > 1):
+                self._drop_operation("consistency", op, "duplicate-target")
+            elif isinstance(op, CreateSkill) and names[op.name] > 1:
+                self._drop_operation("consistency", op, "duplicate-name")
+            else:
+                out.append(op)
+        return self._within_cap(self._one_skill_per_candidate(out))
+
+    @staticmethod
+    def _target_key(op: Operation) -> Any:
+        return op.id if isinstance(op, (PatchRule, RetireRule, PatchSkill, Share, Unshare)) else None
+
+    def _one_skill_per_candidate(self, ops: List[Operation]) -> List[Operation]:
+        first = {}  # type: Dict[int, str]
+        for op in ops:
+            if isinstance(op, CreateSkill) and (
+                    op.candidate not in first or op.name < first[op.candidate]):
+                first[op.candidate] = op.name
+        out = []  # type: List[Operation]
+        for op in ops:
+            if isinstance(op, CreateSkill) and first[op.candidate] != op.name:
+                self._drop_operation("consistency", op, "one-skill-per-candidate")
+            else:
+                out.append(op)
+        return out
+
+    def _within_cap(self, ops: List[Operation]) -> List[Operation]:
+        """The operations with the new skills and shared skills beyond the room left under the
+        cap of skills per repository dropped."""
+        ctx = self._op_context()
+        live = sum(1 for i in ctx.in_scope.values() if i.kind == "skill" and i.created_by_claudalyst)
+        room = max(ctx.max_skills - live, 0)
+        skills = {i.id for i in self.elsewhere if i.kind == "skill" and i.created_by_claudalyst}
+        adds = sorted((op for op in ops if isinstance(op, CreateSkill)
+                       or (isinstance(op, Share) and op.id in skills)),
+                      key=lambda op: (op.candidate, op.name if isinstance(op, CreateSkill) else op.id))
+        over = {id(op) for op in adds[room:]}
+        out = []  # type: List[Operation]
+        for op in ops:
+            if id(op) in over:
+                self._drop_operation("consistency", op, "skill-cap")
+            else:
+                out.append(op)
+        return out
+
+    def _trigger_test(self, ops: List[Operation]) -> List[Operation]:
+        """Run the trigger test for each new skill (one screen-model call each when the test is
+        enabled); a skill that fails is dropped with the test's reason. Runner errors propagate."""
+        out = []  # type: List[Operation]
+        for op in ops:
+            reason = trigger_test(op, self.deps.runner, self.cfg) if isinstance(op, CreateSkill) else None
+            if reason is None:
+                out.append(op)
+            else:
+                self._drop_operation("trigger", op, reason)
+        return out
+
+    def _record_loads(self) -> None:
+        """Count each load of a live Claudalyst skill of this repository, once per segment.
+
+        A load counts when its recorded name is `<prefix><name>` of such a skill; any other name
+        is ignored. A skill's last-loaded time becomes the time of its newest load event (the
+        clock when no event carries one) and never moves back, and no time stays more than
+        `CLOCK_SKEW_S` ahead of the clock, a stored one included. The counts and the segment's
+        `loads:<segment_ref>` marker in `meta` are written in one transaction, and a segment
+        whose marker exists counts nothing. Upkeep may prune old markers.
+        """
+        conn = self.deps.conn
+        marker = "loads:" + self.ref
+        now = self.deps.clock()
+        with db.transaction(conn):
+            counts = [(i, self.loads.get(self.cfg.prefix + i.name, 0))
+                      for i in items.in_scope(conn, self.repo.id, kind="skill")
+                      if i.created_by_claudalyst]
+            counts = [(i, n) for i, n in counts if n]
+            if not counts or db.meta_get(conn, marker) is not None:
+                return
+            limit = now + CLOCK_SKEW_S
+            for item, n in counts:
+                at = min(self.load_times.get(self.cfg.prefix + item.name, now), limit)
+                last = at if item.last_loaded is None else min(item.last_loaded, limit)
+                for _ in range(n):
+                    items.record_load(conn, item.id, max(at, last))
+            db.meta_set(conn, marker, "1")
+
+    # -------------------------------------------------------------------- run
+
+    def run(self) -> SegmentResult:
+        """The segment's result; its loads of learned skills are counted first, whatever the
+        gate decides, whether the model steps fail and on a replay, but not while paused."""
+        if not self._paused():
+            self._record_loads()
+        return self._run()
+
+    def _paused(self) -> bool:
+        row = db.repo_get(self.deps.conn, self.repo.id)
+        return row is not None and paused_for(self.deps.conn, self.repo.id, row.paused,
+                                              self.job)
+
+    def _run(self) -> SegmentResult:
+        deps, cfg = self.deps, self.cfg
+        if items.segment_applied(deps.conn, self.ref):
+            self._log("segment-skipped", reason="already-applied")
+            return SegmentResult("skipped", "already-applied")
+        reason = gate(segment_stats(self.events), cfg.min_user_turns)
+        if reason is not None:
+            self._log("segment-skipped", reason=reason)
+            return SegmentResult("skipped", reason)
+        self.condensed = condense(self.events, self.repo.root, deps.home, cfg.limits)
+        if not self.condensed.chunks:
+            self._log("segment-skipped", reason="empty")
+            return SegmentResult("skipped", "empty")
+        kept = self._screen()
+        if not kept:
+            self._log("segment-finished", status="nothing", reason="no-candidates")
+            return SegmentResult("nothing", "no-candidates", dropped=self.dropped)
+        ops, skips = self._write_and_validate(kept)
+        # Only a quote-checked candidate confirms the item it says covers it.
+        skips = [s if kept[s.candidate].type in QUOTED_TYPES
+                 else dataclasses.replace(s, covered_by=None) for s in skips]
+        ops = self._trigger_test(ops)
+        if not ops and not any(s.covered_by for s in skips):
+            self._log("segment-finished", status="nothing", reason="no-operations")
+            return SegmentResult("nothing", "no-operations", dropped=self.dropped)
+        if self._paused():
+            self._log("segment-skipped", reason="paused")
+            return SegmentResult("skipped", "paused", dropped=self.dropped)
+        applied = apply_operations(
+            ApplyContext(conn=deps.conn, paths=deps.paths, repo_id=self.repo.id,
+                         session_id=str(self.job.session_id), segment_ref=self.ref,
+                         at=deps.clock(), candidates=kept,
+                         user_lines=dict(self.condensed.user_lines), home=deps.home,
+                         max_skills=cfg.max_skills_per_repo, prefix=cfg.prefix), ops, skips)
+        changed = [a for a in applied if a.action != "ignored"]
+        if changed:
+            deps.materialize(self.repo)
+        status = "applied" if changed else "nothing"
+        self._log("segment-finished", status=status, applied=len(changed),
+                  dropped=len(self.dropped))
+        return SegmentResult(status, None if changed else "no-change", applied=applied,
+                             dropped=self.dropped)
+
+
+def run_segment(events: List[Event], repo: Repo, job: Job, segment_ref: str,
+                deps: Deps) -> SegmentResult:
+    """One segment through gate, screen, write, validate and apply."""
+    return _Segment(events, repo, job, segment_ref, deps).run()
+
+
+def segment_ref(session_id: str, events: List[Event], start: int, end: int, index: int) -> str:
+    """A reference for a segment that is the same on every run over the same records.
+
+    It is built from the session id and the record ids of the segment's first and last events,
+    so a retry, a duplicate job or a different `end_offset` give the same value. When either record
+    id is missing it falls back to the session id, the parse range's `start` and `end` offsets and
+    the segment's `index`, which is stable only for the same range.
+    """
+    first = valid_record_id(events[0].record_id) if events else None
+    last = valid_record_id(events[-1].record_id) if events else None
+    if first and last:
+        return "%s:%s:%s" % (session_id, first, last)
+    return "%s:%d-%d:%d" % (session_id, start, end, index)
+
+
+def _recorded_checkouts(conn: Any, repo_id: str) -> List[str]:
+    """Every checkout root recorded for the repository: its `repos` root first, then those
+    with learned-folder rows or proposals. Unverified: a root may since name another one."""
+    roots = []  # type: List[str]
+    row = db.repo_get(conn, repo_id)
+    if row is not None and row.root:
+        roots.append(row.root)
+    roots.extend(root for rid, root in materialized.checkouts(conn) if rid == repo_id)
+    for r in conn.execute("SELECT DISTINCT checkout_root FROM proposals WHERE repo_id = ?",
+                          (repo_id,)):
+        root = materialized.root_from_value(r["checkout_root"])
+        if root is not None:
+            roots.append(root)
+    return list(dict.fromkeys(roots))
+
+
+def _other_checkout(conn: Any, job: Job) -> Optional[str]:
+    """Another recorded checkout of the job's repository (`_recorded_checkouts`) that exists
+    now and, resolved again, is that repository."""
+    for root in _recorded_checkouts(conn, job.repo_id):
+        if root != job.cwd and Path(root).is_dir() and resolve_repo(root).id == job.repo_id:
+            return root
+    return None
+
+
+def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
+    """Run a segment job: every segment of `[start_offset, end_offset)`, then commit the ledger.
+
+    A segment whose evidence already exists under its reference is skipped as `already-applied`
+    without a model call, which makes a retry or a duplicate job safe. A segment whose candidates
+    were all dropped leaves no evidence, so a retry screens it again (more model calls, nothing
+    stored twice).
+
+    Parsing starts at the committed offset when that lies inside the range, so a range that
+    overlaps one already processed (two jobs for one stretch of the transcript) never screens
+    the same records again. A range wholly behind the committed offset is parsed from its own
+    start, and its segments are skipped as `already-applied` where they left evidence.
+
+    A transcript that is missing when the job runs, or vanishes while it is read, raises
+    `FileNotFoundError`: the worker counts it as a failure, retries, and holds the later jobs of
+    the session until this one is done or dropped, so the ledger never moves past a range that
+    was not read. A job without a transcript path is skipped.
+
+    A job whose working folder is gone runs against another recorded checkout of the same
+    repository (its `repos` root, or one with learned-folder rows or proposals) that exists now
+    and still resolves to it; with none, it raises `FileNotFoundError` like a missing
+    transcript, so a removed worktree or a checkout that is moved away for a while never loses the
+    range.
+
+    A transcript whose complete size, measured when the job runs, is below the range's start
+    shrank: the ledger is reset to 0 and the job is skipped. A range that ends before its
+    start over a file that did not shrink holds nothing new and is skipped, the ledger untouched.
+
+    A job that is skipped because of the repository (it is paused since before the job was
+    created, or excluded) commits the ledger to the end of its range, so a later resume does not
+    learn from that period. A pause found just before a segment's apply ends the job there: that segment applies
+    nothing, later segments are not run, and the ledger is not committed. `RepoMismatch` is
+    raised, with the ledger untouched, when the folder now resolves to another repository.
+    """
+    if job.kind != "segment":
+        raise ValueError("not a segment job")
+    conn = deps.conn
+
+    def skipped(reason: str) -> List[SegmentResult]:
+        log(deps.paths, "job-skipped", job=job.id, reason=reason)
+        return [SegmentResult("skipped", reason)]
+
+    session_id = job.session_id
+    if not session_id:
+        return skipped("session-unknown")
+    if not job.transcript_path:
+        return skipped("transcript-missing")
+    path = Path(job.transcript_path)
+    if not path.is_file():
+        raise FileNotFoundError("transcript missing")
+    size = complete_size(path)  # measured now: the ledger is reset only for a file that shrank
+    if size < job.start_offset:
+        db.ledger_reset(conn, session_id, 0)  # the next capture queues the replacement from its start
+        return skipped("transcript-shrank")
+    if job.end_offset is not None and job.end_offset < job.start_offset:
+        return skipped("no-new-data")  # an inverted range over a file that did not shrink
+    end = size if job.end_offset is None else min(job.end_offset, size)
+    committed = db.ledger_get(conn, session_id).offset
+    start = max(job.start_offset, committed) if committed < end else job.start_offset
+
+    def skipped_and_committed(reason: str) -> List[SegmentResult]:
+        db.ledger_commit(conn, session_id, end, db.ledger_get(conn, session_id).record_id)
+        return skipped(reason)
+
+    if not Path(job.cwd).is_dir():
+        other = _other_checkout(conn, job)
+        if other is None:
+            raise FileNotFoundError("checkout missing")
+        job = dataclasses.replace(job, cwd=other)
+    repo = resolve_repo(job.cwd)
+    if repo.id != job.repo_id:
+        raise RepoMismatch("the folder no longer resolves to the job's repository")
+    row = refresh_profile(conn, repo)
+    reason = skip_reason({}, job.transcript_path, repo,
+                         paused_for(conn, repo.id, row.paused, job), deps.cfg.exclude_globs)
+    if reason is not None:
+        return skipped_and_committed(reason)
+    parsed = parse(path, start, job.end_offset)
+    results = []  # type: List[SegmentResult]
+    for index, events in enumerate(split_at_compactions(parsed.events)):
+        ref = segment_ref(session_id, events, start, parsed.end_offset, index)
+        results.append(run_segment(events, repo, job, ref, deps))
+        if results[-1].reason == "paused":
+            log(deps.paths, "job-stopped", job=job.id, reason="paused")
+            return results
+    if not results:
+        results.append(SegmentResult("skipped", "no-events"))
+    if any(r.reason == "already-applied" for r in results):
+        deps.materialize(repo)  # an earlier attempt may have stopped before materializing
+    record_id = parsed.last_record_id or db.ledger_get(conn, session_id).record_id
+    db.ledger_commit(conn, session_id, parsed.end_offset, record_id)
+    return results

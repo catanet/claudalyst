@@ -1,0 +1,483 @@
+"""The background worker: takes a slot, claims an account's jobs, runs each through the pipeline.
+
+One worker runs per account and at most `max_workers` overall. A worker holds the account
+lock and one slot lock for its whole life and refreshes both before each job and each model
+call; it stops claiming when either is lost. Each run is recorded in the database, and the
+hourly budget is checked and the run recorded in one transaction.
+
+Retry policy (`handle_failure`): a usage limit requeues the job for the same account at
+`not_before = now + retry_after` (or a backoff step) without counting an attempt; so does a
+transient failure of the model call (no answer reached: connection, network or server-side
+errors, a timeout before any output), up to `MAX_TRANSIENT` times per job. Any other failure
+counts an attempt and requeues, and after `MAX_RETRIES` retries the job is dropped. The retry
+counter that picks the backoff step lives in the job's payload. A usage limit applies to the
+whole account: it ends the loop and sets an account-wide cooldown (a `meta` key) that every
+worker of the account checks before it claims. A transient failure ends the loop too. The
+hourly budget counts distinct jobs, not model calls: a job that is retried keeps one run row.
+
+After a segment job changes the store, the worker brings the repository's learned skill
+folders up to date (`deliver`) before the job ends, so a skill learned at a compaction is
+usable in the running session. A delivery that fails is logged and the job still succeeds.
+
+A `merge` job (queued by upkeep or by a session start) runs `upkeep.process_merge` and follows
+the same retry policy as a segment job. It counts against the hourly budget only when there is a
+group to ask the model about; otherwise it is finished at once (`nothing-to-merge`).
+
+A job waits (outcome `waiting-earlier`, no attempt counted) while an earlier range of the same
+session is pending or running, so a later job never commits the ledger past it. A job dropped
+after its retries commits the ledger to its end only when the ledger already reaches its start;
+that and the run's outcome are recorded before the job's last queue file is removed, and the
+next worker's recovery finishes a drop that was interrupted.
+
+A worker started by hand claims a named account's jobs only when its shell resolves to that
+account; a worker the hook starts inherits the session's environment (`_account_problem`).
+
+Everything that is logged is a reason code, a job id or a count; no exception text is logged.
+"""
+
+import hashlib
+import math
+import os
+import sqlite3
+import time
+from collections import Counter
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import Callable, Mapping, Optional
+
+from . import accounts, db, deliver, jobs, lifetime, pipeline, upkeep
+from .config import CHOICES, Config, load_config
+from .identity import Repo
+from .locks import Lock
+from .log import log
+from .paths import StorePaths, ensure_dirs
+from .runner import (MAX_RETRY_AFTER, MIN_RETRY_AFTER, CliRunner, ModelRunner, RunnerError,
+                     TransientError, UsageLimitError)
+
+BACKOFF_S = (900, 1800, 3600, 7200)
+MAX_RETRIES = 2
+MAX_TRANSIENT = 6  # requeues of one job for transient failures before one counts an attempt
+COOLDOWN_KEY = "usage-limited:"  # meta key prefix; the account hash follows
+HOUR_S = 3600.0
+
+# The lock window is at least this and three model timeouts; a worker that died on this host
+# is detected by its pid at once.
+LOCK_STALE_S = 1200.0
+MIN_RECLAIM_MINUTES = 30
+STORE_BUSY_TIMEOUT_S = 30.0
+# A requeue never asks for more than the queue accepts (jobs caps not_before at one day).
+MAX_DELAY_S = min(MAX_RETRY_AFTER, jobs.MAX_NOT_BEFORE_AHEAD_S)
+WAIT_S = 60.0  # how long a job waits for an earlier range of its session
+
+
+class LockLost(RunnerError):
+    """The worker's lock was taken over while a job ran."""
+
+
+@dataclass
+class Slot:
+    """The two locks a worker holds: its account's and one of the machine-wide slots."""
+    account_lock: Lock
+    slot_lock: Lock
+
+    def refresh(self) -> bool:
+        """Refresh both locks; False when either is no longer this worker's."""
+        account_ok = self.account_lock.refresh()
+        slot_ok = self.slot_lock.refresh()
+        return account_ok and slot_ok
+
+    def release(self) -> None:
+        self.slot_lock.release()
+        self.account_lock.release()
+
+
+def _account_hash(account: str) -> str:
+    """A short name for the account, hashed over its filesystem bytes, so a configuration
+    folder whose name is not valid UTF-8 has one too."""
+    return hashlib.sha256(os.fsencode(account)).hexdigest()[:16]
+
+
+def acquire_slot(paths: StorePaths, account: str, max_workers: int,
+                 stale_after_s: float = LOCK_STALE_S) -> Optional[Slot]:
+    """The account lock, then the first free slot; None when either is not available."""
+    paths.locks.mkdir(parents=True, exist_ok=True)
+    account_lock = Lock(paths.locks / ("account-%s.lock" % _account_hash(account)),
+                        stale_after_s)
+    if not account_lock.acquire():
+        return None
+    for i in range(max_workers):
+        slot_lock = Lock(paths.locks / ("slot-%d.lock" % i), stale_after_s)
+        if slot_lock.acquire():
+            return Slot(account_lock, slot_lock)
+    account_lock.release()
+    return None
+
+
+def start_run(conn: sqlite3.Connection, job: jobs.Job, account: str, budget: int,
+              now: float) -> bool:
+    """Record the run unless the account has used its hourly budget; check and record are
+    one transaction, so two workers cannot both take the last place."""
+    with db.transaction(conn):
+        if db.runs_since(conn, account, now - HOUR_S) >= budget:
+            return False
+        db.run_started(conn, job.id, account, job.repo_id, now)
+    return True
+
+
+def _retries(job: jobs.Job) -> int:
+    value = job.payload.get("retries", 0)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
+def _transients(job: jobs.Job) -> int:
+    value = job.payload.get("transient", 0)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return 0
+
+
+def _cooldown_key(account: str) -> str:
+    return COOLDOWN_KEY + _account_hash(account)
+
+
+def _cooling_down(conn: sqlite3.Connection, account: str, now: float) -> bool:
+    """True while a usage limit reported for the account has not yet reset."""
+    try:
+        until = float(db.meta_get(conn, _cooldown_key(account)) or "")
+    except ValueError:
+        return False
+    return now < until
+
+
+def _delay(exc: Exception, retries: int) -> float:
+    """Seconds until the job may run again: the reported reset time, clamped, when there is
+    one; otherwise the backoff step for this many earlier retries."""
+    reported = getattr(exc, "retry_after", None) if isinstance(exc, UsageLimitError) else None
+    if (isinstance(reported, (int, float)) and not isinstance(reported, bool)
+            and math.isfinite(reported) and reported > 0):
+        return min(max(float(reported), MIN_RETRY_AFTER), MAX_DELAY_S)
+    return float(BACKOFF_S[min(retries, len(BACKOFF_S) - 1)])
+
+
+def _commit_dropped(conn: sqlite3.Connection, job: jobs.Job) -> None:
+    """Move the ledger to the end of a dropped job's range when it already reaches the start,
+    so later jobs of the session are not held back by a range that will never be processed."""
+    if not job.session_id or job.end_offset is None:
+        return
+    entry = db.ledger_get(conn, job.session_id)
+    if entry.offset >= job.start_offset:
+        db.ledger_commit(conn, job.session_id, job.end_offset, None)
+
+
+def _record_drop(conn: sqlite3.Connection, job: jobs.Job, reason: str, now: float) -> None:
+    """The terminal decision for a job about to be dropped, in one transaction and before its
+    last queue file is removed: the ledger as `_commit_dropped` moves it, and the run's
+    outcome. Doing it again changes nothing, so a drop interrupted after this is finished by
+    the next worker's recovery (`jobs.reclaim_stale`)."""
+    with db.transaction(conn):
+        _commit_dropped(conn, job)
+        db.run_finished(conn, job.id, "dropped", reason, now)
+
+
+def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: float,
+                   conn: Optional[sqlite3.Connection] = None) -> str:
+    """Apply the retry policy to a failed claim.
+
+    Returns "requeued-usage", "requeued-transient", "requeued-lock", "retry", "dropped", or
+    "lost" when another worker now owns the job. With conn, a job to drop has its decision
+    recorded (`_record_drop`) before its file is removed, and a usage limit sets the
+    account's cooldown."""
+    job = c.job
+    if isinstance(exc, LockLost):
+        if jobs.requeue(paths, c, now, count_attempt=False):
+            log(paths, "job-requeued", job=job.id, outcome="requeued-lock", reason="LockLost")
+            return "requeued-lock"
+        log(paths, "job-lost", job=job.id, step="requeue")
+        return "lost"
+    usage = isinstance(exc, UsageLimitError)
+    transients = _transients(job)
+    transient = isinstance(exc, TransientError) and transients < MAX_TRANSIENT
+    free = usage or transient  # no attempt is counted
+    if not free and job.attempts >= MAX_RETRIES:
+        if conn is not None:
+            _record_drop(conn, job, type(exc).__name__, now)
+        if jobs.drop(paths, c, "retries-exhausted"):
+            return "dropped"
+        log(paths, "job-lost", job=job.id, step="drop")
+        return "lost"
+    retries = _retries(job)
+    not_before = now + _delay(exc, retries)
+    payload = dict(job.payload, retries=retries + 1)
+    if isinstance(exc, TransientError):
+        payload["transient"] = transients + 1
+    c.job = replace(job, payload=payload)
+    if jobs.requeue(paths, c, not_before, count_attempt=not free):
+        outcome = ("requeued-usage" if usage
+                   else "requeued-transient" if transient else "retry")
+        log(paths, "job-requeued", job=job.id, outcome=outcome, reason=type(exc).__name__)
+        if usage and conn is not None:
+            db.meta_set(conn, _cooldown_key(job.account), repr(not_before))
+        return outcome
+    c.job = job
+    log(paths, "job-lost", job=job.id, step="requeue")
+    return "lost"
+
+
+class _GuardedRunner:
+    """Refreshes the worker's locks and the running job's claim before each model call; a
+    lost lock, or a claim that is gone, stops the job."""
+
+    def __init__(self, inner: ModelRunner, slot: Slot,
+                 claim: Optional[jobs.Claimed] = None) -> None:
+        self.inner = inner
+        self.slot = slot
+        self.claim = claim
+
+    def bound_to(self, claim: jobs.Claimed) -> "_GuardedRunner":
+        return _GuardedRunner(self.inner, self.slot, claim)
+
+    def run(self, prompt: str, *, model: str, effort: str, schema: dict,
+            timeout: float) -> dict:
+        if not self.slot.refresh():
+            raise LockLost("lock lost before a model call")
+        if self.claim is not None:
+            try:
+                os.utime(str(self.claim.path))  # keeps the claim from looking abandoned
+            except OSError:
+                raise LockLost("claim lost before a model call")
+        return self.inner.run(prompt, model=model, effort=effort, schema=schema,
+                              timeout=timeout)
+
+
+def _already_done(conn: sqlite3.Connection, job: jobs.Job) -> bool:
+    """True when the job's range ends at or before what the ledger has committed.
+
+    A range that ends before it starts (a capture that found the transcript shorter) is never
+    done here: the pipeline measures the file again and resets the ledger only if it shrank."""
+    if job.end_offset is None or not job.session_id or job.end_offset < job.start_offset:
+        return False
+    return job.end_offset <= db.ledger_get(conn, job.session_id).offset
+
+
+def _current_choices(cfg: Config, paths: StorePaths) -> Config:
+    """`cfg` with the settings the person chooses (`CHOICES`: how folder edits are imported
+    and delivered) read again from the store's configuration, which may have changed since
+    the worker started."""
+    fresh = load_config(paths.config)
+    return replace(cfg, **{key: getattr(fresh, key) for key in CHOICES})
+
+
+def _delivery(deps: pipeline.Deps, job: jobs.Job, account: str) -> Callable[[Repo], None]:
+    """What the pipeline calls after it changed the store: bring the repository's skill
+    folders up to date, the way a session start does, under the settings as they are now. A
+    failure is logged and does not fail the job; the next session start delivers again."""
+    def materialize(repo: Repo) -> None:
+        cfg = _current_choices(deps.cfg, deps.paths)
+        deliver.deliver_safely(deps.conn, deps.paths, repo, cfg, Path(deps.home), account,
+                               job.env_tag, "worker")
+    return materialize
+
+
+def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, cfg: Config,
+             account: str, c: jobs.Claimed, clock: Callable[[], float]) -> str:
+    """Run one claimed job; returns the outcome. A budget that ran out between the check and
+    the claim puts the job back unchanged and returns "budget"."""
+    job = c.job
+    if _already_done(conn, job):
+        if jobs.finish(paths, c):
+            outcome = "already-done"
+        else:
+            outcome = "lost"
+            log(paths, "job-lost", job=job.id, step="finish")
+        log(paths, "job-finished", job=job.id, outcome=outcome)
+        return outcome
+    if job.kind not in ("segment", "merge"):
+        if jobs.drop(paths, c, "unsupported-kind"):
+            return "dropped"
+        log(paths, "job-lost", job=job.id, step="drop")
+        return "lost"
+    if job.kind == "merge":
+        group, why = upkeep.prepare_merge(conn, job)
+        if not group:  # nothing to ask the model: no run, no budget
+            outcome = "nothing-to-merge" if jobs.finish(paths, c) else "lost"
+            log(paths, "job-finished", job=job.id, outcome=outcome, reason=why)
+            return outcome
+    if isinstance(deps.runner, _GuardedRunner):
+        deps = replace(deps, runner=deps.runner.bound_to(c))
+    now = clock()
+    earlier = (jobs.earlier_jobs(paths, job.session_id, job.start_offset, job.id)
+               if job.session_id else [])
+    if earlier:
+        not_before = max([job.not_before, now + WAIT_S] + [e.not_before for e in earlier])
+        if jobs.requeue(paths, c, not_before, count_attempt=False):
+            return "waiting-earlier"
+        log(paths, "job-lost", job=job.id, step="requeue")
+        return "lost"
+    if not start_run(conn, job, account, cfg.hourly_job_budget, now):
+        if not jobs.requeue(paths, c, job.not_before, count_attempt=False):
+            log(paths, "job-lost", job=job.id, step="requeue")
+        return "budget"
+    reason = None  # type: Optional[str]
+    try:
+        if job.kind == "merge":
+            upkeep.process_merge(job, deps)
+        else:
+            pipeline.process_job(job, replace(deps, materialize=_delivery(deps, job, account)))
+        if jobs.finish(paths, c):
+            outcome = "done"
+        else:
+            outcome = "lost"
+            log(paths, "job-lost", job=job.id, step="finish")
+    except Exception as exc:
+        reason = type(exc).__name__
+        outcome = handle_failure(paths, c, exc, clock(), conn)
+    db.run_finished(conn, job.id, outcome, reason, clock())
+    log(paths, "job-finished", job=job.id, outcome=outcome, reason=reason)
+    return outcome
+
+
+def _open_store(paths: StorePaths) -> Optional[sqlite3.Connection]:
+    try:
+        conn = db.connect(paths.db, STORE_BUSY_TIMEOUT_S)
+    except (sqlite3.Error, OSError):
+        log(paths, "worker-store-error", reason="open")
+        return None
+    try:
+        db.migrate(conn)
+    except (sqlite3.Error, OSError, db.SchemaTooNew):
+        conn.close()
+        log(paths, "worker-store-error", reason="migrate")
+        return None
+    return conn
+
+
+def _loop(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, cfg: Config,
+          account: str, slot: Slot, clock: Callable[[], float], counts: "Counter[str]") -> str:
+    """Claim and run jobs until none is left; returns the reason it stopped."""
+    while True:
+        if not slot.refresh():
+            return "lock-lost"
+        now = clock()
+        if db.runs_since(conn, account, now - HOUR_S) >= cfg.hourly_job_budget:
+            return "budget"
+        if _cooling_down(conn, account, now):
+            return "usage-limit"
+        c = jobs.claim(paths, account, now)
+        if c is None:
+            return "empty"
+        try:
+            outcome = _run_job(paths, conn, deps, cfg, account, c, clock)
+        except Exception as exc:
+            log(paths, "job-error", job=c.job.id, reason=type(exc).__name__)
+            try:
+                outcome = handle_failure(paths, c, exc, clock(), conn)
+            except Exception as inner:
+                log(paths, "job-error", job=c.job.id, reason=type(inner).__name__)
+                outcome = "error"
+        counts[outcome] += 1
+        if outcome in ("budget", "usage-limit"):
+            return outcome
+        if outcome == "requeued-usage":
+            return "usage-limit"
+        if outcome == "requeued-transient":
+            return "transient"
+        if outcome == "requeued-lock":
+            return "lock-lost"
+
+
+def _account_problem(env: Mapping[str, str], account: str, home: str) -> Optional[str]:
+    """A reason code when the environment and the account argument disagree about which
+    account the model runs would bill, or when a named account cannot be bound; None when
+    they agree.
+
+    A named account is unbound in a scrubbed environment without the configuration variable,
+    and in a worker started by hand (its environment lacks the `CLAUDALYST_WORKER` mark a
+    spawned worker carries) whose shell resolves to the default account
+    (`accounts.shell_account`). A spawned worker inherits its session's environment as is."""
+    if account != accounts.DEFAULT and not os.path.isabs(account):
+        return "account-invalid"
+    if account != accounts.DEFAULT and not env.get("CLAUDE_CONFIG_DIR", ""):
+        if not accounts.from_transcript(env):
+            return "account-unbound"  # scrubbed and unnamed: the model run could not be bound
+        if env.get("CLAUDALYST_WORKER") != "1":
+            return "account-unbound"  # a hand-run worker's shell is the default account
+    if env.get("CLAUDE_CONFIG_DIR", ""):
+        resolved = accounts.resolve_account(env, None, Path(home))
+        expected = (account if account == accounts.DEFAULT
+                    else os.path.normpath(os.path.abspath(account)))
+        if resolved.skip_reason is not None or resolved.key != expected:
+            return "account-mismatch"
+    return None
+
+
+def run_worker(paths: StorePaths, env: Mapping[str, str], account: str,
+               runner: Optional[ModelRunner] = None,
+               clock: Callable[[], float] = time.time,
+               cfg: Optional[Config] = None) -> int:
+    """Run the queued jobs of one account while holding the store shared (`lifetime`); a
+    purge in progress ends the run before anything is created or claimed. Always returns 0."""
+    with lifetime.shared(paths) as held:
+        if not held:
+            return 0
+        return _run_worker(paths, env, account, runner, clock, cfg)
+
+
+def _run_worker(paths: StorePaths, env: Mapping[str, str], account: str,
+                runner: Optional[ModelRunner], clock: Callable[[], float],
+                cfg: Optional[Config]) -> int:
+    """Run the queued jobs of one account; always returns 0.
+
+    The store folders are created (private, marked) before anything is logged, read or locked.
+    `env` is the hook's environment (the hook sets the configuration folder itself when a
+    scrubbed session needs it); model runs get it unchanged with the worker guard added, and
+    the configuration folder is never taken from `account` alone. A configuration folder in
+    `env` that is relative or names another account than `account` ends the run before
+    anything is claimed. `runner` replaces the model executable (tests)."""
+    counts = Counter()  # type: Counter[str]
+    reason = "error"
+    slot = None  # type: Optional[Slot]
+    conn = None  # type: Optional[sqlite3.Connection]
+    try:
+        ensure_dirs(paths)
+        config = cfg if cfg is not None else load_config(paths.config)
+        home = env.get("HOME") or env.get("USERPROFILE") or str(Path.home())
+        problem = _account_problem(env, account, home)
+        if problem is not None:
+            log(paths, "account-mismatch", reason=problem)
+            reason = problem
+            return 0
+        stale_after = max(LOCK_STALE_S, 3.0 * config.model_timeout_s)
+        slot = acquire_slot(paths, account, config.max_workers, stale_after)
+        if slot is None:
+            reason = "no-slot"
+            return 0
+        conn = _open_store(paths)
+        if conn is None:
+            reason = "store-error"
+            return 0
+        paths.worker_cwd.mkdir(parents=True, exist_ok=True)
+        model_env = accounts.worker_env(env, accounts.Account(account, None, None))
+        model_runner = runner if runner is not None else CliRunner(model_env, paths.worker_cwd)
+        deps = pipeline.Deps(paths=paths, conn=conn, cfg=config,
+                             runner=_GuardedRunner(model_runner, slot), clock=clock, home=home)
+        # A claim is refreshed before each model call, so it must outlast one call.
+        reclaim_s = max(max(config.reclaim_minutes, MIN_RECLAIM_MINUTES) * 60.0,
+                        2.0 * config.model_timeout_s)
+        jobs.reclaim_stale(paths, clock(), reclaim_s, MAX_RETRIES,
+                           on_drop=lambda job: _record_drop(conn, job, "retries-exhausted",
+                                                            clock()))
+        reason = _loop(paths, conn, deps, config, account, slot, clock, counts)
+    except Exception as exc:
+        log(paths, "worker-error", reason=type(exc).__name__)
+    finally:
+        if conn is not None:
+            conn.close()
+        if slot is not None:
+            slot.release()
+        log(paths, "worker-finished", reason=reason, jobs=sum(counts.values()),
+            done=counts["done"], retried=(counts["retry"] + counts["requeued-usage"]
+                     + counts["requeued-transient"]),
+            dropped=counts["dropped"])
+    return 0
