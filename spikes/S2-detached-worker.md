@@ -6,13 +6,13 @@ It relies on the `worker-finished` log line the worker writes when it exits.
 
 ## Setup
 
-1. Pick a scratch folder and export it: `export CLAUDALYST_HOME=<scratch folder>`.
+1. Before each mode and each retry, pick a new, empty scratch folder and export it: `export CLAUDALYST_HOME=<new scratch folder>`. A worker of another run that finishes later would otherwise write its `worker-finished` line into the same log.
 2. Work from a different folder, with a short synthetic task to talk about.
 
 ## Steps
 
 1. Interactive: start a session with this repository as the plugin (`claude --plugin-dir <this repository>`). Give the worker real model time that outlasts the session: use turns that contain a clear correction (a segment the gate will not skip), or run `capture` and `backfill` over several sessions so several jobs are queued before you exit. Exit, and note the time the session process exited.
-2. Print mode: run print-mode sessions (the `-p` flag, with `--plugin-dir <this repository>`) that the gate will not skip. A single prompt yields one human turn, so under the default `min_user_turns` of 3 it is skipped as `too-small` unless the segment holds an error or a skill load. Resume the same session for enough typed turns to reach `min_user_turns`, or make the run hit a tool error or load a skill. Note the time the last one returned.
+2. Print mode: run print-mode sessions (the `-p` flag, with `--plugin-dir <this repository>`) that the gate will not skip. A single prompt yields one human turn, so under the default `min_user_turns` of 3 it is skipped as `too-small` unless the segment holds an error or a skill load. Make each print-mode run hit a tool error or load a skill within that run; resuming the session does not help, because each run's exit queues its own range and the gate counts one range's turns. Note the time the last one returned.
 3. After each, wait for the worker to finish, then read `$CLAUDALYST_HOME/logs/claudalyst.log`.
 
 ## Expected

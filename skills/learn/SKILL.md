@@ -36,7 +36,7 @@ To save the current work as a skill, run `capture --hint` naming the procedure. 
 ## Pitfalls
 
 - A line `claudalyst: <code>` means the command was refused. Tell the person the code; stop, unless noted.
-- `session-unknown` means the session is not recorded for this repository under this shell's account (for example `CLAUDE_CONFIG_DIR` is unset). The hook captures it anyway, unless `CLAUDALYST_DISABLE=1` is set (nothing is captured then).
+- `session-unknown` means the session is not recorded for this repository under this shell's account (for example `CLAUDE_CONFIG_DIR` is unset). Hooks may still capture it; say so only if `status` shows it.
 - `save` refused as `conflict` or `stale` is recoverable: the item changed after `edit`; rerun `edit` and redo it.
 - Never hand-edit learned folders; use `edit`.
 - Never run `purge` or any removal unless the person explicitly asks.
