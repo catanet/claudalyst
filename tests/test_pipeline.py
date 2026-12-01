@@ -1097,6 +1097,31 @@ class PauseGateTest(PipelineCase):
         for word in ("qqnested", "qqacross"):
             self.assertNotIn(word, shown)
 
+    def test_a_queued_record_whose_attachment_starts_the_next_range_is_judged_by_its_time(self):
+        # The record ends one job's range; its attachment, holding the time the prompt was
+        # typed (in the pause), starts the next job's.
+        paused, resumed = self.T + 1000, self.T + 2000
+        after = resumed + 3 * pipeline.PAUSE_SLACK_S
+        for pause in (False, True):
+            with self.subTest(pause=pause):
+                if pause:
+                    db.pause_begin(self.conn, self.repo.id, at(paused))
+                    db.pause_end(self.conn, self.repo.id, at(resumed))
+                builder, _ = self.timed(("qqtyped", after), session_id="split-%s" % pause)
+                self.queued(builder, "qqsplit", after, after, paused + 500)
+                first = next(n for n, r in enumerate(builder.rows) if r["type"] == "attachment")
+                rows = builder.rows
+                rows[first], rows[first + 1] = rows[first + 1], rows[first]
+                path = self.session(builder, "split-%s.jsonl" % pause)
+                cut = sum(map(len, path.read_bytes().splitlines(True)[:first + 1]))
+                shown = ""
+                for n, (start, end) in enumerate(((0, cut), (cut, None))):
+                    job = self.job(builder, path, start, end, id="split-%s-%d" % (pause, n))
+                    pipeline.process_job(job, self.deps([screen_answer()] * 3))
+                    shown += "\n".join(c["prompt"] for c in self.runner.calls)
+                self.assertIn("qqtyped", shown)
+                (self.assertNotIn if pause else self.assertIn)("qqsplit turn 0", shown)
+
     def test_a_record_older_than_its_sessions_start_counts_every_pause_on_record(self):
         # A resumed, forked or background session carries copies of another session's
         # records, with that session's times and none of its ties to a pause.

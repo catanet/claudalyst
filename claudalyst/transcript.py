@@ -78,8 +78,9 @@ class Answer:
 @dataclass
 class Event:
     """One event of a transcript. `ts` is the time its record carries; `stamps` holds every
-    other time that bears on it, as recorded (None when not text): the time nested in its
-    record, and the times of the record that paired with it (`_State.human_prompt`)."""
+    other time that bears on it, as recorded (None when not text, or not known in this range):
+    the time nested in its record, and the times of the record that paired with it
+    (`_State.human_prompt`, `_State.withhold_waiting`)."""
     kind: str
     ts: Optional[str]
     src: Optional[str] = None
@@ -421,17 +422,23 @@ class _State:
             self.pending.setdefault((channel, key), []).append((self.seq, self.events[-1]))
 
     def withhold_waiting(self) -> None:
-        """Make every queued attachment of this range that still waits for its record unquotable.
+        """Hold back what this range cannot know of each prompt of it that still waits for its pair.
 
-        Its record may be an accepted suggestion that arrives in a later range, so its words are
-        not known to be typed. The event keeps its text.
+        A queued attachment's record may be an accepted suggestion that arrives in a later range,
+        so its words are not known to be typed: the event keeps its text and is not quotable. A
+        record's attachment may hold the time the prompt was typed, which a later range would add
+        only to an event already reported: the record's event gets a time that cannot be read
+        (None in `Event.stamps`), so the pause gate withholds it while any pause is on record.
         """
         mine = {id(e) for e in self.events}
         for (channel, _key), entries in self.pending.items():
-            if channel == "attachment":
-                for _seq, event in entries:
-                    if event is not None and event.src == "queued" and id(event) in mine:
-                        event.typed = ""
+            for _seq, event in entries:
+                if event is None or id(event) not in mine:
+                    continue
+                if channel == "record":
+                    event.stamps.append(None)
+                elif event.src == "queued":
+                    event.typed = ""
 
     def _demote(self, event: Event) -> None:
         """Turn a queued prompt that proved to be an accepted suggestion into a suggestion."""

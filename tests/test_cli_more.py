@@ -51,8 +51,9 @@ def _user_xattrs() -> bool:
         os.rmdir(str(probe))
 
 
-needs_user_xattrs = unittest.skipUnless(
-    _user_xattrs(), "the temporary folder's file system keeps no user extended attributes")
+USER_XATTRS = _user_xattrs()
+NO_USER_XATTRS = "the temporary folder's file system keeps no user extended attributes"
+needs_user_xattrs = unittest.skipUnless(USER_XATTRS, NO_USER_XATTRS)
 
 
 def fresh_session(cwd: str) -> SessionBuilder:
@@ -1876,10 +1877,11 @@ class PurgeTest(MoreCase):
                 shutil.rmtree(str(kept.parent.parent.parent))
                 ensure_dirs(self.te.paths)
 
-    @needs_user_xattrs
     def test_a_purge_killed_after_its_database_went_is_finished_by_its_retry(self):
         for stop in ("killed", "unrecorded"):
             with self.subTest(stop=stop):
+                if stop == "killed" and not USER_XATTRS:  # only its retry identifies the root
+                    self.skipTest(NO_USER_XATTRS)
                 kept, _, _ = self.kept_and_removed()
                 real = cli._unlink
 
@@ -2070,6 +2072,23 @@ class PurgeTest(MoreCase):
                         shutil.rmtree(str(path))
                 ensure_dirs(self.te.paths)
 
+    def test_a_store_made_again_at_the_path_is_purged_and_the_moved_one_is_left(self):
+        # The stopped purge's root was moved away and a store made at its path since: the retry
+        # purges that store as any purge does, still names what the stopped purge kept, and
+        # touches nothing in the moved folder.
+        root, moved = self.te.paths.root, self.te.home / "moved-store"
+        kept, _, _ = self.kept_and_removed()
+        self.killed_after_the_database()
+        root.rename(moved)
+        ensure_dirs(self.te.paths)
+        before = self.tree(moved)
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertFalse(root.exists())
+        self.assertEqual(self.tree(moved), before)
+        self.assertTrue(kept.is_dir())
+        self.assertEqual(len(self.named(out, "learned-a")), 1)
+
     def test_a_retry_leaves_a_root_whose_folder_could_not_be_marked(self):
         # A file system without extended attributes: the retry cannot identify the root.
         root = self.te.paths.root
@@ -2102,7 +2121,6 @@ class PurgeTest(MoreCase):
         self.assertTrue(kept.is_dir())
 
     @unittest.skipIf(os.name == "nt", "needs symbolic links")
-    @needs_user_xattrs
     def test_a_store_root_that_can_never_be_removed_is_named_and_the_purge_ends(self):
         # Its parent folder does not allow it: the plain root, or the link to a linked store.
         # In the purge itself, or in the retry of one killed after its database went.
@@ -2120,6 +2138,8 @@ class PurgeTest(MoreCase):
         for linked in (False, True):
             for stop in ("purge", "retry"):
                 with self.subTest(linked=linked, stop=stop):
+                    if stop == "retry" and not USER_XATTRS:  # only a retry identifies the root
+                        self.skipTest(NO_USER_XATTRS)
                     target = self.te.home / "real-store"
                     if linked:
                         root.rename(target)
@@ -2405,8 +2425,8 @@ class PurgeTest(MoreCase):
 
     @unittest.skipIf(os.name == "nt", "needs symbolic links")
     def test_purge_through_a_linked_home_removes_the_real_root_and_the_link(self):
-        real = self.te.home / "real-store"
-        real.mkdir()
+        real = self.te.home / "elsewhere" / "real-store"  # not beside the link
+        real.mkdir(parents=True)
         link = self.te.home / "link-store"
         link.symlink_to(real, target_is_directory=True)
         self.te.env["CLAUDALYST_HOME"] = str(link)
@@ -2414,6 +2434,7 @@ class PurgeTest(MoreCase):
         self.assertEqual(self.run_cli("purge", "--yes")[0], 0)
         self.assertFalse(real.exists())
         self.assertFalse(link.is_symlink())
+        self.assertEqual(os.listdir(str(real.parent)), [])  # no record left beside it
 
     def test_a_store_that_only_init_or_config_set_created_is_purged(self):
         for first in (("init",), ("config", "set", "edits_confirm", "propose")):
@@ -2478,7 +2499,9 @@ class PurgeTest(MoreCase):
             unknown = said()
         self.assertIn("left-root", emptied)
         self.assertIn("left-root", unknown)  # still named, so the user knows it stayed
-        self.assertNotEqual(unknown, emptied)  # but not claimed empty
+        self.assertRegex(emptied, r"(?i)\bempt")
+        self.assertNotRegex(unknown, r"(?i)\bempt")  # but not claimed empty
+        self.assertNotRegex(unknown, r"(?i)\btouch")  # nor untouched: the purge emptied it
 
 
 class EntryPointTest(MoreCase):

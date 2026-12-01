@@ -15,7 +15,7 @@ from unittest import mock
 
 from claudalyst import jobs, locks
 from claudalyst.paths import StorePaths
-from tests.helpers import make_dir, temp_env
+from tests.helpers import temp_env
 
 JOIN_TIMEOUT = 120.0
 
@@ -549,12 +549,14 @@ class LockTests(unittest.TestCase):
     @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "needs unix sockets")
     def test_socket_at_the_lock_path_is_judged_by_age(self):
         with temp_env() as t:
-            short = make_dir("sock-")
+            # Bind by a relative name so the address length never depends on TMPDIR.
+            here = os.getcwd()
+            os.chdir(str(t.paths.locks))
             try:
-                path = Path(short) / "x.lock"
+                path = t.paths.locks / "x.lock"
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
                 try:
-                    sock.bind(str(path))
+                    sock.bind("x.lock")
                     self.assertFalse(locks.Lock(path, 60).acquire())
                     self._old(path)
                     lock = locks.Lock(path, 60)
@@ -563,8 +565,7 @@ class LockTests(unittest.TestCase):
                 finally:
                     sock.close()
             finally:
-                import shutil
-                shutil.rmtree(short, ignore_errors=True)
+                os.chdir(here)
 
     @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
                      "needs POSIX permissions and a non-root user")

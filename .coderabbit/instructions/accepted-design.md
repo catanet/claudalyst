@@ -83,7 +83,9 @@ billed, or a removed lesson coming back without the person acting.
   store's write lock, and a pause ends only once the resume's commit is visible. The gate's
   limits: a resume stopped before it ends its pause leaves the pause open, so nothing is
   learned there until a later resume ends it (`status` shows the repository paused meanwhile);
-  and the gate assumes the wall clock is not stepped back during a pause. The boot clock widens
+  a queued prompt split across two jobs is paired only while its other half lies within the
+  parser's look-back (`_LOOKBACK`) and pair window (`_PAIR_WINDOW`), so past that each half is judged by its own
+  times; and the gate assumes the wall clock is not stepped back during a pause. The boot clock widens
   a closed pause for some such steps; otherwise only the offsets keep the records typed after
   one from a model. The offsets that pause and resume keep are a first defense; their limits
   cost lessons only:

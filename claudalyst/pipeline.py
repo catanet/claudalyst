@@ -55,7 +55,9 @@ its session was recorded under, or that its session took part in (`pause_windows
 and so is every record timed inside any pause on record before the store first saw its session
 start (at any time, for a session whose start it never recorded). A record is judged by every
 time that bears on it (a queued prompt's own time and those
-of the records it pairs with), and is dropped when a pause lies between them. While there is
+of the records it pairs with; for a queued record whose attachment lies past the end of its
+range, the attachment's time cannot be read there), and is dropped when a pause lies between
+them. While there is
 any such pause on record, every record with a time that does not name one moment (no seconds,
 or no offset from UTC) or cannot be read is dropped too (`unpaused`). A store upgraded from
 before the pause history was kept counts all of its past as paused. The gate is read again

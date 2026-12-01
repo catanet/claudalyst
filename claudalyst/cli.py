@@ -1476,11 +1476,12 @@ def _left_beside(paths: StorePaths) -> Optional[_Left]:
                  None if root is None else (root[0], root[1], root[2], root[3]), token)
 
 
-def _drop_left_beside(paths: StorePaths) -> None:
-    """Remove the record beside the store once the purge that finished named it. One that
-    cannot be removed is named again by the next purge, which finds nothing else to do."""
+def _drop_left_beside(path: Path) -> None:
+    """Remove the record beside the store (at `path`, `_left_path` taken while a linked
+    store's link was still there) once the purge that finished named it. One that cannot be
+    removed is named again by the next purge, which finds nothing else to do."""
     try:
-        _unlink(_left_path(paths))
+        _unlink(path)
     except OSError:
         pass
 
@@ -1563,6 +1564,8 @@ def _purge(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
     hold = lifetime.acquire_exclusive(ctx.paths)
     if hold is None:
         raise review.Refused("store-busy")
+    # Beside the folder a linked store's link reaches, found through the link before it goes.
+    left_file = _left_path(ctx.paths)
     try:
         before = _left_beside(ctx.paths)
         identified = True
@@ -1578,7 +1581,7 @@ def _purge(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
             _say_root_left(stdout, ctx)
         else:
             _say_root_unidentified(stdout, ctx)
-        _drop_left_beside(ctx.paths)  # named now: nothing is left to finish
+        _drop_left_beside(left_file)  # named now: nothing is left to finish
     finally:
         hold()
     return 0
@@ -1714,8 +1717,8 @@ def _say_root_left(stdout: TextIO, ctx: _Context) -> None:
     except OSError:
         # It is there and cannot be listed, so it is not known to be empty: a neutral line
         # that does not tell the user to delete what may hold their files.
-        _say(stdout, "left %s: Claudalyst could not look inside this folder, so it did not "
-                     "touch it; check it, and delete it by hand if nothing of yours is in it"
+        _say(stdout, "left %s: Claudalyst could not remove this folder or look inside it; "
+                     "check it, and delete it by hand if nothing of yours is in it"
              % _shown_path(ctx.paths.root, ctx.home))
         return
     _say(stdout, "left %s: Claudalyst emptied the store folder but could not remove it; "

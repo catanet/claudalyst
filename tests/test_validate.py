@@ -13,7 +13,7 @@ from claudalyst.skillfile import UNCONFIRMED_LINE
 from claudalyst.validate import (OpContext, check_candidates, check_operation, check_skill_content,
                                  item_scan_problem, occurs_once, quote_found)
 from tests.fixtures.sessions import CORRECTION, PLANTS, control_correction
-from tests.helpers import TempDir, temp_env
+from tests.helpers import temp_env
 
 HOME = "/home/someone"
 
@@ -135,6 +135,9 @@ class TestProvenanceOnASession(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        cm = temp_env()
+        env = cm.__enter__()
+        cls.addClassCleanup(cm.__exit__, None, None, None)
         b, quote = control_correction("/r")
         cls.quote = quote
         cls.planted = {}
@@ -165,8 +168,7 @@ class TestProvenanceOnASession(unittest.TestCase):
         b.answer("Which zqpastequestionx", "pick one\n\n<pasted_content id=\"0001\">\n%s\n"
                  "</pasted_content id=\"0001\">\n" % cls.planted["answer_paste"])
         b.user("good, now add a test for it")
-        with TempDir() as d:
-            events = parse(b.write(Path(d) / "s.jsonl")).events
+        events = parse(b.write(env.home / "s.jsonl")).events
         cls.cond = condense(events, "/r", "/h", Limits())
         cls.lines = cls.cond.user_lines
         cls.all_lines = sorted(cls.lines)

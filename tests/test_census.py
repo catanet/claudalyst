@@ -7,7 +7,7 @@ from pathlib import Path
 from claudalyst import census
 from claudalyst.transcript import parse
 from tests.fixtures.sessions import SessionBuilder
-from tests.helpers import TempDir
+from tests.helpers import temp_env
 
 
 def full_session() -> SessionBuilder:
@@ -44,9 +44,10 @@ def full_session() -> SessionBuilder:
 
 class TestCensus(unittest.TestCase):
     def setUp(self):
-        self._tmp = TempDir()
-        self.addCleanup(self._tmp.cleanup)
-        self.file = Path(self._tmp.name) / "session.jsonl"
+        cm = temp_env()
+        env = cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        self.file = env.home / "session.jsonl"
 
     def test_classes_match_builder(self):
         b = full_session()
