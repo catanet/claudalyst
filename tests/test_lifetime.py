@@ -62,6 +62,26 @@ class LifetimeTest(unittest.TestCase):
         shared()
         self.assertEqual(list(lifetime.lock_dir(self.paths).glob("shared-*")), [])
 
+    def test_a_refreshed_exclusive_hold_is_not_stale_to_a_shared_acquirer(self):
+        hold = lifetime.acquire_exclusive(self.paths)
+        assert hold is not None
+        self.addCleanup(hold)
+        path = lifetime.lock_dir(self.paths) / "exclusive.lock"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        old = record["time"] - 700.0  # the purge stalled past the stale age
+        path.write_text(json.dumps(dict(record, time=old)), encoding="utf-8")
+        os.utime(str(path), (old, old))
+        self.assertTrue(hold.refresh())
+        self.assertIsNone(lifetime.acquire_shared(self.paths))
+
+    def test_the_exclusive_hold_sees_a_shared_holder_that_arrived_meanwhile(self):
+        hold = lifetime.acquire_exclusive(self.paths)
+        assert hold is not None
+        self.addCleanup(hold)
+        self.assertTrue(hold.confirm())
+        self.plant_holder(os.getppid())
+        self.assertFalse(hold.confirm())
+
     def test_a_second_exclusive_hold_is_refused(self):
         release = lifetime.acquire_exclusive(self.paths)
         assert release is not None

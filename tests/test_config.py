@@ -6,20 +6,30 @@ from pathlib import Path
 from claudalyst.config import (CHOICES, LIMIT_RANGE, RANGES, Config, Limits, disabled,
                                load_config)
 from claudalyst.schemas import MAX_CANDIDATES
+from tests.helpers import temp_env
 
 
 class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        sealed = temp_env()
+        self.home = sealed.__enter__().home
+        self.addCleanup(sealed.__exit__, None, None, None)
+
+    def _config_file(self) -> Path:
+        """A config path in its own folder under the sealed home, so logs never mix."""
+        return Path(tempfile.mkdtemp(dir=str(self.home))) / "config.json"
+
     def _load(self, text):
-        with tempfile.TemporaryDirectory() as d:
-            f = Path(d) / "config.json"
-            if text is not None:
-                f.write_text(text, encoding="utf-8")
-            return load_config(f)
+        f = self._config_file()
+        if text is not None:
+            f.write_text(text, encoding="utf-8")
+        return load_config(f)
 
     def test_missing_or_bad_config_gives_defaults(self):
         self.assertEqual(self._load(None), Config())
         self.assertEqual(self._load("{not json"), Config())
         self.assertEqual(self._load("[1, 2]"), Config())
+        self.assertEqual(self._load("[" * 100000), Config())  # nests past the parser
         got = self._load(json.dumps({"hourly_job_budget": "x"}))
         self.assertEqual(got.hourly_job_budget, Config().hourly_job_budget)
 
@@ -73,14 +83,13 @@ class ConfigTests(unittest.TestCase):
                                      getattr(Config(), key))
 
     def test_an_invalid_enumeration_value_is_logged(self):
-        with tempfile.TemporaryDirectory() as d:
-            f = Path(d) / "config.json"
-            f.write_text(json.dumps({"git_exclude": "sometimes"}), encoding="utf-8")
-            load_config(f)
-            lines = (Path(d) / "logs" / "claudalyst.log").read_text(
-                encoding="utf-8").splitlines()
-            self.assertEqual([r["key"] for r in map(json.loads, lines)
-                              if r["event"] == "config-invalid"], ["git_exclude"])
+        f = self._config_file()
+        f.write_text(json.dumps({"git_exclude": "sometimes"}), encoding="utf-8")
+        load_config(f)
+        lines = (f.parent / "logs" / "claudalyst.log").read_text(
+            encoding="utf-8").splitlines()
+        self.assertEqual([r["key"] for r in map(json.loads, lines)
+                          if r["event"] == "config-invalid"], ["git_exclude"])
 
     def test_limits_are_ranged_too(self):
         low, high = LIMIT_RANGE
@@ -98,14 +107,13 @@ class ConfigTests(unittest.TestCase):
         self.assertGreaterEqual(self._load(json.dumps({"max_workers": 0})).max_workers, 1)
 
     def test_an_out_of_range_value_is_logged(self):
-        with tempfile.TemporaryDirectory() as d:
-            f = Path(d) / "config.json"
-            f.write_text(json.dumps({"max_workers": 9}), encoding="utf-8")
-            load_config(f)
-            lines = (Path(d) / "logs" / "claudalyst.log").read_text(
-                encoding="utf-8").splitlines()
-            self.assertEqual([r["key"] for r in map(json.loads, lines)
-                              if r["event"] == "config-invalid"], ["max_workers"])
+        f = self._config_file()
+        f.write_text(json.dumps({"max_workers": 9}), encoding="utf-8")
+        load_config(f)
+        lines = (f.parent / "logs" / "claudalyst.log").read_text(
+            encoding="utf-8").splitlines()
+        self.assertEqual([r["key"] for r in map(json.loads, lines)
+                          if r["event"] == "config-invalid"], ["max_workers"])
 
     def test_exclude_globs_become_tuple(self):
         got = self._load(json.dumps({"exclude_globs": ["a/*", "b"]}))
@@ -121,15 +129,14 @@ class ConfigTests(unittest.TestCase):
                 self.assertEqual(self._load(json.dumps({"prefix": bad})).prefix, Config().prefix)
 
     def prefix_log(self, prefix):
-        with tempfile.TemporaryDirectory() as d:
-            f = Path(d) / "config.json"
-            f.write_text(json.dumps({"prefix": prefix}), encoding="utf-8")
-            load_config(f)
-            log_file = Path(d) / "logs" / "claudalyst.log"
-            if not log_file.exists():
-                return []
-            lines = log_file.read_text(encoding="utf-8").splitlines()
-            return [r for r in map(json.loads, lines) if r.get("key") == "prefix"]
+        f = self._config_file()
+        f.write_text(json.dumps({"prefix": prefix}), encoding="utf-8")
+        load_config(f)
+        log_file = f.parent / "logs" / "claudalyst.log"
+        if not log_file.exists():
+            return []
+        lines = log_file.read_text(encoding="utf-8").splitlines()
+        return [r for r in map(json.loads, lines) if r.get("key") == "prefix"]
 
     def test_an_invalid_prefix_is_logged_and_a_valid_one_is_not(self):
         self.assertNotEqual(self.prefix_log("../"), [])

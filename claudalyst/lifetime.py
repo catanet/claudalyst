@@ -9,7 +9,10 @@ other: a shared holder writes its file and then looks for a live exclusive hold 
 off, removing its file, when it finds one); purge takes the exclusive file and then waits, at
 most `WAIT_S`, for every live shared file to go. A file whose process is gone (on this host)
 or that is older than its stale age is not live and is removed. Purge's own process never
-waits for its own shared hold.
+waits for its own shared hold. While it works, purge refreshes the exclusive file
+(`ExclusiveHold.refresh`), so a long purge is not judged stale, and right before it removes
+the store it refreshes it once more and checks again for shared holders
+(`ExclusiveHold.confirm`), so one admitted while the purge was stalled is still seen.
 
 The folder cannot always be made (a read-only parent), and a shared lock file cannot always
 be written (a full disk). Purge then refuses: it never runs without the exclusive hold. An
@@ -84,10 +87,54 @@ def acquire_shared(paths: StorePaths) -> Optional[Callable[[], None]]:
     return None
 
 
-def acquire_exclusive(paths: StorePaths) -> Optional[Callable[[], None]]:
-    """Hold the store exclusively, for purge; the function that releases it (and removes the
-    folder when nothing else is in it), or None, with nothing held, when another purge holds
-    it, an operation still holds it shared after `WAIT_S`, or the lock folder cannot be made."""
+def _others_live(folder: Path) -> bool:
+    """True when a live shared hold of another process is in `folder`; a stale one is removed
+    (its process is gone; the name is used once)."""
+    waiting = False
+    for path in folder.glob(_SHARED_GLOB):
+        if _own(path):
+            continue
+        if _live(path, SHARED_STALE_S):
+            waiting = True
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            waiting = True
+    return waiting
+
+
+class ExclusiveHold:
+    """Purge's exclusive hold. Calling it releases it (and removes the folder when nothing
+    else is in it)."""
+
+    def __init__(self, lock: Lock, folder: Path) -> None:
+        self._lock = lock
+        self._folder = folder
+
+    def __call__(self) -> None:
+        self._lock.release()
+        try:
+            self._folder.rmdir()
+        except OSError:
+            pass  # a shared holder is starting, or something else is there
+
+    def refresh(self) -> bool:
+        """Mark the hold fresh, so a shared acquirer does not judge it stale while purge
+        works; False when it is no longer this hold's."""
+        return self._lock.refresh()
+
+    def confirm(self) -> bool:
+        """Refresh the hold, then check that no other process holds the store shared: True
+        when the hold is still this one's and none does. Refreshed first, a shared acquirer
+        that publishes its file after the check sees the live exclusive hold and backs off."""
+        return self.refresh() and not _others_live(self._folder)
+
+
+def acquire_exclusive(paths: StorePaths) -> Optional[ExclusiveHold]:
+    """Hold the store exclusively, for purge; the hold, or None, with nothing held, when
+    another purge holds it, an operation still holds it shared after `WAIT_S`, or the lock
+    folder cannot be made."""
     folder = lock_dir(paths)
     if not _ensure(folder):
         return None
@@ -97,33 +144,13 @@ def acquire_exclusive(paths: StorePaths) -> Optional[Callable[[], None]]:
             return None
     except OSError:
         return None
-
-    def release() -> None:
-        lock.release()
-        try:
-            folder.rmdir()
-        except OSError:
-            pass  # a shared holder is starting, or something else is there
-
     deadline = time.monotonic() + WAIT_S
-    while True:
-        waiting = False
-        for path in folder.glob(_SHARED_GLOB):
-            if _own(path):
-                continue
-            if _live(path, SHARED_STALE_S):
-                waiting = True
-                continue
-            try:
-                path.unlink()  # its process is gone; the name is used once
-            except OSError:
-                waiting = True
-        if not waiting:
-            return release
+    while _others_live(folder):
         if time.monotonic() >= deadline:
             lock.release()
             return None
         time.sleep(_POLL_S)
+    return ExclusiveHold(lock, folder)
 
 
 @contextmanager

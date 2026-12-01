@@ -1,3 +1,4 @@
+import errno
 import itertools
 import os
 import shutil
@@ -66,6 +67,33 @@ class DirTest(unittest.TestCase):
         self.dir.write("a.txt", b"one", tmp=".a.txt.chosen.tmp")
         self.assertEqual(sorted(os.listdir(str(self.tmp))), ["a.txt"])
         self.assertEqual(self.dir.read("a.txt"), b"one")
+        (self.tmp / ".a.txt.chosen.tmp").write_bytes(b"sentinel")
+        with self.assertRaises(FileExistsError):
+            self.dir.write("a.txt", b"two", tmp=".a.txt.chosen.tmp")
+        self.assertEqual((self.tmp / ".a.txt.chosen.tmp").read_bytes(), b"sentinel")
+        self.assertEqual(self.dir.read("a.txt"), b"one")
+
+    def test_a_failed_check_of_an_opened_file_closes_it(self):
+        if not os.path.isdir("/proc/self/fd"):
+            self.skipTest("open descriptors cannot be listed")
+        (self.tmp / "f.txt").write_bytes(b"abc")
+        real = os.fstat
+        for step, failing_call in (("read", 1), ("digest", 1), ("digest", 2)):
+            calls = []
+
+            def fstat(fd, failing_call=failing_call, calls=calls):
+                calls.append(fd)
+                if len(calls) == failing_call:
+                    raise OSError(errno.EIO, "I/O error")
+                return real(fd)
+
+            with self.subTest(step=step, call=failing_call):
+                before = set(os.listdir("/proc/self/fd"))
+                with mock.patch.object(safedir.os, "fstat", fstat):
+                    with self.assertRaises(OSError):
+                        getattr(self.dir, step)("f.txt")
+                self.assertEqual(len(calls), failing_call)
+                self.assertEqual(set(os.listdir("/proc/self/fd")), before)
 
     def test_a_hard_linked_file_is_neither_read_nor_hashed(self):
         outside = self.tmp / "outside.txt"

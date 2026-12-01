@@ -182,10 +182,15 @@ class TestContent(unittest.TestCase):
 
     def test_a_repository_at_a_filesystem_root_still_hides_what_is_not_inside(self):
         for repo, path in (("/", "/../zqhosts"), ("/", "/a/../zqhosts"), ("/", "zqhosts"),
-                           ("/", "C:\\zqhosts"), ("C:\\", "D:\\zqhosts"), ("C:\\", "\\zqhosts"),
-                           ("/r", "/r"), ("/", "/")):
+                           ("/", "C:\\zqhosts"), ("C:\\", "D:\\zqhosts"), ("C:\\", "\\zqhosts")):
             with self.subTest(repo=repo, path=path):
                 self.assertNotIn("zqhosts", self.edited_line(repo, path))
+
+    def test_an_edit_of_the_repository_folder_itself_is_shown_as_outside(self):
+        outside = self.edited_line("/r", "/etc/zqhosts")
+        for repo in ("/r", "/"):
+            with self.subTest(repo=repo):
+                self.assertEqual(self.edited_line(repo, repo), outside)
 
     def test_a_relative_edit_path_is_resolved_against_the_records_folder(self):
         b = SessionBuilder("/r")
@@ -260,9 +265,16 @@ class TestChunks(unittest.TestCase):
     FLOOR = 4000
 
     def test_chunks_respect_limit_and_join_exactly(self):
-        text = "\n".join("[USER #%d] %s\n    %s" % (i, "z" * (i % 17), "w" * (i * 5 % 2000))
-                         for i in range(400))
-        for limit in (50, 1000, 2000, 10000):
+        units = [
+            "[USER #1] short",
+            "[USER #2] " + "a" * 300 + "\n    " + "b" * 2500,
+            # Longer than the floor and than 5000: split between its lines.
+            "[command] run\n" + "\n".join("    " + "c" * 1000 for _ in range(5)),
+            "[USER #3] " + "d" * 3900,
+            "[tool error] x: " + "e" * 40,
+        ]
+        text = "\n".join(units)
+        for limit in (50, 5000):
             parts = chunk(text, limit)
             self.assertTrue(all(len(p) <= max(limit, self.FLOOR) for p in parts), limit)
             self.assertEqual("\n".join(parts), text, limit)

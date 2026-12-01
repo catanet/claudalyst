@@ -318,6 +318,23 @@ class ApplyTest(ApplyCase):
         self.assertEqual([i.id for i in items.in_scope(self.conn, "repo-a")], [old.id])
         self.assertEqual(got(self.conn, old.id).version, 1)
 
+    def test_a_patch_span_that_overlaps_itself_is_stale(self):
+        old = self.existing(text="Run test test test before pushing.")
+        op = PatchRule(candidate=0, id=old.id, old="test test", new="the tests", effect="confirms")
+        with self.assertRaises(apply.Stale):
+            apply.apply_operations(self.ctx, [op], [])
+        self.assertEqual(got(self.conn, old.id).text, "Run test test test before pushing.")
+
+    def test_creates_of_one_candidate_store_the_same_requirements_in_any_order(self):
+        go, rust = self.create(requirements=["lang:go"]), self.create(requirements=["lang:rust"])
+        here = apply.apply_operations(self.ctx, [go, rust], [])
+        there = apply.apply_operations(
+            dataclasses.replace(self.ctx, repo_id="repo-b", segment_ref="seg-b"), [rust, go], [])
+        stored = [got(self.conn, a.item_id).requirements
+                  for a in here + there if a.action == "created"]
+        self.assertEqual(len(stored), 2)
+        self.assertEqual(stored[0], stored[1])
+
     def test_patch_without_change_is_an_error(self):
         old = self.existing()
         op = PatchRule(candidate=0, id=old.id, old=OLD, new=OLD, effect="confirms")

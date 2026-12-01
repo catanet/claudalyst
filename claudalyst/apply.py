@@ -57,19 +57,19 @@ repository it lives in, any repository for a user-wide rule), or `Stale` is rais
 A retire whose `replaced_by` names an existing rule raises `Stale` unless that rule is still live
 and in scope, read inside the transaction.
 
-A `PatchRule.old` is a span that must occur exactly once in the stored text at apply
-time; the new text is the stored text with that occurrence replaced by `new`. Patch
-and retire targets are resolved through `items.in_scope` inside the transaction: a
-patch needs a live rule in scope, a retire a live or archived one; anything else
-raises `Stale`. A patch whose `new` equals `old` raises `ValueError` before any write.
+A `PatchRule.old` is a span that must start at exactly one position of the stored text at
+apply time (overlapping matches count, `validate.occurs_once`); the new text is the stored text
+with that occurrence replaced by `new`. Patch and retire targets are resolved through
+`items.in_scope` inside the transaction: a patch needs a live rule in scope, a retire a live or
+archived one; anything else raises `Stale`. A patch whose `new` equals `old` raises `ValueError` before any write.
 
 A `CreateSkill` is scoped to the repository whatever its `about` says, starts unconfirmed and
 carries its supporting files; it raises `Stale` when a live skill of the same normalized name
 is in scope, the name is tombstoned, or the repository holds `max_skills` live Claudalyst
 skills. A `PatchSkill` needs a live skill created by Claudalyst in
-scope. Without `file` its `old` must occur exactly once in the description and body together
-(the occurrence is replaced); with `file` and a non-empty `old` it must occur exactly once in
-that file; with `file` and an empty `old` the file is added and must not exist. A patch sets
+scope. Without `file` its `old` must start at exactly one position of the description and body
+together (the occurrence is replaced); with `file` and a non-empty `old` at exactly one position
+of that file; with `file` and an empty `old` the file is added and must not exist. A patch sets
 the status back to unconfirmed and advances the version. The merged result must still pass
 `validate.check_skill_content` (description, sections, sizes, file names), or `Stale` is
 raised, so a job retries against fresh state rather than storing an over-limit skill. Only the
@@ -85,7 +85,7 @@ Operations are applied in a fixed order whatever order the answer lists them in:
 creates (rules, then skills), patches (rules, then skills), retires, shares, unshares, then
 skips, each in a total order. A `replaced_by` of the
 form `candidate:<n>` resolves to the first rule created from candidate n in this call
-(creates of one candidate are ordered by text, `about`, `tied_to`).
+(creates of one candidate are ordered by text, `about`, `tied_to`, `why`, requirements).
 
 `Applied.action` is one of:
   created    a rule or skill was created (status unconfirmed)
@@ -118,8 +118,8 @@ from .operations import (_CANDIDATE_REF, Candidate, CreateRule, CreateSkill, Ope
 from .paths import StorePaths
 from .skillfile import safe_relative_path
 from .validate import (QUOTED_TYPES, check_skill_content, item_scan_problem, may_change, name_taken,
-                       quote_found, rule_text_problem, rule_tombstoned, scan_problem,
-                       share_problem)
+                       occurs_once, once_in_either, quote_found, rule_text_problem,
+                       rule_tombstoned, scan_problem, share_problem)
 
 _DEFAULT_MAX_SKILLS = Config().max_skills_per_repo
 _DEFAULT_PREFIX = Config().prefix
@@ -278,7 +278,7 @@ def _patch(ctx: ApplyContext, op: PatchRule) -> Applied:
     if item is None:
         raise Stale("rule is not live and in scope: %s" % op.id)
     _refuse_shared(ctx, item, op.effect)
-    if item.text.count(op.old) != 1:
+    if not op.old or not occurs_once(item.text, op.old):
         raise Stale("old text does not occur exactly once: %s" % op.id)
     changed_status = item.status != "unconfirmed"
     item.text = item.text.replace(op.old, op.new, 1)
@@ -324,7 +324,7 @@ def _patched_content(item: items.Item, op: PatchSkill) -> None:
     """Replace the single occurrence of `op.old` (or add the named file) in the item."""
     if op.file is not None and op.old:
         current = item.files.get(op.file)
-        if current is None or current.count(op.old) != 1:
+        if current is None or not occurs_once(current, op.old):
             raise Stale("old text does not occur exactly once in the file: %s" % item.id)
         item.files[op.file] = current.replace(op.old, op.new, 1)
     elif op.file is not None:
@@ -332,8 +332,7 @@ def _patched_content(item: items.Item, op: PatchSkill) -> None:
             raise Stale("file already exists: %s" % item.id)
         item.files[op.file] = op.new
     else:
-        in_description, in_body = item.description.count(op.old), item.body.count(op.old)
-        if not op.old or in_description + in_body != 1:
+        if not op.old or not once_in_either(item.description, item.body, op.old):
             raise Stale("old text does not occur exactly once: %s" % item.id)
         item.description = item.description.replace(op.old, op.new, 1)
         item.body = item.body.replace(op.old, op.new, 1)
@@ -470,7 +469,8 @@ def apply_operations(ctx: ApplyContext, ops: List[Operation], skips: List[Skip])
             raise ValueError("patch changes nothing: %s" % op.id)
         _check_skill_paths(op)
     creates = sorted((o for o in ops if isinstance(o, CreateRule)),
-                     key=lambda o: (o.candidate, o.text, o.about, o.tied_to or "", o.why))
+                     key=lambda o: (o.candidate, o.text, o.about, o.tied_to or "", o.why,
+                                    tuple(o.requirements)))
     skill_creates = sorted((o for o in ops if isinstance(o, CreateSkill)),
                            key=lambda o: (o.candidate, o.name, o.description))
     patches = sorted((o for o in ops if isinstance(o, PatchRule)),

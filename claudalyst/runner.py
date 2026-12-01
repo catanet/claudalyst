@@ -367,7 +367,7 @@ class FileRunner(ModelRunner):
             raise PendingAnswer("no answer yet for " + key)
         try:
             value = strict_loads(answer.read_text(encoding="utf-8"))
-        except SchemaError:
+        except (SchemaError, UnicodeDecodeError):
             raise MalformedOutput("answer file is not valid JSON: " + key)
         if not isinstance(value, dict):
             raise MalformedOutput("answer file is not a JSON object: " + key)

@@ -49,8 +49,9 @@ The repository's paused flag is read again just before apply; a paused repositor
 from the segment, and the job ends there without committing the ledger. A pause stops only jobs
 created at or after its recorded time (`paused_for`): the work `pause` queued runs. The README
 opening is scrubbed before it enters the screen prompt, a purpose is taken only from a screen
-that was shown it and only when at least 80% of its content words (four or more letters) appear
-in that opening, and the stored purpose is cleared once the README is gone.
+that was shown it and only when at least 80% of its content words (four or more letters) are
+words of that opening, and the stored purpose is cleared once the README is gone, by any segment
+that is not already applied, before the gate (no model call).
 
 Loads of learned skills are counted once per segment, from the segment's events, before any
 model step: whether the gate screens the segment or not, when a model step fails and when the
@@ -88,7 +89,7 @@ from .log import log
 from .operations import (Candidate, CreateRule, CreateSkill, Operation, PatchRule, PatchSkill,
                          RetireRule, Share, Skip, Unshare, parse_candidates, parse_write_answer)
 from .paths import StorePaths
-from .profile import readme_hash, readme_opening, scan
+from .profile import readme_hash, readme_state, scan
 from .prompts import (ScreenInput, WriteInput, build_screen_prompt, build_write_prompt,
                       evidence_excerpt, user_line_numbers)
 from .runner import ModelRunner
@@ -96,7 +97,8 @@ from .schemas import SCREEN_SCHEMA, WRITE_SCHEMA
 from .scrub import find_secret, has_home_path, scrub
 from .trigger import trigger_test
 from .transcript import Event, complete_size, parse, split_at_compactions, valid_record_id
-from .validate import QUOTED_TYPES, OpContext, Verdict, check_candidates, check_operation
+from .validate import (QUOTED_TYPES, OpContext, Verdict, check_candidates, check_operation,
+                       name_key)
 
 REPLACEMENT_PREFIX = "candidate:"
 PAUSED_AT = "paused-at:"  # meta key prefix `cli pause` writes: when the repository was paused
@@ -218,9 +220,10 @@ _PURPOSE_GROUNDED = 0.8
 
 def _grounded(text: str, readme: str) -> bool:
     """Whether at least 80% of the content words of `text` (lowercased, four or more letters)
-    appear in `readme`. A text with no content word is not grounded."""
+    are words of `readme` (whole words: "port" is not found in "report"). A text with no content
+    word is not grounded."""
     words = _WORD.findall(text.lower())
-    page = readme.lower()
+    page = set(_WORD.findall(readme.lower()))
     return bool(words) and sum(1 for w in words if w in page) >= _PURPOSE_GROUNDED * len(words)
 
 
@@ -322,10 +325,9 @@ class _Segment:
 
     def _readme(self, root: Path) -> Tuple[Optional[str], Optional[str]]:
         """(the README's hash, its scrubbed opening when it changed since the stored purpose)."""
-        current_hash = readme_hash(root)
+        current_hash, raw = readme_state(root, self.cfg.readme_chars)
         if current_hash is None or current_hash == self.row.readme_hash:
             return current_hash, None
-        raw = readme_opening(root, self.cfg.readme_chars)
         opening = scrub(raw, self.deps.home).strip() if raw else ""
         return current_hash, opening or None
 
@@ -386,19 +388,32 @@ class _Segment:
         if new_purpose is not None:
             db.repo_put(conn, dataclasses.replace(
                 _repo_row(conn, self.repo), purpose=new_purpose, readme_hash=current_hash))
-        elif current_hash is None and (self.row.purpose is not None or self.row.readme_hash):
-            db.repo_put(conn, dataclasses.replace(
-                _repo_row(conn, self.repo), purpose=None, readme_hash=None))
         return kept
 
+    def _forget_purpose(self) -> None:
+        """Clear the stored purpose and README hash when the repository has no README now."""
+        if self.row.purpose is None and not self.row.readme_hash:
+            return
+        if readme_hash(Path(self.repo.root)) is not None:
+            return
+        conn = self.deps.conn
+        self.row = dataclasses.replace(_repo_row(conn, self.repo), purpose=None, readme_hash=None)
+        db.repo_put(conn, self.row)
+
     # ------------------------------------------------------------------ write
+
+    def _names(self, target: Optional[str], item: items.Item) -> bool:
+        """True when a candidate's `target` names the item: by id, or a skill by its name with
+        or without the prefix."""
+        return bool(target) and (target == item.id or (
+            item.kind == "skill" and target in (item.name, self.cfg.prefix + item.name)))
 
     def _targets(self, kept: List[Candidate], scope: List[items.Item]) -> List[items.Item]:
         loaded = self._loaded_ids(scope)
         wanted = {c.target for c in kept if c.target}
         shared = {c.target for c in kept if c.target and c.type in SHARE_TYPES}
-        return ([item for item in scope if item.id in wanted or item.id in loaded
-                 or (item.kind == "skill" and item.name in wanted)]
+        return ([item for item in scope
+                 if item.id in loaded or any(self._names(t, item) for t in wanted)]
                 + [item for item in self.elsewhere if item.id in shared])
 
     def _loaded_ids(self, scope: List[items.Item]) -> Set[str]:
@@ -440,8 +455,7 @@ class _Segment:
                 or op.id == c.target:
             return False
         item = ctx.in_scope.get(op.id)
-        return not (item is not None and item.kind == "skill"
-                    and c.target in (item.name, self.cfg.prefix + item.name))
+        return not (item is not None and self._names(c.target, item))
 
     def _feedback_skill(self, c: Candidate, ctx: OpContext) -> Optional[items.Item]:
         """The skill a `skill_feedback` candidate's target names (by id, by name, or by name with
@@ -449,7 +463,7 @@ class _Segment:
         if c.type != "skill_feedback" or not c.target:
             return None
         for item in list(ctx.in_scope.values()) + self.elsewhere:
-            if item.kind == "skill" and c.target in (item.id, item.name, self.cfg.prefix + item.name):
+            if item.kind == "skill" and self._names(c.target, item):
                 return item
         return None
 
@@ -512,32 +526,47 @@ class _Segment:
         return self._consistent([op for op, v in checked if v.ok]), skips
 
     def _consistent(self, ops: List[Operation]) -> List[Operation]:
-        """Drop what no longer makes sense together: a retirement that points at a rule that
-        was not created, every operation on a rule or skill that more than one operation targets,
-        every new skill whose name another new skill shares (apply ignores the order of an answer,
-        so no one of them can be preferred), all but the first (by name) new skill of a
-        candidate, and the new skills that do not fit under the cap of skills per repository."""
+        """Drop what no longer makes sense together: a retirement whose replacement is a rule
+        that was not created or a rule this answer also retires (`replacement-dropped`), every
+        operation on a rule or skill that more than one operation targets, every skill this
+        answer adds (a new skill, or a share of an offered skill) whose normalized name another
+        one it adds shares (apply ignores the order of an answer, so no one of them can be
+        preferred), all but the first (by name) new skill of a candidate, and the new skills that
+        do not fit under the cap of skills per repository."""
         created = {op.candidate for op in ops if isinstance(op, CreateRule)}
+        retired = {op.id for op in ops if isinstance(op, RetireRule)}
         kept = []  # type: List[Operation]
         for op in ops:
             if isinstance(op, RetireRule) and op.replaced_by is not None:
                 number = _ref(op.replaced_by)
-                if number is not None and number not in created:
+                if (op.replaced_by in retired if number is None else number not in created):
                     self._drop_operation("consistency", op, "replacement-dropped")
                     continue
             kept.append(op)
         targets = Counter(self._target_key(op) for op in kept)
-        names = Counter(op.name for op in kept if isinstance(op, CreateSkill))
+        names = Counter(self._added_name(op) for op in kept)
         out = []  # type: List[Operation]
         for op in kept:
+            name = self._added_name(op)
             if (isinstance(op, (PatchRule, RetireRule, PatchSkill, Share, Unshare))
                     and targets[self._target_key(op)] > 1):
                 self._drop_operation("consistency", op, "duplicate-target")
-            elif isinstance(op, CreateSkill) and names[op.name] > 1:
+            elif name is not None and names[name] > 1:
                 self._drop_operation("consistency", op, "duplicate-name")
             else:
                 out.append(op)
         return self._within_cap(self._one_skill_per_candidate(out))
+
+    def _added_name(self, op: Operation) -> Optional[str]:
+        """The normalized name (`validate.name_key`) of the skill the operation adds to this
+        repository: a new skill, or a share of an offered skill; None for anything else."""
+        if isinstance(op, CreateSkill):
+            return name_key(op.name)
+        if isinstance(op, Share):
+            for item in self.elsewhere:
+                if item.id == op.id and item.kind == "skill":
+                    return name_key(item.name)
+        return None
 
     @staticmethod
     def _target_key(op: Operation) -> Any:
@@ -635,6 +664,7 @@ class _Segment:
         if items.segment_applied(deps.conn, self.ref):
             self._log("segment-skipped", reason="already-applied")
             return SegmentResult("skipped", "already-applied")
+        self._forget_purpose()
         reason = gate(segment_stats(self.events), cfg.min_user_turns)
         if reason is not None:
             self._log("segment-skipped", reason=reason)
@@ -742,7 +772,8 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     repository (its `repos` root, or one with learned-folder rows or proposals) that exists now
     and still resolves to it; with none, it raises `FileNotFoundError` like a missing
     transcript, so a removed worktree or a checkout that is moved away for a while never loses the
-    range.
+    range. A working folder that now resolves to another repository (its path was reused) runs
+    the same way against such a checkout.
 
     A transcript whose complete size, measured when the job runs, is below the range's start
     shrank: the ledger is reset to 0 and the job is skipped. A range that ends before its
@@ -752,7 +783,8 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     created, or excluded) commits the ledger to the end of its range, so a later resume does not
     learn from that period. A pause found just before a segment's apply ends the job there: that segment applies
     nothing, later segments are not run, and the ledger is not committed. `RepoMismatch` is
-    raised, with the ledger untouched, when the folder now resolves to another repository.
+    raised, with the ledger untouched, when the folder now resolves to another repository and no
+    other recorded checkout of the job's repository does.
     """
     if job.kind != "segment":
         raise ValueError("not a segment job")
@@ -790,6 +822,11 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
             raise FileNotFoundError("checkout missing")
         job = dataclasses.replace(job, cwd=other)
     repo = resolve_repo(job.cwd)
+    if repo.id != job.repo_id:
+        other = _other_checkout(conn, job)
+        if other is not None:
+            job = dataclasses.replace(job, cwd=other)
+            repo = resolve_repo(other)
     if repo.id != job.repo_id:
         raise RepoMismatch("the folder no longer resolves to the job's repository")
     row = refresh_profile(conn, repo)

@@ -188,15 +188,39 @@ def _live(items: List[Item], env_tag: str) -> List[Item]:
     return out
 
 
+def section_budget(head: str, budget: int) -> int:
+    """The characters left for a section's lines once `head` and its newline take their part
+    of `budget`."""
+    return budget - len(head) - 1
+
+
 def _section(head: str, items: List[Item], budget: int, marker_pending: bool,
              render: Callable[[Item], str]
              ) -> Tuple[str, List[Item], List[Item], bool]:
     """(text, shown, hidden, marker_pending); empty text when nothing fits."""
-    shown, hidden = fit(items, budget - len(head) - 1, marker_pending, render)
+    shown, hidden = fit(items, section_budget(head, budget), marker_pending, render)
     if not shown:
         return "", [], hidden, marker_pending
     lines, marker_pending = _lines(shown, render, marker_pending)
     return "\n".join([head] + lines), shown, hidden, marker_pending
+
+
+def _skill_lines(skills: List[Item], skills_dir: str, budget: int, marker_pending: bool
+                 ) -> Dict[str, str]:
+    """Each skill's index line, keyed by ID, in the order `fit` takes them: a line gets the
+    room the section has left once the lines before it, the newline before it and, for the
+    first unconfirmed skill, the marker line are counted, so a skill shows the shorter form
+    rather than being left out when only that fits."""
+    lines = {}  # type: Dict[str, str]
+    size = 0
+    for n, item in enumerate(order_rules(skills)):
+        extra = 1 if n else 0
+        if item.status == "unconfirmed" and marker_pending:
+            extra += len(UNCONFIRMED_LINE) + 1
+            marker_pending = False
+        lines[item.id] = render_skill(item, skills_dir, budget - size - extra)
+        size += extra + len(lines[item.id])
+    return lines
 
 
 def session_context(user_rules: List[Item], repo_rules: List[Item], cfg: Config,
@@ -246,9 +270,9 @@ def session_context(user_rules: List[Item], repo_rules: List[Item], cfg: Config,
     repo_hidden = list(hidden)
     used = len(text)
     left = budget - used - (len(_SEPARATOR) if used else 0)
+    skill_lines = _skill_lines(skills, skills_dir, left - len(SKILL_HEAD) - 1, marker_pending)
     skill_text, _shown, skill_hidden, marker_pending = _section(
-        SKILL_HEAD, skills, left, marker_pending,
-        lambda item: render_skill(item, skills_dir, left - len(SKILL_HEAD) - 1))
+        SKILL_HEAD, skills, left, marker_pending, lambda item: skill_lines[item.id])
     repo_hidden.extend(skill_hidden)
     if text and skill_text:
         text += _SEPARATOR + skill_text

@@ -369,6 +369,22 @@ class TestSessionContext(unittest.TestCase):
                 self.assertNotIn("SKILL.md", line)
                 self.assertIn("`edit s-one`", line)
 
+    def test_an_unconfirmed_skill_takes_the_shorter_form_its_marker_leaves_room_for(self):
+        item = skill("s-one", name="learned-one", status="unconfirmed")
+        folder = "~/" + "deep/" * 50 + "skills"
+        path_form = rules.render_skill(item, folder)
+        id_form = rules.render_skill(item, folder, 0)
+        marker = len(UNCONFIRMED_LINE) + 1
+        self.assertLess(len(id_form) + marker, len(path_form))
+        for room, expect in ((len(path_form), "`edit s-one`"),
+                             (len(path_form) + marker, "/s-one/SKILL.md`")):
+            with self.subTest(room=room):
+                cfg = Config(repo_rule_budget=len(SKILL_HEAD) + 1 + room)
+                result = session_context([], [], cfg, None, [item], env_tag="os:linux",
+                                         repo_id=REPO, skills_dir=folder)
+                self.assertEqual(result.not_shown, [])
+                self.assertIn(expect, result.text)
+
     def test_skill_index_alone(self):
         result = run(skills=[skill("s", name="learned-one", desc="Use when one")])
         self.assertIn("`learned-one`", result.text)

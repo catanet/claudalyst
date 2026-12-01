@@ -232,7 +232,8 @@ class RunUpkeepTests(UpkeepCase):
             self.upkeep()
         self.assertEqual(self.queued(), [])
         self.assertTrue(self.logged("upkeep-lock-lost"))
-        self.assertTrue(upkeep.due(self.conn, NOW + 8 * DAY, 7))
+        self.assertIsNone(db.meta_get(self.conn, upkeep_due.LAST_KEY))
+        self.assertTrue(upkeep.due(self.conn, NOW + upkeep_due.RETRY_S, 7))
 
     def test_a_load_cannot_land_between_the_staleness_check_and_the_archive(self) -> None:
         skill = self.add("skill", last_loaded=NOW - 40 * DAY)
@@ -319,6 +320,13 @@ class RunUpkeepTests(UpkeepCase):
                          ["rules:repo-a", "rules:user"])
         self.assertTrue(all(j["account"] == ACCOUNT for j in self.queued()))
 
+    def test_a_rule_that_only_the_heading_pushes_over_budget_queues_a_merge(self) -> None:
+        cfg = dataclasses.replace(Config(), repo_rule_budget=60)
+        self.add("rule", status="confirmed", why="", text="Run the formatter before commit")
+        self.upkeep(cfg)
+        keys = [j["payload"]["key"] for j in self.queued()]
+        self.assertEqual(keys, ["rules:repo-a"])
+
     def test_similar_items_that_share_a_tag_queue_a_group_job(self) -> None:
         one = self.add("rule", text="Run the formatter before every commit.",
                        requirements=["tool:fmt"])
@@ -395,6 +403,16 @@ class MergeGroupTests(UpkeepCase):
         self.add("skill", name="release-a-package", repos=["repo-b"], origin_repo="repo-b",
                  forked_from=shared.id)
         self.assertEqual(self.groups(), [])
+
+    def test_a_local_copy_never_joins_its_originals_group(self) -> None:
+        original = self.add("skill", name="release-a-package", repos=["repo-a"])
+        copy = self.add("skill", name="release-a-package", repos=["repo-b"],
+                        origin_repo="repo-b", forked_from=original.id)
+        third = self.add("skill", name="release-the-package", repos=["repo-c"],
+                         origin_repo="repo-c")
+        groups = self.groups()
+        self.assertIn(third.id, [i for g in groups for i in g])
+        self.assertFalse([g for g in groups if original.id in g and copy.id in g])
 
     def test_non_claudalyst_items_never_merged(self) -> None:
         for _ in range(2):
@@ -617,6 +635,40 @@ class ProcessMergeTests(MergeCase):
         items.restore(self.conn, gone.id, None)
         (record,) = db.merges_open(self.conn)
         self.assertEqual(upkeep.undo_merge(self.conn, record["id"]), [])
+
+    def test_a_merge_of_a_copy_and_its_original_is_dropped(self) -> None:
+        original = self.add("skill", name="release-a-package", repos=["repo-a", "repo-b"])
+        copy = self.add("skill", name="release-a-package", repos=["repo-b"],
+                        origin_repo="repo-b", forked_from=original.id)
+        items.tombstone(self.conn, self.get(original.id), "repo-b")
+        third = self.add("skill", name="release-the-package", repos=["repo-c"],
+                         origin_repo="repo-c")
+        status = self.get(original.id).status
+        self.merge([self.get(original.id), copy, third], merge_answer(copy.id, [original.id]))
+        self.assertEqual(self.dropped(), ["copy-pair"])
+        self.assertEqual(self.get(original.id).status, status)
+
+    def test_an_edit_undone_by_a_later_merge_blocks_undoing_the_earlier_one(self) -> None:
+        keep, a, b = self.three_rules()
+        first = self.patched_merge(keep.id, a, "before every commit", "before every commit or push")
+        merged = self.get(keep.id).text
+        edited = self.get(keep.id)
+        edited.text = merged.replace("or push", "or pull")
+        items.put(self.conn, edited)
+        second = self.patched_merge(keep.id, b, "or pull", "or push")
+        self.assertEqual(self.get(keep.id).text, merged)
+        def saved() -> Any:
+            row = db.merge_get(self.conn, second)
+            assert row is not None
+            return row["keep_before"]
+
+        before = saved()
+        with self.assertRaises(upkeep.MergeChanged):
+            upkeep.undo_merge(self.conn, first)
+        self.assertEqual((self.get(keep.id).text, self.get(a.id).status), (merged, "archived"))
+        self.assertEqual(saved(), before)
+        upkeep.undo_merge(self.conn, second)
+        self.assertEqual(self.get(keep.id).text, edited.text)
 
     def test_merge_scope_and_requirements(self) -> None:
         a = self.add("skill", name="release-one", repos=["repo-a"], requirements=["t:1", "t:2"])

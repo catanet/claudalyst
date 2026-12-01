@@ -188,15 +188,23 @@ class CheckTests(unittest.TestCase):
             check({"candidates": ["text"], "purpose": None}, SCREEN_SCHEMA)
 
 
+def schema_nodes(schema, path="$"):
+    """Every node of a schema with its path: properties, items, additional properties and
+    each `anyOf` variant."""
+    yield path, schema
+    for name, sub in (schema.get("properties") or {}).items():
+        yield from schema_nodes(sub, path + "." + name)
+    if isinstance(schema.get("items"), dict):
+        yield from schema_nodes(schema["items"], path + "[]")
+    if isinstance(schema.get("additionalProperties"), dict):
+        yield from schema_nodes(schema["additionalProperties"], path + ".*")
+    for index, sub in enumerate(schema.get("anyOf") or []):
+        yield from schema_nodes(sub, "%s|%d" % (path, index))
+
+
 class SchemaConstantTests(unittest.TestCase):
-    def walk(self, schema, path="$"):
-        yield path, schema
-        for name, sub in (schema.get("properties") or {}).items():
-            yield from self.walk(sub, path + "." + name)
-        if isinstance(schema.get("items"), dict):
-            yield from self.walk(schema["items"], path + "[]")
-        if isinstance(schema.get("additionalProperties"), dict):
-            yield from self.walk(schema["additionalProperties"], path + ".*")
+    def walk(self, schema):
+        return schema_nodes(schema)
 
     def types_of(self, schema):
         kind = schema.get("type")
@@ -430,7 +438,7 @@ class WriteAnswerTests(unittest.TestCase):
         over_skips = props["skipped"]["maxItems"] + 1
         bad = [rule_op(text="x" * 10 ** 6), rule_op(requirements=["a"] * 10000),
                skill_op(body="x" * 10 ** 6), skill_op(name="n" * 5000),
-               skill_op(trigger_tests={"should": ["a"] * 10000, "should_not": []})]
+               skill_op(trigger_tests={"should": ["a"] * 10000, "should_not": ["b", "c", "d"]})]
         for op in bad:
             with self.subTest(op=str(op)[:50]):
                 with self.assertRaises(SchemaError):
@@ -661,16 +669,8 @@ class ReplacementAndIdTests(unittest.TestCase):
 
 
 class SchemaShapeTests(unittest.TestCase):
-    def nodes(self, schema, path="$"):
-        yield path, schema
-        for key, sub in (schema.get("properties") or {}).items():
-            yield from self.nodes(sub, path + "." + key)
-        if isinstance(schema.get("items"), dict):
-            yield from self.nodes(schema["items"], path + "[]")
-        if isinstance(schema.get("additionalProperties"), dict):
-            yield from self.nodes(schema["additionalProperties"], path + ".*")
-        for index, sub in enumerate(schema.get("anyOf") or []):
-            yield from self.nodes(sub, "%s|%d" % (path, index))
+    def nodes(self, schema):
+        return schema_nodes(schema)
 
     def test_every_constant_validates(self):
         for name, schema in all_schemas().items():
@@ -680,7 +680,9 @@ class SchemaShapeTests(unittest.TestCase):
     def test_validate_schema_rejects_bad_schemas(self):
         for bad in [{"type": "strng"}, {"type": []}, {"foo": 1}, {"required": ["x"]},
                     {"type": "object", "properties": {"a": {"type": "nope"}}},
-                    {"type": "string", "maxLength": True}, {"anyOf": []}, {"pattern": "("}]:
+                    {"type": "string", "maxLength": True}, {"anyOf": []}, {"pattern": "("},
+                    {"type": "integer", "anyOf": [{"enum": ["x"]}]},
+                    {"anyOf": [{"type": "string", "maxLength": 1}], "maxLength": 1}]:
             with self.subTest(schema=bad):
                 with self.assertRaises(SchemaError):
                     schemas.validate_schema(bad)

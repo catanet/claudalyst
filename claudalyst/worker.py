@@ -13,7 +13,8 @@ counts an attempt and requeues, and after `MAX_RETRIES` retries the job is dropp
 counter that picks the backoff step lives in the job's payload. A usage limit applies to the
 whole account: it ends the loop and sets an account-wide cooldown (a `meta` key) that every
 worker of the account checks before it claims. A transient failure ends the loop too. The
-hourly budget counts distinct jobs, not model calls: a job that is retried keeps one run row.
+hourly budget counts distinct jobs, not model calls: a job that is retried keeps one run row,
+which does not count against its own retry.
 
 After a segment job changes the store, the worker brings the repository's learned skill
 folders up to date (`deliver`) before the job ends, so a skill learned at a compaction is
@@ -29,8 +30,9 @@ after its retries commits the ledger to its end only when the ledger already rea
 that and the run's outcome are recorded before the job's last queue file is removed, and the
 next worker's recovery finishes a drop that was interrupted.
 
-A worker started by hand claims a named account's jobs only when its shell resolves to that
-account; a worker the hook starts inherits the session's environment (`_account_problem`).
+A worker started by hand claims an account's jobs only when its shell resolves to that
+account (a scrubbed shell without the configuration variable resolves to none); a worker the
+hook starts inherits the session's environment (`_account_problem`).
 
 Everything that is logged is a reason code, a job id or a count; no exception text is logged.
 """
@@ -50,7 +52,7 @@ from .config import CHOICES, Config, load_config
 from .identity import Repo
 from .locks import Lock
 from .log import log
-from .paths import StorePaths, ensure_dirs
+from .paths import StorePaths, ensure_dirs, home_from_env
 from .runner import (MAX_RETRY_AFTER, MIN_RETRY_AFTER, CliRunner, ModelRunner, RunnerError,
                      TransientError, UsageLimitError)
 
@@ -113,15 +115,38 @@ def acquire_slot(paths: StorePaths, account: str, max_workers: int,
     return None
 
 
+def _own_run_counted(conn: sqlite3.Connection, job_id: str, account: str,
+                     since: float) -> bool:
+    """True when `db.runs_since(conn, account, since)` counts the job's own run row."""
+    row = conn.execute("SELECT account, started, outcome FROM runs WHERE job_id = ?",
+                       (job_id,)).fetchone()
+    return (row is not None and row["account"] == db.account_value(account)
+            and row["started"] is not None and row["started"] >= since
+            and row["outcome"] != "dropped")
+
+
 def start_run(conn: sqlite3.Connection, job: jobs.Job, account: str, budget: int,
               now: float) -> bool:
     """Record the run unless the account has used its hourly budget; check and record are
-    one transaction, so two workers cannot both take the last place."""
+    one transaction, so two workers cannot both take the last place. A retried job's own run
+    row is not counted against it: the row is reused, so the job keeps its place."""
+    since = now - HOUR_S
     with db.transaction(conn):
-        if db.runs_since(conn, account, now - HOUR_S) >= budget:
+        used = db.runs_since(conn, account, since)
+        if _own_run_counted(conn, job.id, account, since):
+            used -= 1
+        if used >= budget:
             return False
         db.run_started(conn, job.id, account, job.repo_id, now)
     return True
+
+
+def _close_open_run(conn: sqlite3.Connection, job_id: str, now: float) -> None:
+    """Record a run left unfinished (its worker stopped after the job was applied) as done;
+    a run that has its outcome keeps it."""
+    with db.transaction(conn):
+        conn.execute("UPDATE runs SET finished = ?, outcome = 'done', reason = NULL "
+                     "WHERE job_id = ? AND finished IS NULL", (now, job_id))
 
 
 def _retries(job: jobs.Job) -> int:
@@ -163,22 +188,26 @@ def _delay(exc: Exception, retries: int) -> float:
 
 def _commit_dropped(conn: sqlite3.Connection, job: jobs.Job) -> None:
     """Move the ledger to the end of a dropped job's range when it already reaches the start,
-    so later jobs of the session are not held back by a range that will never be processed."""
+    across the skips it reaches too (`db.ledger_reach`), so later jobs of the session are not
+    held back by a range that will never be processed."""
     if not job.session_id or job.end_offset is None:
         return
-    entry = db.ledger_get(conn, job.session_id)
-    if entry.offset >= job.start_offset:
+    if db.ledger_reach(conn, job.session_id) >= job.start_offset:
         db.ledger_commit(conn, job.session_id, job.end_offset, None)
 
 
 def _record_drop(conn: sqlite3.Connection, job: jobs.Job, reason: str, now: float) -> None:
     """The terminal decision for a job about to be dropped, in one transaction and before its
     last queue file is removed: the ledger as `_commit_dropped` moves it, and the run's
-    outcome. Doing it again changes nothing, so a drop interrupted after this is finished by
-    the next worker's recovery (`jobs.reclaim_stale`)."""
+    outcome. A job that never reached `start_run` gets a run row then, started at its
+    creation, so the drop is on record; a dropped run takes no place in the hourly budget
+    (`db.runs_since`). Doing it
+    again changes nothing, so a drop interrupted after this is finished by the next worker's
+    recovery (`jobs.reclaim_stale`)."""
     with db.transaction(conn):
         _commit_dropped(conn, job)
-        db.run_finished(conn, job.id, "dropped", reason, now)
+        db.run_closed(conn, job.id, job.account, job.repo_id, job.created, "dropped", reason,
+                      now)
 
 
 def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: float,
@@ -282,10 +311,11 @@ def _delivery(deps: pipeline.Deps, job: jobs.Job, account: str) -> Callable[[Rep
 
 def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, cfg: Config,
              account: str, c: jobs.Claimed, clock: Callable[[], float]) -> str:
-    """Run one claimed job; returns the outcome. A budget that ran out between the check and
-    the claim puts the job back unchanged and returns "budget"."""
+    """Run one claimed job; returns the outcome. A job the hourly budget has no place for
+    (`start_run`) is put back unchanged and the outcome is "budget"."""
     job = c.job
     if _already_done(conn, job):
+        _close_open_run(conn, job.id, clock())
         if jobs.finish(paths, c):
             outcome = "already-done"
         else:
@@ -325,6 +355,9 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
             upkeep.process_merge(job, deps)
         else:
             pipeline.process_job(job, replace(deps, materialize=_delivery(deps, job, account)))
+        # Recorded before the queue file goes: a worker that stops in between leaves the file
+        # for recovery, which finds the job already done.
+        db.run_finished(conn, job.id, "done", None, clock())
         if jobs.finish(paths, c):
             outcome = "done"
         else:
@@ -333,7 +366,8 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
     except Exception as exc:
         reason = type(exc).__name__
         outcome = handle_failure(paths, c, exc, clock(), conn)
-    db.run_finished(conn, job.id, outcome, reason, clock())
+    if outcome != "done":
+        db.run_finished(conn, job.id, outcome, reason, clock())
     log(paths, "job-finished", job=job.id, outcome=outcome, reason=reason)
     return outcome
 
@@ -360,8 +394,7 @@ def _loop(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, cfg:
         if not slot.refresh():
             return "lock-lost"
         now = clock()
-        if db.runs_since(conn, account, now - HOUR_S) >= cfg.hourly_job_budget:
-            return "budget"
+        # The hourly budget is checked per job (`start_run`), so a retried job keeps its place.
         if _cooling_down(conn, account, now):
             return "usage-limit"
         c = jobs.claim(paths, account, now)
@@ -392,23 +425,26 @@ def _account_problem(env: Mapping[str, str], account: str, home: str) -> Optiona
     account the model runs would bill, or when a named account cannot be bound; None when
     they agree.
 
-    A named account is unbound in a scrubbed environment without the configuration variable,
-    and in a worker started by hand (its environment lacks the `CLAUDALYST_WORKER` mark a
-    spawned worker carries) whose shell resolves to the default account
-    (`accounts.shell_account`). A spawned worker inherits its session's environment as is."""
+    A named account is unbound in a scrubbed environment without the configuration variable.
+    A worker started by hand (its environment lacks the `CLAUDALYST_WORKER` mark a spawned
+    worker carries) is unbound unless its shell resolves to the account
+    (`accounts.shell_account`): a scrubbed shell without the variable cannot tell, not even
+    the default account. A spawned worker inherits its session's environment as is."""
     if account != accounts.DEFAULT and not os.path.isabs(account):
         return "account-invalid"
     if account != accounts.DEFAULT and not env.get("CLAUDE_CONFIG_DIR", ""):
         if not accounts.from_transcript(env):
             return "account-unbound"  # scrubbed and unnamed: the model run could not be bound
-        if env.get("CLAUDALYST_WORKER") != "1":
-            return "account-unbound"  # a hand-run worker's shell is the default account
+    expected = (account if account == accounts.DEFAULT
+                else os.path.normpath(os.path.abspath(account)))
     if env.get("CLAUDE_CONFIG_DIR", ""):
         resolved = accounts.resolve_account(env, None, Path(home))
-        expected = (account if account == accounts.DEFAULT
-                    else os.path.normpath(os.path.abspath(account)))
         if resolved.skip_reason is not None or resolved.key != expected:
             return "account-mismatch"
+    if env.get("CLAUDALYST_WORKER") != "1":
+        shell = accounts.shell_account(env, Path(home))
+        if shell is None or shell.skip_reason is not None or shell.key != expected:
+            return "account-unbound"
     return None
 
 
@@ -442,7 +478,11 @@ def _run_worker(paths: StorePaths, env: Mapping[str, str], account: str,
     try:
         ensure_dirs(paths)
         config = cfg if cfg is not None else load_config(paths.config)
-        home = env.get("HOME") or env.get("USERPROFILE") or str(Path.home())
+        found = home_from_env(env)
+        if found is None:
+            reason = "home-unknown"  # no absolute home folder to resolve the account with
+            return 0
+        home = str(found)
         problem = _account_problem(env, account, home)
         if problem is not None:
             log(paths, "account-mismatch", reason=problem)

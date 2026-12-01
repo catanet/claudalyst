@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from typing import Any, Dict, Iterator, List, Optional, TextIO, Tuple, cast
 from unittest import mock
 
-from claudalyst import cli, db, items, review
+from claudalyst import cli, db, items, paths, review
 from claudalyst.skillfile import UNCONFIRMED_LINE
 from tests.helpers import ROOT, stub_env, temp_env
 
@@ -204,6 +204,7 @@ class ReviewTest(CliCase):
         out = self.run_cli("review")[1]
         for line in listing(out):
             self.assertTrue(line.startswith(("- r-", "## ")), line)
+        self.assertNotIn("## Applies everywhere", listing(out))  # no item applies everywhere
         self.assertEqual(len([ln for ln in listing(out) if ln.startswith("- ")]), 1)
 
 
@@ -661,7 +662,7 @@ class SaveTest(CliCase):
             rc, out = self.save(s, fields)
         lines = out.splitlines()
         self.assertEqual((rc, lines[0]), (0, "saved " + s.id))
-        self.assertEqual(len(lines), 2)  # and a notice that the file repair is pending
+        self.assertIn(s.id, lines[1])  # and a notice that the file repair is pending
         self.assertEqual(self.stored(s.id).version, 2)
         queued = [tuple(r) for r in self.conn.execute("SELECT item_id, kind FROM file_work")]
         self.assertIn((s.id, "mirror"), queued)
@@ -723,7 +724,15 @@ class SaveTest(CliCase):
         item = self.rule()
         fifo = self.env.home / "pipe.json"
         os.mkfifo(str(fifo))
-        self.assertRefusal(self.run_cli("save", item.id, "--file", str(fifo)), 1, "file-not-regular")
+        import threading
+        result = []  # type: List[Tuple[int, str]]
+        thread = threading.Thread(
+            target=lambda: result.append(self.run_cli("save", item.id, "--file", str(fifo))),
+            daemon=True)
+        thread.start()
+        thread.join(30)  # a blocking open fails here instead of hanging the suite
+        self.assertFalse(thread.is_alive())
+        self.assertRefusal(result[0], 1, "file-not-regular")
 
     def test_a_missing_file_or_folder_is_refused(self):
         item = self.rule()
@@ -775,6 +784,16 @@ class RoutingTest(CliCase):
                               input=stdin.encode("utf-8"), stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, env=env, cwd=str(self.env.home), timeout=60)
 
+    def test_a_command_without_an_absolute_home_is_refused(self):
+        env = dict(self.env.env, HOME="rel", USERPROFILE="rel")
+        out = io.StringIO()
+        with mock.patch.object(paths, "_account_home", return_value=None):
+            for argv in (["status"], ["review"], ["purge", "--yes"]):
+                out.seek(0)
+                out.truncate()
+                self.assertEqual(cli.main(argv, env, out), 1)
+                self.assertEqual(out.getvalue(), "claudalyst: home-unknown\n")
+
     def test_commands_go_to_the_command_line(self):
         item = self.rule()
         done = self.run_script("review")
@@ -786,11 +805,21 @@ class RoutingTest(CliCase):
         script = (
             "import io, runpy, sys\n"
             "run = runpy.run_path(sys.argv[1])['run']\n"
-            "for event in ('session-start', 'pre-compact', 'session-end', 'other', ''):\n"
-            "    assert run(['hook', event]) == 0\n"
-            "assert run(['hook']) == 0\n"
+            "import claudalyst.hook as hook\n"
+            "real, reached = hook.main, []\n"
+            "def spy(event, *rest):\n"
+            "    reached.append(event)\n"
+            "    return real(event, *rest)\n"
+            "hook.main = spy\n"
+            "events = ('session-start', 'pre-compact', 'session-end', 'other', '')\n"
+            "for argv in [['hook', e] for e in events] + [['hook']]:\n"
+            "    sys.stdin = io.TextIOWrapper(io.BytesIO(b'{}'))\n"
+            "    sys.stdout = io.TextIOWrapper(io.BytesIO())\n"
+            "    assert run(argv) == 0\n"
+            "assert reached == list(events) + [''], reached\n"
             "banned = ('claudalyst.cli', 'claudalyst.review', 'claudalyst.runner',\n"
-            "          'claudalyst.pipeline', 'claudalyst.worker', 'claudalyst.sync')\n"
+            "          'claudalyst.pipeline', 'claudalyst.worker', 'claudalyst.sync',\n"
+            "          'claudalyst.upkeep')\n"
             "found = [m for m in banned if m in sys.modules]\n"
             "sys.stderr.write(repr(found))\n"
             "sys.exit(1 if found else 0)\n")

@@ -47,7 +47,7 @@ def _read(path: Path) -> Optional[Dict[str, object]]:
             data = json.load(handle)
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: nested past the parser
         return None
     return data if isinstance(data, dict) else None
 
@@ -57,11 +57,11 @@ def initialized(path: Path) -> bool:
 
     An older store recorded the flag in its database's `meta` instead; one found there counts,
     and is carried into the file (`write`) when that can be done at once, so an upgrade does not
-    ask for the settings again. The carry never waits for the lock and never raises (the session
+    ask for the settings again. An unreadable file is never written: the flag is only read. The carry never waits for the lock and never raises (the session
     start reads this): a busy lock or a failed write leaves it to a later call."""
     data = _read(path)
     if data is None:
-        return False
+        return _marked_in_database(path)  # nothing is carried into a file that is unreadable
     if data.get(INITIALIZED) is True:
         return True
     if not _marked_in_database(path):
@@ -104,7 +104,8 @@ def write(path: Path, changes: Mapping[str, str], lock_path: Path,
     every other key, in one atomic write made while holding the lock at `lock_path`, so two
     changes never lose each other.
     A reason code when a change is not allowed, the file is unreadable (it is then left as it
-    is) or the lock stayed busy for `wait_s` seconds (0: tried once)."""
+    is), or the lock stayed busy for `wait_s` seconds (0: tried once) or was taken over before
+    the write (`store-busy`)."""
     for key, value in changes.items():
         code = check(key, value)
         if code is not None:
@@ -121,6 +122,8 @@ def write(path: Path, changes: Mapping[str, str], lock_path: Path,
             return "config-unreadable"
         data.update(changes)
         data[INITIALIZED] = True
+        if not lock.held():  # taken over as stale while this change waited: write nothing
+            return "store-busy"
         atomic_write_text(path, json.dumps(data, indent=2, ensure_ascii=True) + "\n")
     finally:
         lock.release()

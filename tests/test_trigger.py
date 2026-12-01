@@ -56,6 +56,26 @@ class Misser(SmartJudge):
         return answer([shown[i] in SHOULD[1:] for i in range(6)])
 
 
+# Two fixed shown orders (original indexes: should is 0-2, should_not is 3-5) that
+# interleave the two kinds differently.
+INTERLEAVED = ([3, 0, 4, 1, 5, 2], [0, 5, 1, 4, 2, 3])
+
+
+class FixedOrder(random.Random):
+    """A generator whose shuffle applies one fixed permutation."""
+
+    def __new__(cls, order: List[int]):
+        # Before Python 3.11, Random.__new__ seeds from the constructor arguments.
+        return super().__new__(cls)
+
+    def __init__(self, order: List[int]):
+        super().__init__(0)
+        self.order = list(order)
+
+    def shuffle(self, x, *args, **kwargs) -> None:
+        x[:] = [x[i] for i in self.order]
+
+
 class PassRule(unittest.TestCase):
     def test_pass_rule(self):
         base = {i: i < 3 for i in range(6)}
@@ -72,21 +92,23 @@ class PassRule(unittest.TestCase):
 
 
 class TriggerTest(unittest.TestCase):
-    def test_exact_mapping_whatever_the_shuffle(self):
-        for seed in range(30):
+    def test_exact_mapping_under_interleaved_orders(self):
+        for order in INTERLEAVED:
             judge = SmartJudge()
-            result = trigger.trigger_test(make_op(), judge, Config(), rng=random.Random(seed))
-            self.assertIsNone(result)
+            result = trigger.trigger_test(make_op(), judge, Config(), rng=FixedOrder(order))
+            self.assertIsNone(result, order)
             self.assertEqual(len(judge.calls), 1)
 
-    def test_shuffle_actually_varies(self):
-        orders = set()
-        for seed in range(30):
+    def test_the_rng_sets_the_shown_order(self):
+        originals = SHOULD + SHOULD_NOT
+        shown_orders = []
+        for order in INTERLEAVED:
             judge = SmartJudge()
-            trigger.trigger_test(make_op(), judge, Config(), rng=random.Random(seed))
+            trigger.trigger_test(make_op(), judge, Config(), rng=FixedOrder(order))
             shown = requests_in(judge.calls[0])
-            orders.add(tuple(shown[i] for i in range(6)))
-        self.assertGreater(len(orders), 1)
+            shown_orders.append([shown[i] for i in range(6)])
+            self.assertEqual(shown_orders[-1], [originals[i] for i in order])
+        self.assertNotEqual(shown_orders[0], shown_orders[1])
 
     def test_default_order_is_deterministic(self):
         prompts = []
@@ -157,6 +179,7 @@ class TriggerTest(unittest.TestCase):
         marker = "free-text-marker"
         case = {"judgments": [{"index": i, "loads": False, "why": marker} for i in range(6)]}
         result = trigger.trigger_test(make_op(), ScriptedRunner([case]), Config())
+        self.assertEqual(result, "bad-answer")
         self.assertNotIn(marker, str(result))
 
     def test_wrong_request_counts_fail_without_a_call(self):

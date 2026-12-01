@@ -27,7 +27,7 @@ import unicodedata
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Set, Tuple
+from typing import Dict, Iterable, List, Match, Optional, Pattern, Set, Tuple
 
 from .safedir import Dir, Unsafe, walk
 
@@ -200,6 +200,7 @@ class _Collected:
         self.root = root
         self.tags = set()  # type: Set[str]
         self.deps = set()  # type: Set[str]
+        # Each fingerprinted file's path, to the sha256 digest of its bytes.
         self.hashed = {}  # type: Dict[str, bytes]
         self.entries_left = MAX_LIST_ENTRIES
         self.partial = False
@@ -232,10 +233,15 @@ class _Collected:
         return data
 
     def read(self, rel: str) -> Optional[bytes]:
-        """Like peek, for a manifest: its bytes are remembered for the fingerprint."""
+        """Like peek, for a manifest: the digest of its bytes is remembered for the
+        fingerprint. A file read again whose bytes changed meanwhile marks the scan partial,
+        since what was parsed from the first read may not match the bytes fingerprinted."""
         data = self.peek(rel)
         if data is not None:
-            self.hashed[rel] = data
+            digest = hashlib.sha256(data).digest()
+            if self.hashed.get(rel, digest) != digest:
+                self.partial = True
+            self.hashed[rel] = digest
         return data
 
     def lockfile(self, rel: str) -> bool:
@@ -245,7 +251,7 @@ class _Collected:
         found = any(n == name and not d for n, d in self.entries(folder)) and (
             _fetch(self.root, rel, cap=0, strict=False)[1] == READ)
         if found:
-            self.hashed[rel] = b""
+            self.hashed[rel] = hashlib.sha256(b"").digest()
         return found
 
     def entries(self, rel_dir: str) -> List[Tuple[str, bool]]:
@@ -377,18 +383,44 @@ def _strings(value: str) -> List[str]:
     return _QUOTED.findall(value)
 
 
-def _yaml_packages(text: str) -> List[str]:
-    """Entries under a top-level `packages:` key (block list or inline list)."""
+def _flow_list(value: str) -> Optional[List[str]]:
+    """The entries of a one-line YAML flow list (`[a, 'b']`), quoted or plain; None when the
+    brackets do not close on the line."""
+    if not value.endswith("]") or _depth_delta(value) != 0:
+        return None
+    inner = value[1:-1]
+    found, start = [], 0
+    for index, char in itertools.chain(_scan_quotes(inner), [(len(inner), ",")]):
+        if char == ",":
+            entry = inner[start:index].strip()
+            if len(entry) > 1 and entry[0] == entry[-1] and entry[0] in "\"'":
+                entry = entry[1:-1]
+            if entry:
+                found.append(entry)
+            start = index + 1
+    return found
+
+
+def _yaml_packages(text: str) -> Tuple[List[str], bool]:
+    """(entries under a top-level `packages:` key, whether some could not be read). The key
+    holds a block list or a one-line inline list; an inline list spanning lines is not read
+    and marks the result incomplete."""
     found = []  # type: List[str]
     inside = False
+    cut = False
     for raw in text.splitlines():
         line = _strip_comment(raw).rstrip()
         if not line.strip():
             continue
         if not line.startswith((" ", "\t", "-")):
             inside = line.startswith("packages:")
-            if inside:
-                found.extend(_strings(line.partition(":")[2]))
+            value = line.partition(":")[2].strip() if inside else ""
+            if value.startswith("["):
+                entries = _flow_list(value)
+                if entries is None:
+                    cut = True
+                else:
+                    found.extend(entries)
             continue
         if inside:
             stripped = line.strip()
@@ -396,7 +428,7 @@ def _yaml_packages(text: str) -> List[str]:
                 item = stripped[1:].strip().strip("\"'")
                 if item:
                     found.append(item)
-    return found
+    return found, cut
 
 
 # ---- workspaces -----------------------------------------------------------
@@ -426,16 +458,17 @@ _MANIFESTS = frozenset((
 
 
 def _descend(out: _Collected, start: List[str]) -> List[str]:
-    """`start` and the folders below it, at most MAX_GLOB_DEPTH deep; deeper folders mark
-    the scan partial."""
+    """`start` and the folders below it, at most MAX_GLOB_DEPTH deep, each once; deeper
+    folders mark the scan partial."""
     found = list(start)
     frontier = start
     for _ in range(MAX_GLOB_DEPTH):
-        frontier = [_join(rel, name) for rel in frontier for name in out.subdirs(rel)]
+        frontier = list(dict.fromkeys(
+            _join(rel, name) for rel in frontier for name in out.subdirs(rel)))
         found.extend(frontier)
     if any(out.subdirs(rel) for rel in frontier):
         out.partial = True
-    return found
+    return list(dict.fromkeys(found))
 
 
 def _match(out: _Collected, pattern: str) -> List[str]:
@@ -453,7 +486,8 @@ def _match(out: _Collected, pattern: str) -> List[str]:
                        if fnmatch.fnmatchcase(name, part)]
         else:
             current = [_join(rel, part) for rel in current]
-    found = [rel for rel in dict.fromkeys(current) if rel and _is_dir(out.root, rel)]
+        current = list(dict.fromkeys(current))  # one entry per folder, whatever the path to it
+    found = [rel for rel in current if rel and _is_dir(out.root, rel)]
     if "**" in parts:
         found = [rel for rel in found if _MANIFESTS & set(out.listdir(rel))]
     return found
@@ -482,9 +516,12 @@ def _expand(pattern: object) -> Optional[List[object]]:
 
 
 def _resolve(out: _Collected, patterns: Iterable[object]) -> Dict[str, str]:
-    """Workspace folders by relative path; a `!` entry removes earlier matches."""
+    """Workspace folders by relative path; a `!` entry removes earlier matches. At most
+    MAX_PATTERNS entries of each sign are kept, so exclusions listed after a full set of
+    members still apply."""
     seen = set()  # type: Set[Tuple[bool, str]]
     ordered = []  # type: List[Tuple[bool, str]]
+    kept = {False: 0, True: 0}
     for entry in patterns:
         alternatives = _expand(entry)
         if alternatives is None:
@@ -494,9 +531,10 @@ def _resolve(out: _Collected, patterns: Iterable[object]) -> Dict[str, str]:
             norm = _normalize(pattern)
             if norm is None or norm in seen:
                 continue
-            if len(ordered) >= MAX_PATTERNS:
+            if kept[norm[0]] >= MAX_PATTERNS:
                 out.partial = True
-                break
+                continue
+            kept[norm[0]] += 1
             seen.add(norm)
             ordered.append(norm)
     chosen = {}  # type: Dict[str, str]
@@ -510,9 +548,8 @@ def _resolve(out: _Collected, patterns: Iterable[object]) -> Dict[str, str]:
 
 
 def _workspace_dirs(out: _Collected) -> List[str]:
-    root = out.root
     found = {}  # type: Dict[str, str]
-    pkg = _json(_read(root, "package.json"))
+    pkg = _json(out.read("package.json"))
     ws = pkg.get("workspaces") if pkg is not None else None
     if isinstance(ws, dict):
         ws = ws.get("packages")
@@ -520,8 +557,10 @@ def _workspace_dirs(out: _Collected) -> List[str]:
         found.update(_resolve(out, ws))
     text = _text(out.peek("pnpm-workspace.yaml"))
     if text is not None:
-        found.update(_resolve(out, _yaml_packages(text)))
-    text = _text(_read(root, "Cargo.toml"))
+        packages, cut = _yaml_packages(text)
+        out.partial = out.partial or cut
+        found.update(_resolve(out, packages))
+    text = _text(out.read("Cargo.toml"))
     if text is not None:
         workspace = out.toml("Cargo.toml", text).get("workspace", {})
         members = _strings(workspace.get("members", ""))
@@ -597,17 +636,50 @@ def _balanced_end(text: str, start: int) -> int:
     return size
 
 
+def _in_strings(text: str) -> bytearray:
+    """For each index of the text, 1 when it lies inside a string literal (its quotes
+    included), using the quote rules of `_balanced_end`."""
+    inside = bytearray(len(text))
+    quote = ""
+    index, size = 0, len(text)
+    while index < size:
+        char = text[index]
+        if quote:
+            inside[index] = 1
+            if char == "\\" and index + 1 < size:
+                index += 1
+                inside[index] = 1
+            elif char == quote:
+                quote = ""
+        elif char in "\"'`":
+            quote = char
+            inside[index] = 1
+        index += 1
+    return inside
+
+
+def _first_in_code(pattern: Pattern[str], text: str, inside: bytearray, start: int = 0,
+                   end: Optional[int] = None) -> Optional[Match[str]]:
+    """The first match of the pattern in text[start:end] that starts outside a string."""
+    for match in pattern.finditer(text, start, len(text) if end is None else end):
+        if not inside[match.start()]:
+            return match
+    return None
+
+
 def _hardhat_solc(text: str, out: _Collected) -> None:
-    """The version from a `solidity` setting only: a string, or `version:` in its block."""
+    """The version from a `solidity` setting only: a string, or `version:` in its block. A
+    setting written inside a string literal is not one."""
     text = _strip_js_comments(text)
-    match = _SOLIDITY_STRING.search(text)
+    inside = _in_strings(text)
+    match = _first_in_code(_SOLIDITY_STRING, text, inside)
     if match:
         _solc_tag(out, match.group(1), match.group(2))
         return
-    block = _SOLIDITY_BLOCK.search(text)
+    block = _first_in_code(_SOLIDITY_BLOCK, text, inside)
     if block:
         start = block.end() - 1
-        found = _BLOCK_VERSION.search(text[start:_balanced_end(text, start)])
+        found = _first_in_code(_BLOCK_VERSION, text, inside, start, _balanced_end(text, start))
         if found:
             _solc_tag(out, found.group(1), found.group(2))
 
@@ -830,7 +902,7 @@ def scan(root: Path) -> Profile:
     digest = hashlib.sha256()
     for rel in sorted(out.hashed):
         digest.update(os.fsencode(rel) + b"\0")
-        digest.update(hashlib.sha256(out.hashed[rel]).digest())
+        digest.update(out.hashed[rel])
     return Profile(tags=ordered, fingerprint=digest.hexdigest(), partial=out.partial)
 
 
@@ -853,6 +925,22 @@ def _readme(root: Path, limit: int = MAX_README_BYTES) -> Optional[bytes]:
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
 
 
+def _opening_text(data: bytes, limit: int) -> Optional[str]:
+    """The first `limit` characters of README bytes `data`, or None.
+
+    Control characters other than newline and tab are removed; bytes that look
+    binary give None.
+    """
+    if limit <= 0:
+        return None
+    if data[:1024].decode("utf-8", errors="replace").count("�") > 3:
+        return None
+    text = data.decode("utf-8", errors="replace").replace("\u2028", "\n").replace("\u2029", "\n")
+    text = _CONTROL.sub("", text)
+    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf").strip()
+    return text[:limit] or None
+
+
 def readme_opening(root: Path, limit: int) -> Optional[str]:
     """The first `limit` characters of the README, or None when there is none.
 
@@ -860,14 +948,7 @@ def readme_opening(root: Path, limit: int) -> Optional[str]:
     binary gives None.
     """
     data = _readme(root)
-    if data is None or limit <= 0:
-        return None
-    if data[:1024].decode("utf-8", errors="replace").count("�") > 3:
-        return None
-    text = data.decode("utf-8", errors="replace").replace("\u2028", "\n").replace("\u2029", "\n")
-    text = _CONTROL.sub("", text)
-    text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf").strip()
-    return text[:limit] if text else None
+    return None if data is None else _opening_text(data, limit)
 
 
 def readme_hash(root: Path) -> Optional[str]:
@@ -875,8 +956,22 @@ def readme_hash(root: Path) -> Optional[str]:
     return hashlib.sha256(data).hexdigest() if data is not None else None
 
 
+def readme_state(root: Path, limit: int) -> Tuple[Optional[str], Optional[str]]:
+    """(the README's hash, its opening as readme_opening gives it), both from one read.
+
+    (None, None) when there is no README.
+    """
+    data = _readme(root)
+    if data is None:
+        return None, None
+    return hashlib.sha256(data).hexdigest(), _opening_text(data, limit)
+
+
 def environment_tag(platform: object) -> str:
-    """The `os:` tag for a platform name; anything unrecognized gives `os:unknown`."""
+    """The `os:` tag for a platform name. `linux`, `wsl`, `darwin` and `win32` map to
+    `os:linux`, `os:wsl`, `os:macos` and `os:windows`; any other text that, with ASCII
+    letters lowercased, is a valid tag value gives `os:<that name>`; anything else (not
+    text, or not a valid value) gives `os:unknown`."""
     known = {"linux": "os:linux", "wsl": "os:wsl", "darwin": "os:macos",
              "win32": "os:windows"}
     if isinstance(platform, str):

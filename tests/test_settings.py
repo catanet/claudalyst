@@ -165,14 +165,45 @@ class ConfigSetTest(SettingsCase):
             with self.subTest(argv=argv):
                 self.assertEqual(self.run_cli(*argv)[0], 2)
 
+    def test_a_lock_taken_over_during_the_change_leaves_the_file_alone(self):
+        self.config.write_text(json.dumps({"git_exclude": "off"}), encoding="utf-8")
+        before = self.config.read_bytes()
+        lock_path = self.env.paths.locks / settings.LOCK_NAME
+        real = settings._read
+
+        def read_then_lose_the_lock(path):
+            data = real(path)
+            lock_path.write_text(json.dumps({"host": "elsewhere", "pid": 1, "time": 1e12,
+                                             "token": "another"}), encoding="utf-8")
+            return data
+
+        with mock.patch.object(settings, "_read", read_then_lose_the_lock):
+            self.assertEqual(settings.write(self.config, {"git_exclude": "on"}, lock_path),
+                             "store-busy")
+        self.assertEqual(self.config.read_bytes(), before)
+
+    def test_an_unreadable_file_keeps_an_initialized_flag_from_the_database(self):
+        conn = self.env.conn()
+        self.addCleanup(conn.close)
+        db.meta_set(conn, INITIALIZED, "1")
+        self.config.write_text("{not json", encoding="utf-8")
+        self.assertTrue(self.initialized())
+        self.assertEqual(self.config.read_text(encoding="utf-8"), "{not json")
+
     def test_an_unreadable_file_is_refused_and_left_as_it_is(self):
-        for text in ("{not json", "[1, 2]"):
-            with self.subTest(text=text):
+        lock_path = self.env.paths.locks / settings.LOCK_NAME
+        for text in ("{not json", "[1, 2]", "[" * 100000):  # the last nests past the parser
+            with self.subTest(text=text[:10]):
                 self.config.write_text(text, encoding="utf-8")
                 self.assertEqual(self.run_cli("config", "set", "shared_edits", "global"),
                                  (1, "claudalyst: config-unreadable\n"))
+                self.assertEqual(settings.write(self.config, {"shared_edits": "global"},
+                                                lock_path), "config-unreadable")
                 self.assertEqual(self.config.read_text(encoding="utf-8"), text)
-        self.assertFalse(self.initialized())
+                self.assertFalse(self.initialized())
+                lock = Lock(lock_path, settings.LOCK_STALE_S)
+                self.assertTrue(lock.acquire())  # the refused change let the lock go
+                lock.release()
 
 
 class InitTest(SettingsCase):

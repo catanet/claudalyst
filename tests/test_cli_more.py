@@ -12,8 +12,8 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
-from claudalyst import cli, db, deliver, items, jobs, lifetime, pipeline, sync, upkeep_due
-from claudalyst.accounts import resolve_account
+from claudalyst import cli, db, deliver, hook, items, jobs, lifetime, pipeline, sync, upkeep_due
+from claudalyst.accounts import Account, resolve_account
 from claudalyst.condense import condense
 from claudalyst.config import CHOICES, Config, Limits
 from claudalyst.identity import Repo, resolve_repo
@@ -208,9 +208,16 @@ class CaptureTest(MoreCase):
 
     def test_capture_usage_errors_are_2(self):
         for argv in (["capture", "--hint"], ["capture", "extra"], ["capture", "--bogus"],
-                     ["capture", "--hint", "a", "--hint", "b"]):
+                     ["capture", "--hint", "a", "--hint", "b"], ["capture", "--hint", "--session"],
+                     ["capture", "--hint", "--hint"]):
             with self.subTest(argv=argv):
                 self.assertEqual(self.run_cli(*argv)[0], 2)
+
+    def test_a_valued_option_takes_a_value_that_only_looks_like_an_option(self):
+        self.assertEqual(cli._parse(["--hint", "-x", "--yes"], ("--hint",), ("--yes",)),
+                         ([], {"--hint": "-x", "--yes": True}))
+        with self.assertRaises(cli._Usage):
+            cli._parse(["--hint", "--yes"], ("--hint",), ("--yes",))
 
 
 class OtherRootAccountTest(MoreCase):
@@ -468,6 +475,117 @@ class PauseTest(MoreCase):
             self.assertIsNone(db.meta_get(conn, cli.PAUSED_AT + repo_id))
         self.assertEqual(self.run_cli("backfill")[0], 0)
         self.assertEqual([j["session_id"] for j in self.pending()], [old.session_id])
+
+    def test_a_transcript_resume_cannot_read_ends_the_pause_at_its_next_measurement(self):
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        self.run_cli("pause")
+        before = self.enqueued_offset(builder.session_id)
+        with open(str(path), "ab") as handle:  # written during the pause
+            handle.write(b'{"type": "summary"}\n')
+        with mock.patch.object(cli, "complete_size", side_effect=PermissionError()):
+            self.assertEqual(self.run_cli("resume")[0], 0)
+        self.assertEqual(self.enqueued_offset(builder.session_id), before)
+        self.assertEqual(self.run_cli("capture"), (1, "claudalyst: paused-period\n"))
+        self.assertEqual(self.enqueued_offset(builder.session_id), complete_size(path))
+        resumed = complete_size(path)
+        with open(str(path), "ab") as handle:  # written after the resume
+            handle.write(b'{"type": "summary"}\n')
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual(sorted((j["start_offset"], j["end_offset"]) for j in self.pending()),
+                         [(0, before), (resumed, complete_size(path))])
+
+    def mark(self, session_id: str) -> Optional[str]:
+        with closing(self.te.conn()) as conn:
+            return db.meta_get(conn, hook.UNMEASURED + session_id)
+
+    def test_a_missing_transcript_at_resume_leaves_no_mark(self):
+        repo, repo_id = self.repo()
+        self.cwd = str(repo)
+        for error in (FileNotFoundError, NotADirectoryError):
+            with self.subTest(error=error.__name__):
+                builder, path = self.known_session(repo, repo_id)
+                self.run_cli("pause")
+                with mock.patch.object(cli, "complete_size", side_effect=error()):
+                    self.assertEqual(self.run_cli("resume")[0], 0)
+                self.assertIsNone(self.mark(builder.session_id))
+                with open(str(path), "ab") as handle:
+                    handle.write(b'{"type": "summary"}\n')
+                self.assertEqual(self.run_cli("capture")[0], 0)
+
+    def test_a_resume_that_measures_the_transcript_ends_an_earlier_mark(self):
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        self.run_cli("pause")
+        with closing(self.te.conn()) as conn:  # left by an earlier resume
+            db.meta_set(conn, hook.UNMEASURED + builder.session_id, "1")
+        self.assertEqual(self.run_cli("resume")[0], 0)
+        self.assertIsNone(self.mark(builder.session_id))
+        self.assertEqual(self.enqueued_offset(builder.session_id), complete_size(path))
+
+    def test_a_session_older_than_the_pause_is_never_marked(self):
+        repo, repo_id = self.repo()
+        now = time.time()
+        old = fresh_session(str(repo))
+        old_path = self.transcript(old, age_days=3)
+        with closing(self.te.conn()) as conn:
+            db.repo_insert_if_absent(conn, db.RepoRow(id=repo_id, kind="remote", identity="i",
+                                                      root=str(repo), common_dir=None))
+            db.session_seen(conn, old.session_id, str(old_path), repo_id, "default",
+                            now - 3 * DAY)
+            db.set_paused(conn, repo_id, True)
+            db.meta_set(conn, cli.PAUSED_AT + repo_id, repr(now - 60.0))
+        self.cwd = str(repo)
+        real = os.stat
+
+        def denied(where: Any, *args: Any, **kw: Any) -> Any:
+            if str(where) == str(old_path):
+                raise PermissionError()
+            return real(where, *args, **kw)
+
+        with mock.patch.object(cli.os, "stat", denied):
+            self.assertEqual(self.run_cli("resume")[0], 0)
+        self.assertIsNone(self.mark(old.session_id))
+        self.assertEqual(self.enqueued_offset(old.session_id), 0)  # kept for `backfill`
+
+    def test_a_marked_session_ends_its_pause_at_a_size_measured_after_the_resume(self):
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        self.run_cli("pause")
+        real = hook._size_of
+        resumed = []  # type: List[int]
+
+        def measured_then_resumed(where: str) -> Optional[int]:
+            size = real(where)
+            if not resumed:  # the session writes more, then a resume cannot measure it
+                resumed.append(1)
+                with open(str(path), "ab") as handle:
+                    handle.write(b'{"type": "summary"}\n')
+                with mock.patch.object(cli, "complete_size", side_effect=PermissionError()):
+                    self.assertEqual(self.run_cli("resume")[0], 0)
+            return size
+
+        hctx = cli._hook_context(cli._Context(self.te.env))
+        with closing(self.te.conn()) as conn, \
+                mock.patch.object(hook, "_size_of", measured_then_resumed):
+            self.assertEqual(hook.enqueue_segment(
+                hctx, conn, "pre-compact", Account("default", None, None),
+                resolve_repo(str(repo)), str(repo), builder.session_id, str(path), "paused"),
+                (None, "paused-period"))
+        self.assertEqual(self.enqueued_offset(builder.session_id), complete_size(path))
+
+    def test_a_marked_session_whose_transcript_is_gone_loses_its_mark_at_capture(self):
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        with closing(self.te.conn()) as conn:
+            db.meta_set(conn, hook.UNMEASURED + builder.session_id, "1")
+        path.unlink()
+        self.cwd = str(repo)
+        self.assertEqual(self.run_cli("capture"), (1, "claudalyst: transcript-unreadable\n"))
+        self.assertIsNone(self.mark(builder.session_id))
 
     def test_resume_of_a_repository_that_is_not_paused_skips_nothing(self):
         repo, repo_id = self.repo()
@@ -774,6 +892,22 @@ class PurgeTest(MoreCase):
         self.assertEqual(self.run_cli("purge", "--yes")[0], 0)
         self.assertEqual(extra.read_text(encoding="utf-8"), "mine")
 
+    def test_a_changed_skill_md_is_kept_and_named_by_purge(self):
+        repo, repo_id = self.repo()
+        with closing(self.te.conn()) as conn:
+            db.repo_insert_if_absent(conn, db.RepoRow(
+                id=repo_id, kind="remote", identity="example.test/org/proj", root=str(repo),
+                common_dir=str(repo / ".git")))
+        skill = self.learned(repo, repo_id, "learned-ours", "s-000000000001", "s-000000000001")
+        with open(str(skill / "SKILL.md"), "a", encoding="utf-8") as handle:
+            handle.write("A line of my own.\n")
+        changed = (skill / "SKILL.md").read_text(encoding="utf-8")
+        rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0)
+        self.assertEqual((skill / "SKILL.md").read_text(encoding="utf-8"), changed)
+        self.assertFalse(self.te.paths.db.exists())
+        self.assertTrue([ln for ln in out.splitlines() if ln != "purged" and "learned-ours" in ln])
+
     def test_a_folder_that_is_not_a_store_is_never_touched(self):
         root = self.te.home / "mine"
         for name in ("logs", "skills", "archive"):
@@ -822,7 +956,7 @@ class PurgeTest(MoreCase):
 
         def during(ctx, conn, repo_id, root):
             seen.append((self.te.paths.purging.exists(), self.run_cli("pause")))
-            return True
+            return True, []
 
         row = [("repo", "/nowhere")]
         with mock.patch.object(cli, "checkouts", return_value=row), \
@@ -1049,6 +1183,44 @@ class StoreLifetimeTest(MoreCase):
             release()
         self.assertEqual(self.run_cli("review")[0], 0)
 
+    def test_a_purge_that_finds_a_shared_holder_before_removal_keeps_the_store(self):
+        real = cli._take_store_locks
+        folder = lifetime.lock_dir(self.te.paths)
+        planted = folder / "shared-planted.lock"
+
+        def taken_then_joined(ctx: Any) -> Any:
+            held = real(ctx)  # an operation joins while the purge works
+            planted.write_text(json.dumps({"host": socket.gethostname(), "pid": os.getppid(),
+                                           "time": time.time(), "token": "t"}),
+                               encoding="utf-8")
+            return held
+
+        with mock.patch.object(cli, "_take_store_locks", taken_then_joined):
+            self.assertEqual(self.run_cli("purge", "--yes"), (1, "claudalyst: store-busy\n"))
+        self.assertTrue(self.te.paths.marker.exists())
+        self.assertTrue(self.te.paths.db.exists())
+        planted.unlink()
+        self.assertEqual(self.run_cli("purge", "--yes")[0], 0)
+        self.assertFalse(self.te.paths.root.exists())
+
+    def test_a_purge_that_lost_its_hold_stops_before_the_next_checkout(self):
+        purged = []  # type: List[str]
+        exclusive = lifetime.lock_dir(self.te.paths) / "exclusive.lock"
+
+        def taken_over(ctx: Any, conn: Any, repo_id: str, root: str) -> Tuple[bool, list]:
+            purged.append(repo_id)
+            if repo_id == "r1":
+                exclusive.unlink()  # another purge took the hold over and let it go
+            return True, []
+
+        with mock.patch.object(cli, "checkouts", return_value=[("r1", "/x/1"), ("r2", "/x/2")]), \
+                mock.patch.object(cli, "_purge_checkout", taken_over):
+            self.assertEqual(self.run_cli("purge", "--yes"), (1, "claudalyst: store-busy\n"))
+        self.assertEqual(purged, ["r1"])
+        self.assertTrue(self.te.paths.marker.exists() and self.te.paths.db.exists())
+        self.assertEqual(self.run_cli("purge", "--yes")[0], 0)
+        self.assertFalse(self.te.paths.root.exists())
+
     def test_a_command_on_a_machine_without_a_store_creates_nothing_beside_it(self):
         gone = self.te.home / "no-store"
         self.te.env["CLAUDALYST_HOME"] = str(gone)
@@ -1130,14 +1302,15 @@ class LearnSkillTest(unittest.TestCase):
 
     def test_learn_skill_lists_every_command_the_cli_has(self):
         body = (ROOT / "skills" / "learn" / "SKILL.md").read_text(encoding="utf-8")
-        for command in ("review", "confirm", "remove", "forget", "restore", "proposal", "accept",
-                        "reject", "edit", "save", "capture", "status", "pause", "resume",
-                        "backfill", "config set"):
-            self.assertIn("`%s" % command, body)
         bullets = [line for line in body.splitlines() if line.startswith("- `")]
         self.assertFalse([b for b in bullets if b.startswith("- `purge")])  # never offered
         sections = dict(re.findall(r"(?ms)^## (.+?)\n(.*?)(?=^## |\Z)", body))
         steps, pitfalls = sections["Steps"], sections["Pitfalls"]
+        # The command a step bullet names: at its start, or after "or", "and", "then" or ";".
+        named = {word for line in steps.splitlines() if line.startswith("- `")
+                 for word in re.findall(r"(?:^- |\bor |\band |\bthen |; )`([a-z]+)[ `]", line)}
+        not_offered = {"worker", "upkeep", "init", "purge"}  # run by the plugin or by hand
+        self.assertEqual(named, set(cli.COMMANDS) - not_offered)
         self.assertNotIn("purge", steps)  # offered nowhere in the steps
         self.assertRegex(pitfalls, r"(?m)^- .*`purge`")  # a standing prohibition bullet
         self.assertIn("stop", steps.lower())  # the missing-base-directory rule
@@ -1150,9 +1323,11 @@ class LearnSkillTest(unittest.TestCase):
                 self.assertIn("`%s`" % choice, line)
 
     def test_no_machine_path_in_the_public_text(self):
-        home = str(Path.home())
+        # An absolute home, temporary or drive path; a URL or relative path never matches.
+        machine = re.compile(r"(?<![\w./:-])"
+                             r"(?:/(?:home|Users|root|mnt|tmp|var)/|[A-Za-z]:[\\/])")
         for name in ("README.md", "skills/learn/SKILL.md"):
-            self.assertNotIn(home, (ROOT / name).read_text(encoding="utf-8"))
+            self.assertIsNone(machine.search((ROOT / name).read_text(encoding="utf-8")), name)
 
 
 if __name__ == "__main__":

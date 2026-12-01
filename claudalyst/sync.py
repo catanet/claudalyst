@@ -510,10 +510,16 @@ def _update(fdir: Dir, rows: Rows, owned: Row, new: Row, wanted: Dict[str, bytes
 
     A dropped file that stands where a wanted file needs a folder is removed first, once the
     `pending` row is committed, and only while it still has its recorded content; a run
-    interrupted after that removal finds the folder free (settle unlists the file).
+    interrupted after that removal finds the folder free (settle unlists the file). The same
+    holds the other way: a folder standing where a wanted file goes is cleared first when it
+    holds only dropped files with their recorded content (`_under_the_way`), and an empty one
+    left by an interrupted run is removed; a folder holding anything else is the user's and the
+    skill is reported `foreign-file`.
     """
     stale = sorted(set(owned.files) - set(wanted))
     in_the_way = _in_the_way(fdir, owned, stale, wanted)
+    under = _under_the_way(fdir, owned, stale, wanted)
+    clear = []  # type: List[str]
     todo = []  # type: List[str]
     for rel in wanted:
         parts, leaf = split(rel)
@@ -525,6 +531,12 @@ def _update(fdir: Dir, rows: Rows, owned: Row, new: Row, wanted: Dict[str, bytes
             st = None if parent is None else parent.stat(leaf)
             if parent is None or st is None:
                 todo.append(rel)
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                if _tree(fdir, rel)[0] - under:
+                    raise _Skip(FOREIGN_FILE)  # it holds what this code did not write
+                clear.append(rel)
+                todo.append(rel)  # written once the folder in the way is gone
                 continue
             if not stat.S_ISREG(st.st_mode):
                 raise Unsafe("%s is not a plain file" % rel, rel)
@@ -548,16 +560,18 @@ def _update(fdir: Dir, rows: Rows, owned: Row, new: Row, wanted: Dict[str, bytes
         temps[rel] = ".%s.%s.tmp" % (leaf, uuid.uuid4().hex)
         scratch.append("/".join([new.folder] + parts + [temps[rel]]))
     rows.put(new._replace(state=PENDING, scratch=tuple(scratch)))
-    for rel in sorted(in_the_way):
+    for rel in sorted(in_the_way) + sorted(under):
         if not unlink_if(fdir, rel, owned.files[rel]):
             raise Unsafe("%s changed" % rel, rel)
+    for rel in clear:
+        _remove_empty_tree(fdir, rel)
     for rel in sorted(todo):
         if rel != SKILL_FILE:
             parts, leaf = split(rel)
             with ExitStack() as stack:
                 walk_create(fdir, parts, stack).write(leaf, wanted[rel], temps[rel])
-    kept = [rel for rel in stale
-            if rel not in in_the_way and not unlink_if(fdir, rel, owned.files[rel])]
+    kept = [rel for rel in stale if rel not in in_the_way and rel not in under
+            and not unlink_if(fdir, rel, owned.files[rel])]
     prune_dirs(fdir, stale)
     if kept:
         report.add(new.folder, FOREIGN_FILE)
@@ -580,6 +594,66 @@ def _in_the_way(fdir: Dir, owned: Row, stale: List[str], wanted: Dict[str, bytes
         elif current is not None:
             raise _Skip(FOREIGN_FILE)
     return found
+
+
+def _under_the_way(fdir: Dir, owned: Row, stale: List[str], wanted: Dict[str, bytes]
+                   ) -> Set[str]:
+    """The dropped files inside a folder at a name a wanted file needs, when they still have
+    their recorded content and the folder holds nothing else; _Skip `foreign-file` when one
+    was changed or the folder holds a file the row does not list (it is the user's)."""
+    found = set()  # type: Set[str]
+    for rel in wanted:
+        below = {other for other in stale if other.startswith(rel + "/")}
+        if not below:
+            continue
+        present = _tree(fdir, rel)[0]
+        if present - below or any(digest_rel(fdir, other) != owned.files[other]
+                                  for other in below & present):
+            raise _Skip(FOREIGN_FILE)
+        found |= below
+    return found
+
+
+def _tree(fdir: Dir, rel: str) -> Tuple[Set[str], List[str]]:
+    """(every entry that is not a folder, every folder) below fdir/rel, links never followed,
+    as paths relative to fdir; nothing when rel is not a folder."""
+    files = set()  # type: Set[str]
+    folders = []  # type: List[str]
+    parts, leaf = split(rel)
+    with ExitStack() as stack:
+        parent = walk(fdir, parts, stack, False)
+        st = None if parent is None else parent.stat(leaf)
+        if parent is None or st is None or not stat.S_ISDIR(st.st_mode):
+            return files, folders
+        top = parent.child(leaf)
+        if top is None:
+            return files, folders
+        pending = [(stack.enter_context(top), rel)]
+        while pending:
+            folder, where = pending.pop()
+            for name in sorted(folder.listdir()):
+                path = where + "/" + name
+                found = folder.stat(name)
+                if found is not None and stat.S_ISDIR(found.st_mode):
+                    inner = folder.child(name)
+                    if inner is not None:
+                        folders.append(path)
+                        pending.append((stack.enter_context(inner), path))
+                else:
+                    files.add(path)
+    return files, folders
+
+
+def _remove_empty_tree(fdir: Dir, rel: str) -> None:
+    """Remove the folder fdir/rel and the folders inside it, deepest first, once they hold no
+    file; OSError when one is not empty (something was put there meanwhile)."""
+    for path in sorted(_tree(fdir, rel)[1], key=lambda p: -p.count("/")) + [rel]:
+        parts, leaf = split(path)
+        with ExitStack() as stack:
+            parent = walk(fdir, parts, stack, False)
+            st = None if parent is None else parent.stat(leaf)
+            if parent is not None and st is not None and stat.S_ISDIR(st.st_mode):
+                parent.rmdir(leaf)
 
 
 def _materialize(skills: Dir, rows: Rows, folder: str, item: Item, text: str,
@@ -686,13 +760,10 @@ def _apply(skills: Dir, rows: Rows, cfg: Config,
     """Remove folders that are no longer desired, then write the desired skills.
 
     A folder whose removal did not finish is skipped for the rest of the run: nothing new is
-    written into it and no row is dropped; the next run retries.
+    written into it and no row is dropped; the next run retries. A failure to list the skills
+    folder propagates: the caller fails the whole run.
     """
-    try:
-        listed = skills.listdir()
-    except OSError as exc:
-        _record_failure(report, ".claude/skills", exc)
-        return
+    listed = skills.listdir()
     # A listed folder is considered only under the current prefix; a recorded one whatever
     # its prefix, so folders written under an earlier prefix are removed by their rows.
     names = {n for n in listed

@@ -26,8 +26,9 @@ Two settings decide what an import does (`Config.shared_edits` and `Config.edits
 
 - With `edits_confirm` `yes` (the default) a change of text is a new version with status
   `confirmed` and one more confirmation, the previous version archived; removing the "not yet
-  confirmed" line is a confirmation: status `confirmed` and one more confirmation, with no new
-  version. With `no` imported content is `unconfirmed`, with no confirmation counted, until a
+  confirmed" line from a folder written with it is a confirmation: status `confirmed` and one
+  more confirmation, with no new version (a folder written from a confirmed version, before a
+  later unconfirmed one reached it, confirms nothing). With `no` imported content is `unconfirmed`, with no confirmation counted, until a
   person confirms it in the review; removing the line alone imports nothing, and apply writes
   it back.
 - Pure formatting (line endings, trailing whitespace, the version line, quoting) changes
@@ -47,10 +48,12 @@ any import, and the original is tombstoned for this repository, so it is not del
 again; the other repositories keep it unchanged. The folder is rewritten in place with the copy's
 id and the row names the copy; apply leaves the folder alone in that run. When that rewrite did
 not finish, the next run takes the folder up: a folder still carrying the original's id is
-replaced by the copy, and one already carrying the copy's id is recorded as the copy's. With
+replaced by the copy unless it was edited again (that edit is judged as one of the copy, against
+the copy's first version), and one already carrying the copy's id is recorded as the copy's. With
 `shared_edits` `global`, and for a skill that lives only here, an edit changes the skill itself,
 wherever it is delivered, as `review.save` does. An invalid import stores nothing,
-leaves the folder as the user wrote it, is reported `edit-rejected`, and is logged once with a
+leaves the folder as the user wrote it (it is `deferred`: apply neither rewrites nor restores any
+of its files), is reported `edit-rejected`, and is logged once with a
 reason code: a marker in `meta` records the judged state, so the same edit is not judged again.
 
 Proposal: with `edits_confirm` `propose`, an edit that passes every check (a change of text, or
@@ -58,8 +61,9 @@ the "not yet confirmed" line removed) is not imported. It is held in `proposals`
 the item, the checkout, the merged content and the folder's hashes as read, and the item's
 version it was merged against), one per item and checkout, with an `edit-proposed` change row so
 the review shows it. The folder is `deferred`, so apply neither rewrites nor removes it while the
-proposal is pending. Each run judges the folder again: the same content keeps the proposal and
-its id; a newer edit replaces it under a new id; a folder put back, deleted or edited into
+proposal is pending. The folder's row is read again when the proposal is stored, so a proposal
+accepted or rejected while the run judged the folder is not published again. Each run judges the
+folder again: the same content keeps the proposal and its id; a newer edit replaces it under a new id; a folder put back, deleted or edited into
 something refused drops it, as does a run under another setting. `accept_proposal` imports it as
 the person's edit, `confirmed`, under `shared_edits` (into the skill, or as this repository's
 copy), after the same checks, and refuses `store-changed` when the skill's content changed since;
@@ -224,9 +228,11 @@ def _loose(text: str) -> str:
 
 @dataclass
 class _Written:
-    """The description and body of the version the folder was written from, as far as known."""
+    """The description, body and status of the version the folder was written from, as far as
+    known; `unconfirmed` says whether its SKILL.md carried the "not yet confirmed" line."""
     description: str
     body: str
+    unconfirmed: bool
 
 
 def _written(conn: sqlite3.Connection, row: Row, item: Item) -> _Written:
@@ -235,8 +241,9 @@ def _written(conn: sqlite3.Connection, row: Row, item: Item) -> _Written:
     if row.version != item.version:
         content = items.version_content(conn, item.id, row.version)
         if content is not None:
-            return _Written(str(content.get("description", "")), str(content.get("body", "")))
-    return _Written(item.description, item.body)
+            return _Written(str(content.get("description", "")), str(content.get("body", "")),
+                            content.get("status") == "unconfirmed")
+    return _Written(item.description, item.body, item.status == "unconfirmed")
 
 
 _SECTION = re.compile(r"^##[ \t]+.*$", re.MULTILINE)
@@ -296,14 +303,16 @@ def _read_edit(fdir: Dir, folder: str, row: Row, item: Item, disk: Mapping[str, 
     if hashes[SKILL_FILE] != row.files.get(SKILL_FILE):
         text = _decode(skill_data)
         parsed = parse_skill_md(text)
-        if parsed is None or parsed.item_id != item.id:
+        if parsed is None or parsed.item_id != row.item_id:
             raise Unsafe("SKILL.md changed while read", SKILL_FILE)
         if parsed.name != folder:
             raise _Reject("name-changed")
         clean, marked = _form(text)
         if not clean:
             raise _Reject(UNSUPPORTED)
-        confirms = item.status == "unconfirmed" and not marked
+        # Removing the line confirms; a folder written without it (an earlier, confirmed
+        # version) confirms nothing it never showed.
+        confirms = item.status == "unconfirmed" and written.unconfirmed and not marked
         merged = _merge(written.description, parsed.description, item.description)
         if merged is None:
             raise _Reject("store-changed")
@@ -390,7 +399,11 @@ class _Detector:
 
     # --- edits ---------------------------------------------------------------------------------
 
-    def edit(self, fdir: Dir, folder: str, row: Row, item: Item) -> None:
+    def edit(self, fdir: Dir, folder: str, row: Row, item: Item,
+             base: Optional[int] = None) -> None:
+        """Judge the folder's edit as one of `item`. The folder carries the row's item: `item`
+        itself, or, when adopting, the original `item` is a copy of; `base` is then the version
+        of `item` the folder holds (the row's version is the original's)."""
         disk = {rel: _digest(fdir, rel) for rel in sorted(row.files)}
         if disk == row.files or disk.get(SKILL_FILE) is None:
             return  # unchanged, or no SKILL.md: not an edit (apply reports the folder)
@@ -409,12 +422,14 @@ class _Detector:
         if isinstance(previous, dict) and previous.get("mark") == mark:
             self.kept_marks.add(key)
             self.out.rejected.append(folder)
+            self.out.deferred.add(folder)  # apply leaves the folder as the user wrote it
             return
         try:
             if stored.kind != "skill" or not stored.created_by_claudalyst:
                 raise _Reject("not-claudalyst")
-            found = _read_edit(fdir, folder, row, stored, disk, skill_data,
-                               _written(self.conn, row, stored), self.home)
+            written = _written(self.conn, row if base is None else row._replace(version=base),
+                               stored)
+            found = _read_edit(fdir, folder, row, stored, disk, skill_data, written, self.home)
             found.confirms = found.confirms and self.confirming
             changed = (found.description, found.body, found.files) != (
                 stored.description, stored.body, stored.files)
@@ -426,11 +441,12 @@ class _Detector:
             db.meta_set(self.conn, key, json.dumps({"mark": mark, "reason": rejected.reason}))
             self.kept_marks.add(key)
             self.out.rejected.append(folder)
+            self.out.deferred.add(folder)  # apply leaves the folder as the user wrote it
             log(self.paths, "edit-rejected", repo=self.repo_id, item=item.id, folder=folder,
                 reason=rejected.reason)
             return
         if (changed or found.confirms) and self.proposing:
-            self._propose(folder, stored, found)
+            self._propose(folder, row, stored, found)
         elif (changed or found.confirms) and self._lives_elsewhere(stored):
             self._fork(fdir, folder, row, stored, found)
         elif changed or found.confirms:
@@ -439,28 +455,39 @@ class _Detector:
             # Formatting only: the row lists the disk, and apply writes the store's text back.
             self.rows.put(row._replace(hash=found.hashes[SKILL_FILE], files=found.hashes))
 
-    def _propose(self, folder: str, stored: Item, found: _Edit) -> None:
+    def _propose(self, folder: str, row: Row, stored: Item, found: _Edit) -> None:
         """Hold the edit for the person (`edits_confirm` `propose`) in place of any earlier one
         for the item in this checkout; the folder is left as written. A held proposal of the same
-        content keeps its id, so an id the review printed stays valid."""
-        held = next((p for p in db.proposals(self.conn, self.repo_id, self.rows.checkout)
-                     if p.item_id == stored.id), None)
-        same = held is not None and (held.folder, held.description, held.body, held.files,
-                                     held.confirms) == (folder, found.description, found.body,
-                                                        found.files, found.confirms)
+        content keeps its id, so an id the review printed stays valid.
+
+        The folder's row is read again in the transaction that stores the proposal: when it no
+        longer is the row the edit was judged against (a proposal accepted or rejected since
+        listed the disk), nothing is held and the next run judges the folder again."""
         now = time.time()
-        proposal = db.Proposal(
-            id=held.id if held is not None and same else new_proposal_id(),
-            item_id=stored.id, repo_id=self.repo_id, checkout=self.rows.checkout,
-            root=self.rows.root, folder=folder, version=stored.version,
-            description=found.description, body=found.body, files=dict(found.files),
-            hashes=dict(found.hashes), confirms=found.confirms,
-            created=held.created if held is not None and same else now)
-        if proposal != held:
-            with db.transaction(self.conn):
+        with db.transaction(self.conn):
+            current = self.rows.reread(DONE, folder)
+            if current is None or (current.item_id, current.files) != (row.item_id, row.files):
+                log(self.paths, "edit-decided-meanwhile", repo=self.repo_id, item=stored.id,
+                    folder=folder)
+                return
+            held = next((p for p in db.proposals(self.conn, self.repo_id, self.rows.checkout)
+                         if p.item_id == stored.id), None)
+            same = held is not None and (held.folder, held.description, held.body, held.files,
+                                         held.confirms) == (folder, found.description,
+                                                            found.body, found.files,
+                                                            found.confirms)
+            proposal = db.Proposal(
+                id=held.id if held is not None and same else new_proposal_id(),
+                item_id=stored.id, repo_id=self.repo_id, checkout=self.rows.checkout,
+                root=self.rows.root, folder=folder, version=stored.version,
+                description=found.description, body=found.body, files=dict(found.files),
+                hashes=dict(found.hashes), confirms=found.confirms,
+                created=held.created if held is not None and same else now)
+            if proposal != held:
                 db.proposal_put(self.conn, proposal)
                 if not same:
                     items.record_change(self.conn, stored.id, self.repo_id, "edit-proposed", now)
+        if proposal != held:
             if not same:
                 log(self.paths, "edit-proposed", repo=self.repo_id, item=stored.id,
                     folder=folder, proposal=proposal.id)
@@ -535,11 +562,20 @@ class _Detector:
         self.rows.put(Row(fork.id, folder, files[SKILL_FILE], fork.version, files, DONE))
 
     def adopt(self, fdir: Dir, folder: str, row: Row, item: Item) -> None:
-        """Record a folder already rewritten as `item`, a copy of the row's item, as the copy's."""
+        """Record a folder already rewritten as `item`, a copy of the row's item, as the copy's.
+
+        A folder still carrying the original's id whose files differ from the row was edited
+        again after the copy was made from it (an accepted proposal, or a copy whose rewrite
+        did not finish): it is judged as an edit of the copy, against the copy's first
+        version, which is what the folder held."""
         data = fdir.read(SKILL_FILE)
         parsed = None if data is None else parse_skill_md(data.decode("utf-8", "replace"))
+        if parsed is not None and parsed.item_id == row.item_id:
+            if {rel: _digest(fdir, rel) for rel in row.files} != row.files:
+                self.edit(fdir, folder, row, item, _first_version(self.conn, item))
+            return  # else unchanged: apply replaces it with the copy
         if parsed is None or parsed.item_id != item.id:
-            return  # still the original's: apply replaces it with the copy
+            return
         files = {}  # type: Dict[str, str]
         for rel in sorted(set(row.files) | {SKILL_FILE}):
             digest = _digest(fdir, rel)
@@ -569,6 +605,13 @@ class _Detector:
                 self.rows.drop(folder)
             self.out.tombstoned.append(folder)
             log(self.paths, "skill-deleted", repo=self.repo_id, item=item.id, folder=folder)
+
+
+def _first_version(conn: sqlite3.Connection, item: Item) -> int:
+    """The item's earliest version still known."""
+    found = conn.execute("SELECT MIN(version) FROM versions WHERE item_id = ?",
+                         (item.id,)).fetchone()[0]
+    return item.version if found is None else min(int(found), item.version)
 
 
 def new_proposal_id() -> str:

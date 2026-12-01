@@ -1,5 +1,6 @@
 import difflib
 import json
+import os
 import sqlite3
 import time
 import unittest
@@ -66,6 +67,14 @@ class ItemsTest(unittest.TestCase):
             self.assertEqual((got.revision, got.version), pair)
         self.assertEqual(len(items.changes_since(self.conn, 0.0)), changes)
         items.set_not_shown(self.conn, [], [])
+
+    def test_an_edit_keeps_the_not_shown_flag_a_start_set_meanwhile(self):
+        rule = make()
+        items.put(self.conn, rule)
+        items.set_not_shown(self.conn, [rule.id], [])
+        rule.text = "Run the full test suite before pushing, to catch breakage."
+        items.put(self.conn, rule)
+        self.assertTrue(stored(self.conn, rule.id).not_shown)
 
     def test_not_shown_is_recorded_per_repository(self):
         rule = make(repos=["repo-a", "repo-b"])
@@ -720,9 +729,6 @@ class ItemsTest(unittest.TestCase):
         self.assertTrue(items.segment_applied(self.conn, "seg-1"))
         self.assertFalse(items.segment_applied(self.conn, "seg-2"))
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class FileWorkTest(unittest.TestCase):
     def setUp(self):
@@ -754,10 +760,11 @@ class FileWorkTest(unittest.TestCase):
         def spy(*args):
             try:
                 other.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                seen.append("held" if db.is_busy(exc) else repr(exc))
+            else:
                 other.execute("ROLLBACK")
                 seen.append("free")
-            except sqlite3.OperationalError:
-                seen.append("held")
             real(*args)
 
         with mock.patch.object(items, "write_skill_folder", spy):
@@ -834,7 +841,24 @@ class FileWorkTest(unittest.TestCase):
         self.assertNotIn(UNCONFIRMED_LINE, md.read_text(encoding="utf-8"))
         self.assertEqual(self.work(), [])
 
+    @unittest.skipIf(os.geteuid() == 0, "root reads any folder")
+    def test_an_unreadable_folder_in_the_store_copy_keeps_the_work(self):
+        skill = self.published()
+        extra = self.env.paths.skills / skill.id / "extra"
+        extra.mkdir()
+        (extra / "partial").write_text("half", encoding="utf-8")
+        extra.chmod(0)
+        self.addCleanup(extra.chmod, 0o700)
+        items.queue_files(self.conn, skill)
+        with self.assertRaises(OSError):
+            items.do_files(self.conn, self.env.paths)
+        self.assertEqual(self.work(), [(skill.id, "mirror")])
+
     def test_file_work_is_never_done_inside_an_open_transaction(self):
         with db.transaction(self.conn):
             with self.assertRaises(RuntimeError):
                 items.do_files(self.conn, self.env.paths)
+
+
+if __name__ == "__main__":
+    unittest.main()

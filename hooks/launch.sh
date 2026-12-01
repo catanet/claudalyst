@@ -1,5 +1,5 @@
 #!/bin/sh
-# Finds a Python 3.9+ interpreter and runs hooks/run.py with the given arguments.
+# Finds a Python 3.9+ interpreter (3.11+ recommended) and runs hooks/run.py with the given arguments.
 # Shell builtins only, so it works with an empty PATH. A hook event never fails (exit 0);
 # a command-line command that cannot be run prints one `claudalyst: <code>` line and exits 1.
 
@@ -30,7 +30,7 @@ if [ -z "$PY" ]; then
     if [ "$1" = "hook" ] && [ "$2" = "session-start" ] && [ "${CLAUDALYST_WORKER-}" != "1" ]; then
         case "${CLAUDALYST_DISABLE-}" in
             ""|0|[Ff][Aa][Ll][Ss][Ee])
-                echo "Claudalyst is inactive: no Python 3.9 or newer was found on PATH."
+                echo "Claudalyst is inactive: no Python 3.9 or newer was found on PATH (3.11 or newer is recommended)."
                 ;;
         esac
     fi

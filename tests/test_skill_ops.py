@@ -199,6 +199,14 @@ class PatchChecksTest(SkillCase):
         self.assertEqual(self.verdict(patch(target.id, old="because"))[:2], (False, "old-ambiguous"))
         self.assertEqual(self.verdict(patch(target.id, old="Build", new="Build"))[:2], (False, "no-change"))
 
+    def test_an_old_span_that_overlaps_itself_is_ambiguous(self):
+        target = self.put(description="Use when the build build build fails",
+                          files={"notes.md": "go go go"})
+        self.assertEqual(self.verdict(patch(target.id, old="build build", new="build"))[:2],
+                         (False, "old-ambiguous"))
+        self.assertEqual(self.verdict(patch(target.id, file="notes.md", old="go go", new="go"))[:2],
+                         (False, "old-ambiguous"))
+
     def test_description_is_patchable_and_the_result_is_checked(self):
         target = self.put()
         self.assertTrue(self.verdict(patch(target.id, old="deploying the site", new="deploying a site"))[0])
@@ -414,6 +422,16 @@ class PatchApplyTest(ApplyCase):
         item = got(self.conn, self.target.id)
         self.assertEqual((item.version, item.body, item.status), (1, BODY, "confirmed"))
         self.assertFalse((self.env.paths.archive / item.id).exists())
+
+    def test_an_old_span_that_overlaps_itself_is_stale(self):
+        item = self.put(name="echo-skill", description="Use when the build build build fails",
+                        files={"notes.md": "go go go"})
+        for op in (patch(item.id, old="build build", new="build"),
+                   patch(item.id, file="notes.md", old="go go", new="go")):
+            with self.subTest(file=op.file):
+                with self.assertRaises(apply.Stale):
+                    self.apply([op])
+        self.assertEqual(got(self.conn, item.id).version, 1)
 
     def test_a_merge_that_no_longer_passes_the_checks_is_stale(self):
         long_tail = " ".join(["word"] * 495)

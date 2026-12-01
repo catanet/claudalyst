@@ -1,11 +1,11 @@
 """Account resolution and the worker environment."""
 
 import os
-import tempfile
 import unittest
 from pathlib import Path
 
 from claudalyst import accounts
+from tests.helpers import temp_env
 
 
 def transcript_in(root: Path, slug: str = "proj-slug", name: str = "abc.jsonl") -> str:
@@ -14,21 +14,21 @@ def transcript_in(root: Path, slug: str = "proj-slug", name: str = "abc.jsonl") 
 
 class AccountsTest(unittest.TestCase):
     def setUp(self):
-        tmp = tempfile.TemporaryDirectory(prefix="claudalyst-acct-")
-        self.addCleanup(tmp.cleanup)
-        self.home = Path(os.path.abspath(tmp.name)) / "home"
-        self.home.mkdir()
+        sealed = temp_env()
+        self.home = sealed.__enter__().home
+        self.addCleanup(sealed.__exit__, None, None, None)
         self.default_root = self.home / ".claude"
         self.other_root = self.home / "acct-two"
 
     def test_env_var_wins(self):
-        env = {"CLAUDE_CONFIG_DIR": str(self.other_root) + "/../acct-two/",
-               "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}
         other = self.home / "acct-three"
-        account = accounts.resolve_account(env, transcript_in(other), self.home)
-        self.assertEqual(account.key, str(self.other_root))
-        self.assertIsNone(account.worker_config_dir)
-        self.assertIsNone(account.skip_reason)
+        for scrub in ("1", ""):
+            env = {"CLAUDE_CONFIG_DIR": str(self.other_root) + "/../acct-two/",
+                   "CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": scrub}
+            account = accounts.resolve_account(env, transcript_in(other), self.home)
+            self.assertEqual(account.key, str(self.other_root), scrub)
+            self.assertIsNone(account.worker_config_dir)
+            self.assertIsNone(account.skip_reason)
 
     def test_env_var_default_folder_is_default_key(self):
         env = {"CLAUDE_CONFIG_DIR": str(self.default_root) + os.sep}

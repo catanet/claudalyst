@@ -116,16 +116,33 @@ class DataBlockTests(unittest.TestCase):
                 self.assertEqual(folded.count("<%s" % name), 1, ascii(attack))
 
     def test_defusing_is_linear(self):
-        import time
-        for ch in ("<", "\uff1c", "<\u200b"):
-            def best(n):
-                runs = []
-                for _ in range(3):
-                    start = time.perf_counter()
-                    prompts.data_block("segment", ch * n)
-                    runs.append(time.perf_counter() - start)
-                return min(runs)
-            self.assertLess(best(8000), 10 * best(2000) + 0.02, repr(ch))
+        scanned = [0]
+        real_view = prompts._folded_view
+
+        def view(text):
+            scanned[0] += len(text)
+            return real_view(text)
+
+        class Pattern:
+            def __init__(self, compiled):
+                self.compiled = compiled
+
+            def finditer(self, text):
+                scanned[0] += len(text)
+                return self.compiled.finditer(text)
+
+        shim = mock.Mock(escape=re.escape, compile=lambda *a: Pattern(re.compile(*a)))
+
+        def work(text):
+            scanned[0] = 0
+            with mock.patch.object(prompts, "_folded_view", view), \
+                    mock.patch.object(prompts, "re", shim):
+                prompts.data_block("segment", text)
+            return scanned[0]
+        for ch in ("<", "\uff1c", "<\u200b", "<segment"):
+            small, large = work(ch * 2000), work(ch * 8000)
+            self.assertGreater(small, 0, repr(ch))
+            self.assertAlmostEqual(large / small, 4, delta=0.5, msg=repr(ch))
 
     def test_other_text_is_kept_as_written(self):
         text = "a < b and <b>bold</b> \uff1c fine"
@@ -215,9 +232,8 @@ class BuilderTests(unittest.TestCase):
                 opening = source[:source.index("{{")]
                 self.assertTrue(opening.strip())
                 self.assertTrue(text.startswith(opening))
-                first = min(text.index("<%s>" % n) for n in names if "<%s>" % n in text)
                 for name in names:
-                    self.assertNotIn("<%s>" % name, text[:first])
+                    self.assertGreaterEqual(text.index("<%s>" % name), len(opening), name)
 
     def test_screen_prompt_names_every_condenser_marker_it_may_see(self):
         from claudalyst.condense import MARKERS
@@ -641,20 +657,36 @@ class KnowledgeTests(unittest.TestCase):
         self.assertGreater(len(memory), 1000)
 
     def test_reads_a_bounded_number_of_bytes(self):
-        (self.repo / "CLAUDE.md").write_text("a " * 1000000, encoding="utf-8")
-        sizes = []
-        real = knowledge._read_limited
+        size = 2000000
+        (self.repo / "CLAUDE.md").write_text("a " * (size // 2), encoding="utf-8")
+        counts = []
+        real = os.fdopen
 
-        def spy(folder, name, limit):
-            data = real(folder, name, limit)
-            sizes.append(len(data))
-            return data
-        with mock.patch.object(knowledge, "_read_limited", spy):
+        class Counted:
+            def __init__(self, handle):
+                self.handle, self.count = handle, 0
+                counts.append(self)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.handle.close()
+
+            def read(self, *args):
+                data = self.handle.read(*args)
+                self.count += len(data)
+                return data
+
+        def spy(fd, mode="r", *args, **kw):
+            handle = real(fd, mode, *args, **kw)
+            return Counted(handle) if mode == "rb" else handle
+        with mock.patch("claudalyst.safedir.os.fdopen", spy):
             claude_md, _ = self.read()
         self.assertTrue(claude_md)
-        self.assertTrue(sizes)
-        self.assertLessEqual(max(sizes), knowledge.MAX_READ_BYTES)
-        self.assertLess(knowledge.MAX_READ_BYTES, 1000000)
+        self.assertTrue(counts)
+        self.assertLessEqual(max(c.count for c in counts), knowledge.MAX_READ_BYTES + 1)
+        self.assertLess(sum(c.count for c in counts), size)
 
     def test_symlink_to_a_file_elsewhere_is_not_read(self):
         outside = self.tmp / "outside.md"

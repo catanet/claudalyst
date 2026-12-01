@@ -5,10 +5,10 @@ Owner-run, in a scratch repository (not a real project). It checks what only a l
 ## Steps
 
 1. In a scratch repository, create the folder first: `mkdir -p .claude/skills`. Then start a Claude Code session and leave it open.
-2. From a second terminal, with the scratch repository as the working folder, write the skill. `<claudalyst-checkout>` is the path to the Claudalyst checkout:
+2. From a second terminal, with the scratch repository as the working folder, write the skill. First set `CLAUDALYST_CHECKOUT` to the path of the Claudalyst checkout (it may contain spaces), for example `export CLAUDALYST_CHECKOUT="/path/with spaces"`:
 
    ```
-   PYTHONPATH=<claudalyst-checkout> python3 - <<'PY'
+   PYTHONPATH="$CLAUDALYST_CHECKOUT" python3 - <<'PY'
    from pathlib import Path
    from claudalyst.skillfile import render_skill_md, write_skill_folder
    md = render_skill_md("learned-spike-check", "Spike check skill: reply SPIKE-OK",

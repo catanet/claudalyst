@@ -4,7 +4,8 @@ A model's answer is untrusted. `check` accepts a value only when it matches the 
 objects are closed (an unknown property is an error) unless `additionalProperties` is a schema for
 the values, a boolean is never an integer, and no string holds a surrogate, a control character
 other than newline and tab, or a Unicode line or paragraph separator. `singleLine` (a keyword of
-this module, removed by `wire`) also forbids newline and tab.
+this module, removed by `wire`) also forbids newline and tab. `anyOf` stands alone: a schema
+that pairs it with any other keyword is rejected.
 """
 
 import copy
@@ -80,6 +81,8 @@ def _check(value: Any, schema: dict, path: str, depth: int) -> None:
         if key not in SUPPORTED_KEYWORDS:
             _fail(path, "unsupported schema keyword %r" % (key,))
     if "anyOf" in schema:
+        if len(schema) > 1:
+            _fail(path, "anyOf must stand alone")
         _check_any_of(value, schema["anyOf"], path, depth)
         return
     kind = _kind(value)
@@ -183,6 +186,8 @@ def validate_schema(schema: Any, depth: int = 0) -> None:
         raise SchemaError("schema nested too deeply")
     if not isinstance(schema, dict):
         raise SchemaError("a schema must be an object")
+    if "anyOf" in schema and len(schema) > 1:
+        raise SchemaError("anyOf must stand alone: its siblings would not be checked")
     for key, item in schema.items():
         if key not in SUPPORTED_KEYWORDS:
             raise SchemaError("unsupported schema keyword %r" % (key,))

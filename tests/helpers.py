@@ -20,9 +20,10 @@ T = TypeVar("T")
 ROOT = Path(__file__).resolve().parent.parent
 
 # The only ambient variables a test environment inherits; every Claude, Claudalyst and
-# store-location variable is left out, so a test never depends on the shell it runs in.
+# store-location variable, and the import path, is left out, so a test never depends on the
+# shell it runs in. A child that needs the import path sets PYTHONPATH itself.
 _ALLOWED = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT",
-            "COMSPEC", "PATHEXT", "PYTHONPATH", "PYTHONIOENCODING", "PYTHONUTF8", "TZ")
+            "COMSPEC", "PATHEXT", "PYTHONIOENCODING", "PYTHONUTF8", "TZ")
 
 
 def typed(value: object, cls: Type[T]) -> T:

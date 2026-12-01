@@ -63,12 +63,16 @@ def normalize_remote(url: str) -> str:
             return ""
         host = m_host.group(1)
     else:
-        # scp-like form: [user@]host:path
-        left, sep, path = text.partition(":")
-        if not sep or path.startswith((":", "//")):
-            return ""
-        host = left.rsplit("@", 1)[-1]
-        if not _HOST.fullmatch(host):
+        # scp-like form: [user@]host:path, where the host may be a bracketed address
+        bracketed = re.match(r"^(?:[^:/\[\]]*@)?(\[[^\]]*\]):(.*)$", text)
+        if bracketed:
+            host, path = bracketed.group(1), bracketed.group(2)
+        else:
+            left, sep, path = text.partition(":")
+            if not sep:
+                return ""
+            host = left.rsplit("@", 1)[-1]
+        if path.startswith((":", "//")) or not _HOST.fullmatch(host):
             return ""
     host = host.lower()
     path = path.strip("/")
@@ -92,15 +96,16 @@ def storable(value: str) -> str:
 
 def _folds_case(path: str) -> bool:
     """True when the file system holding `path` treats names that differ only in case as
-    one: the same folder is reached by the real name with its letter case swapped. A name
-    without letters cannot tell, and the platform's usual behavior is assumed."""
+    one: the same folder is reached by the real name with its letter case swapped. The swapped
+    name is not followed, so a link of that name to the folder does not count. A name without
+    letters cannot tell, and the platform's usual behavior is assumed."""
     real = os.path.realpath(path)
     swapped = os.path.basename(real).swapcase()
     if swapped == os.path.basename(real):
         return os.name == "nt" or sys.platform == "darwin"
     try:
         return os.path.samestat(os.stat(real),
-                                os.stat(os.path.join(os.path.dirname(real), swapped)))
+                                os.lstat(os.path.join(os.path.dirname(real), swapped)))
     except OSError:
         return False
 

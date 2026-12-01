@@ -24,8 +24,10 @@ or rule is promoted to `user` scope only when the answer says `about: "user"`, t
 learned in at least two distinct repositories (their `origin_repo`, not where they are shared),
 none is tied to a skill, and none requires a tag other than an `os:` one (a stack or a repository
 is not how the user works). A kept item that is not `user`-scoped never takes that scope from an
-absorbed `user` item without such a promotion: the merge is dropped (`scope-widened`). A repository's local copy of a shared skill (`forked_from`) is never
-grouped with the skill it was copied from, so a merge cannot carry its wording back. A skill's supporting files are
+absorbed `user` item without such a promotion: the merge is dropped (`scope-widened`). A
+repository's local copy of a shared skill (`forked_from`) is never grouped with the skill it was
+copied from, not even through a third similar item, so a merge cannot carry its wording back; a
+merge of an answer that still names both is dropped (`copy-pair`). A skill's supporting files are
 never merged: the merge is dropped (`files-differ`) unless the kept skill already has every file
 of the absorbed ones with the same content. All merges of one answer are applied in one transaction,
 each item re-read and compared with the revision the prompt was built from; a changed item
@@ -40,7 +42,7 @@ fields back (its merged content stays recoverable from `versions`) and the absor
 refuses with `MergeChanged` (an `items.Conflict`) only when one of those fields changed again since
 the merge; status, the stale flag and the counters never block it. Merges of one kept item are
 undone newest first; an edit between two merges blocks the undo of the older one for good, so the
-edit is never discarded. Undoing a merge gives the merges made after it the restored fields as
+edit is never discarded, even when the later merge set the fields back to what the older one left. Undoing a merge gives the merges made after it the restored fields as
 their own start. `restore_absorbed` revives one absorbed item alone when the merge itself cannot
 be undone, and closes the merge record once none of its absorbed items is archived under it.
 A group the model judged is not asked about again until one of its items changes
@@ -69,7 +71,7 @@ from .log import log
 from .operations import PatchRule, PatchSkill
 from .paths import StorePaths
 from .prompts import build_merge_prompt
-from .rules import fit
+from .rules import REPO_HEAD, USER_HEAD, fit, section_budget
 from .schemas import MAX_MERGE_ITEMS, MERGE_SCHEMA, check, wire
 from .upkeep_due import (DAY_S, LAST_KEY, LOCK_NAME, LOCK_STALE_S, TRIED_KEY, due,
                          interval_elapsed)
@@ -193,7 +195,9 @@ def _cluster(pool: List[items.Item], related: Callable[[items.Item, items.Item],
              ) -> List[List[str]]:
     """Groups of at most MAX_GROUP similar items: pairs ranked by the difflib ratio of their
     signatures (at least MIN_SIMILARITY) are added best first; a pair joins an existing group
-    only while it has room, and two groups are never joined. Best group first, ids sorted."""
+    only while it has room and holds no item the newcomer is a local copy or the original of,
+    and two groups are never joined. Best group first, ids sorted."""
+    by_id = {i.id: i for i in pool}
     signatures = [_signature(i) for i in pool]
     matcher = SequenceMatcher(None)
     pairs = []  # type: List[Tuple[float, str, str]]
@@ -219,8 +223,10 @@ def _cluster(pool: List[items.Item], related: Callable[[items.Item, items.Item],
             groups.append({a, b})
         elif (a in member) != (b in member):
             new, old = (b, a) if a in member else (a, b)
-            if len(groups[member[old]]) < MAX_GROUP:
-                groups[member[old]].add(new)
+            group = groups[member[old]]
+            if len(group) < MAX_GROUP and not any(_copies(by_id[new], by_id[m])
+                                                   for m in group):
+                group.add(new)
                 member[new] = member[old]
     return [sorted(g) for g in groups]
 
@@ -273,7 +279,8 @@ def _queue_merges(conn: sqlite3.Connection, paths: StorePaths, cfg: Config, acco
         scopes[repo_id] = (cfg.repo_rule_budget,
                            [i for i in rules if not i.user_scope and repo_id in i.repos])
     for scope, (budget, scoped) in sorted(scopes.items()):
-        if fit(scoped, budget)[1]:
+        head = USER_HEAD if scope == "user" else REPO_HEAD
+        if fit(scoped, section_budget(head, budget))[1]:
             queued += _queue(paths, lock, account, "" if scope == "user" else scope,
                              "rules:" + scope, "rules-over-budget", now, scope=scope)
     skills = [i for i in live if i.kind == "skill"]
@@ -467,6 +474,8 @@ def _plan(entry: Dict[str, Any], shown: Dict[str, items.Item], used: Set[str],
     group = [keep] + absorb
     if len({i.kind for i in group}) != 1:
         return None, "mixed-kinds"
+    if any(_copies(a, b) for a in group for b in group):
+        return None, "copy-pair"  # a job queued before groups kept copies apart
     if keep.kind == "skill" and any(keep.files.get(name) != content
                                     for i in absorb for name, content in i.files.items()):
         return None, "files-differ"
@@ -612,6 +621,9 @@ def undo_merge(conn: sqlite3.Connection, merge_id: int) -> List[str]:
         current = items.get(conn, before.id)
         if current is None or any(_snapshot(current)[n] != snapshot[n] for n in _FIELDS):
             raise MergeChanged("kept item changed since the merge: %s" % before.id)
+        if _edited_before_a_later_merge(conn, merge_id, before.id, snapshot):
+            raise MergeChanged("kept item changed between this merge and a later one: %s"
+                               % before.id)
         status = before.status if current.status == snapshot["status"] else current.status
         back = dataclasses.replace(
             current, status=status, repos=list(before.repos), files=dict(before.files),
@@ -635,6 +647,21 @@ def undo_merge(conn: sqlite3.Connection, merge_id: int) -> List[str]:
         _refresh_later_merges(conn, merge_id, before)
         db.merge_set_undone(conn, merge_id, now)
     return restored
+
+
+def _edited_before_a_later_merge(conn: sqlite3.Connection, merge_id: int, keep_id: str,
+                                 snapshot: Dict[str, Any]) -> bool:
+    """True when a later open merge of the kept item started from fields other than what this
+    merge left: something changed them in between, and undoing this merge would discard it."""
+    for other in db.merges_open(conn):
+        if other["keep_id"] != keep_id or other["id"] <= merge_id:
+            continue
+        data = json.loads(other["keep_before"])
+        data.pop(_MERGED, None)
+        start = _snapshot(items.Item(**data))
+        if any(start[n] != snapshot[n] for n in _FIELDS):
+            return True
+    return False
 
 
 def _refresh_later_merges(conn: sqlite3.Connection, undone_id: int, back: items.Item) -> None:

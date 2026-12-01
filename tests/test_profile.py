@@ -1,13 +1,11 @@
 """Repository profile scanner tests. Repositories are plain files in temp folders."""
 
+import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
-import time
 import unittest
 import unicodedata
 from pathlib import Path
@@ -25,8 +23,10 @@ def write(root: Path, rel: str, text: str) -> None:
 
 class ProfileCase(unittest.TestCase):
     def setUp(self) -> None:
-        self.tmp = Path(tempfile.mkdtemp(prefix="claudalyst-profile-")).resolve()
-        self.addCleanup(shutil.rmtree, str(self.tmp), True)
+        cm = temp_env()
+        self.env = cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        self.tmp = self.env.home
         self.root = self.tmp / "repo"
         self.root.mkdir()
 
@@ -153,6 +153,26 @@ class TestScan(ProfileCase):
         self.assertNotEqual(before, profile.scan(self.root).fingerprint)
 
 
+    def test_only_digests_of_read_files_are_kept(self):
+        write(self.root, "requirements.txt", "flask\n" * 100)
+        write(self.root, "requirements-dev.txt", "pytest\n" * 100)
+        write(self.root, "yarn.lock", "")
+        out = profile._Collected(self.root)
+        for rel in ("requirements.txt", "requirements-dev.txt"):
+            self.assertIsNotNone(out.read(rel))
+        self.assertTrue(out.lockfile("yarn.lock"))
+        self.assertEqual(sorted(out.hashed),
+                         ["requirements-dev.txt", "requirements.txt", "yarn.lock"])
+        self.assertTrue(all(len(v) == 32 for v in out.hashed.values()))
+
+    def test_fingerprint_hashes_each_manifest_path_and_content_digest(self):
+        body = json.dumps({"dependencies": {"a-lib": "1"}})
+        write(self.root, "package.json", body)
+        expected = hashlib.sha256(
+            b"package.json\0" + hashlib.sha256(body.encode("utf-8")).digest()).hexdigest()
+        self.assertEqual(profile.scan(self.root).fingerprint, expected)
+
+
 class TestReadme(ProfileCase):
     def test_readme_opening_is_clipped(self):
         write(self.root, "README.md", "# Title\n" + "word " * 2000)
@@ -274,12 +294,11 @@ class TestTagSafety(ProfileCase):
         code = ("import sys, json; from pathlib import Path; from claudalyst import profile;"
                 "print(json.dumps(profile.scan(Path(sys.argv[1])).tags))")
         outputs = []
-        with temp_env() as te:
-            for seed in ("1", "2"):
-                env = dict(te.env, PYTHONHASHSEED=seed, PYTHONPATH=str(ROOT))
-                done = subprocess.run([sys.executable, "-c", code, str(self.root)],
-                                      cwd=str(ROOT), env=env, stdout=subprocess.PIPE, timeout=60)
-                outputs.append(done.stdout)
+        for seed in ("1", "2"):
+            env = dict(self.env.env, PYTHONHASHSEED=seed, PYTHONPATH=str(ROOT))
+            done = subprocess.run([sys.executable, "-c", code, str(self.root)],
+                                  cwd=str(ROOT), env=env, stdout=subprocess.PIPE, timeout=60)
+            outputs.append(done.stdout)
         self.assertEqual(len(set(outputs)), 1)
         tags = profile.scan(self.root).tags
         self.assertIn("dep:Zed", tags)
@@ -292,21 +311,26 @@ class TestWorkspaceLimits(ProfileCase):
             write(self.root, "pk/p%02d/package.json" % i,
                   json.dumps({"dependencies": {"sub%02d-lib" % i: "1"}}))
 
-    def test_many_repeated_patterns_scan_linearly(self):
+    def test_many_repeated_patterns_are_matched_once(self):
         self.make_subfolders(5)
         spellings = ["pk/*", "./pk/*", "pk//*", "pk/*/"]
+        real = profile._match
 
-        def best(n):
-            patterns = [spellings[i % 4] for i in range(n)]
-            write(self.root, "package.json", json.dumps({"workspaces": patterns}))
-            runs = []
-            for _ in range(3):
-                start = time.perf_counter()
+        def matched(n):
+            calls = []
+
+            def match(out, pattern):
+                calls.append(pattern)
+                return real(out, pattern)
+
+            write(self.root, "package.json",
+                  json.dumps({"workspaces": [spellings[i % 4] for i in range(n)]}))
+            with mock.patch.object(profile, "_match", match):
                 result = profile.scan(self.root)
-                runs.append(time.perf_counter() - start)
-                self.assertIn("dep:sub00-lib", result.tags)
-            return min(runs)
-        self.assertLess(best(400), 10 * best(100) + 0.02)
+            self.assertIn("dep:sub00-lib", result.tags)
+            return calls
+        self.assertEqual(matched(100), ["pk/*"])
+        self.assertEqual(matched(400), ["pk/*"])
 
     def test_entry_budget_marks_partial(self):
         self.make_subfolders(10)
@@ -485,28 +509,39 @@ class TestHostileValues(ProfileCase):
             tag = profile.environment_tag(platform)
             self.assertIsNotNone(TAG_FORM.fullmatch(tag), repr(tag))
             self.assertLessEqual(len(tag), 70)
+        self.assertEqual(profile.environment_tag("FreeBSD"), "os:freebsd")
 
 
 class TestTomlLimits(ProfileCase):
-    def timed_scan(self):
-        started = time.time()
-        result = profile.scan(self.root)
-        self.assertLess(time.time() - started, 2.0)
-        return result
+    def counted_scan(self):
+        """A scan with a small value-line cap; the result and how many lines were stepped."""
+        real = profile._depth_delta
+        steps = []
+
+        def depth_delta(line):
+            steps.append(line)
+            return real(line)
+
+        with mock.patch.object(profile, "MAX_VALUE_LINES", 20), \
+                mock.patch.object(profile, "_depth_delta", depth_delta):
+            result = profile.scan(self.root)
+        return result, len(steps)
 
     def test_many_cargo_members(self):
-        lines = "".join('  "m%05d",\n' % i for i in range(6000))
+        lines = "".join('  "m%05d",\n' % i for i in range(30))
         write(self.root, "Cargo.toml", "[workspace]\nmembers = [\n" + lines + "]\n")
-        self.assertTrue(self.timed_scan().partial)
+        self.assertTrue(self.counted_scan()[0].partial)
 
     def test_unclosed_arrays_are_linear_and_partial(self):
-        body = "x\n" * 6000
+        body = "x\n" * 60
         cases = (("Cargo.toml", "[workspace]\nmembers = [\n"),
                  ("pyproject.toml", "[project]\ndependencies = [\n"),
                  ("foundry.toml", "[profile.default]\nlibs = [\n"))
         for name, head in cases:
             write(self.root, name, head + body)
-            self.assertTrue(self.timed_scan().partial, name)
+            result, steps = self.counted_scan()
+            self.assertTrue(result.partial, name)
+            self.assertLessEqual(steps, len((head + body).splitlines()), name)
             (self.root / name).unlink()
 
     def test_unclosed_array_at_end_of_file_is_partial(self):
@@ -638,6 +673,24 @@ class TestNestedWorkspaces(ProfileCase):
         self.assertNotIn("lang:go", result.tags)
         self.assertTrue(result.partial)
 
+    def test_repeated_recursive_segments_never_hold_a_folder_twice(self):
+        write(self.root, "package.json",
+              json.dumps({"workspaces": ["a" + "/**" * 8]}))
+        write(self.root, "a/b/c/d/package.json", json.dumps({"dependencies": {"deep-lib": "1"}}))
+        real = profile._descend
+        sizes = []
+
+        def descend(out, start):
+            found = real(out, start)
+            sizes.append(len(found))
+            return found
+
+        with mock.patch.object(profile, "_descend", descend):
+            result = profile.scan(self.root)
+        self.assertIn("dep:deep-lib", result.tags)
+        self.assertEqual(len(sizes), 8)
+        self.assertLessEqual(max(sizes), 4)  # a, a/b, a/b/c and a/b/c/d
+
     def test_a_brace_set_is_expanded_into_its_alternatives(self):
         write(self.root, "package.json",
               json.dumps({"workspaces": ["{apps,libs}/*", "!{libs}/skip"]}))
@@ -700,6 +753,67 @@ class TestVerifiedReads(ProfileCase):
         with mock.patch.object(profile, "MAX_LIST_ENTRIES", 0):
             self.assertIsNone(profile.readme_opening(self.root, 100))
         self.assertEqual(profile.readme_opening(self.root, 100), "# Title")
+
+
+
+class TestConsistentReads(ProfileCase):
+    def test_a_manifest_that_changes_between_its_reads_marks_partial(self):
+        write(self.root, "Cargo.toml", '[dependencies]\nold-lib = "1"\n')
+        real = profile._fetch
+        reads = []
+
+        def fetch(root, rel, *args, **kw):
+            data, outcome = real(root, rel, *args, **kw)
+            if rel == "Cargo.toml" and data is not None:
+                reads.append(rel)
+                if len(reads) > 1:
+                    data = b'[dependencies]\nnew-lib = "1"\n'
+            return data, outcome
+
+        with mock.patch.object(profile, "_fetch", fetch):
+            result = profile.scan(self.root)
+        self.assertGreater(len(reads), 1)
+        self.assertTrue(result.partial)
+
+    def test_an_inline_pnpm_list_keeps_unquoted_entries(self):
+        write(self.root, "pnpm-workspace.yaml", "packages: [packages/core, 'apps/*']\n")
+        write(self.root, "packages/core/go.mod", "module m\n")
+        write(self.root, "apps/web/Cargo.toml", '[dependencies]\nweb-lib = "1"\n')
+        result = profile.scan(self.root)
+        for tag in ("lang:go", "dep:web-lib"):
+            self.assertIn(tag, result.tags)
+        self.assertFalse(result.partial)
+
+    def test_an_inline_pnpm_list_left_open_marks_partial(self):
+        write(self.root, "pnpm-workspace.yaml", "packages: [packages/core,\n  apps/*]\n")
+        self.assertTrue(profile.scan(self.root).partial)
+
+    def test_an_exclusion_applies_with_members_at_the_pattern_cap(self):
+        members = ["crates/legacy"] + ["crates/m%03d" % i
+                                       for i in range(profile.MAX_PATTERNS - 1)]
+        write(self.root, "Cargo.toml", "[workspace]\nmembers = %s\nexclude = [\"crates/legacy\"]\n"
+              % json.dumps(members))
+        write(self.root, "crates/legacy/Cargo.toml", '[dependencies]\nlegacy-lib = "1"\n')
+        write(self.root, "crates/m000/Cargo.toml", '[dependencies]\nkept-lib = "1"\n')
+        tags = profile.scan(self.root).tags
+        self.assertIn("dep:kept-lib", tags)
+        self.assertNotIn("dep:legacy-lib", tags)
+
+    def test_a_solidity_setting_inside_a_string_is_not_the_setting(self):
+        write(self.root, "hardhat.config.js",
+              "const help = 'solidity: \"0.7.0\"';\n"
+              "module.exports = { solidity: \"0.8.24\" };\n")
+        tags = profile.scan(self.root).tags
+        self.assertIn("solc:0.8", tags)
+        self.assertNotIn("solc:0.7", tags)
+
+    def test_a_solidity_block_inside_a_string_is_not_the_setting(self):
+        write(self.root, "hardhat.config.js",
+              "const help = \"solidity: { version: '0.7.0' }\";\n"
+              "module.exports = { solidity: { version: '0.8.24' } };\n")
+        tags = profile.scan(self.root).tags
+        self.assertIn("solc:0.8", tags)
+        self.assertNotIn("solc:0.7", tags)
 
 
 if __name__ == "__main__":

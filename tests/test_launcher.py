@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -19,12 +20,12 @@ EVENTS = ("session-start", "pre-compact", "session-end")
 
 def _shim(folder: Path, name: str, record: Path, fail_checks: bool = False,
           drop_dash3: bool = False) -> None:
-    lines = ["#!/bin/sh", 'echo "%s" >> "%s"' % (name, record)]
+    lines = ["#!/bin/sh", "echo %s >> %s" % (shlex.quote(name), shlex.quote(str(record)))]
     if drop_dash3:
         lines.append('[ "$1" = "-3" ] && shift')
     if fail_checks:
         lines.append('[ "$1" = "-c" ] && exit 1')
-    lines.append('exec "%s" "$@"' % sys.executable)
+    lines.append('exec %s "$@"' % shlex.quote(sys.executable))
     path = folder / name
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     path.chmod(0o755)
@@ -281,13 +282,15 @@ class TestHookMain(unittest.TestCase):
 
     def test_disabled_and_worker_do_nothing(self):
         with temp_env() as te:
-            def handler(payload, ctx):
-                return "context"
+            handler = mock.Mock(return_value="context")
+            absent = te.home / "no-store"
             with mock.patch.dict(hook.HANDLERS, {"session-start": handler}):
                 for key in ("CLAUDALYST_DISABLE", "CLAUDALYST_WORKER"):
-                    env = dict(te.env, **{key: "1"})
+                    env = dict(te.env, CLAUDALYST_HOME=str(absent), **{key: "1"})
                     self.assertEqual(self.run_main("session-start", FIXTURE, env),
                                      (0, ""))
+            handler.assert_not_called()
+            self.assertFalse(absent.exists())
 
 
 if __name__ == "__main__":

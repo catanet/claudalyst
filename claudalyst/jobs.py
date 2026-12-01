@@ -432,6 +432,20 @@ def find_queued(paths: StorePaths, job_id: str) -> Optional[Job]:
     return None
 
 
+def has_pending_file(paths: StorePaths) -> bool:
+    """True when the pending folder holds a job file of any account. It stops at the first
+    one and reads, sorts and sets aside nothing, so its cost does not grow with the backlog;
+    the account is not in the file name, so a worker it starts may find nothing of its own."""
+    try:
+        with os.scandir(str(paths.jobs_pending)) as entries:
+            for entry in entries:
+                if _PENDING_NAME.match(entry.name) and entry.is_file(follow_symlinks=False):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
 def pending_count(paths: StorePaths, account: str) -> int:
     return sum(1 for _p, job in _scan(paths, paths.jobs_pending, "pending")
                if job.account == account)

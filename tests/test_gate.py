@@ -1,6 +1,4 @@
-import tempfile
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, Optional, cast
 from unittest import mock
@@ -10,16 +8,7 @@ from claudalyst.gate import SegmentStats
 from claudalyst.identity import Repo
 from claudalyst.transcript import parse
 from tests.fixtures.sessions import SessionBuilder
-
-
-def events_of(builder):
-    with tempfile.TemporaryDirectory() as tmp:
-        path = builder.write(Path(tmp) / "s.jsonl")
-        return parse(path).events
-
-
-def stats_of(builder):
-    return gate.segment_stats(events_of(builder))
+from tests.helpers import temp_env
 
 
 def make_repo(root="/work/demo", identity="example.com/acme/demo"):
@@ -33,7 +22,20 @@ def suggestions(n):
     return b
 
 
-class SegmentStatsCase(unittest.TestCase):
+class Sealed(unittest.TestCase):
+    """Runs each test inside a temporary home and store."""
+
+    def setUp(self) -> None:
+        cm = temp_env()
+        self.te = cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+
+    def stats_of(self, builder) -> SegmentStats:
+        path = builder.write(self.te.home / "s.jsonl")
+        return gate.segment_stats(parse(path).events)
+
+
+class SegmentStatsCase(Sealed):
     def test_counts_by_class(self):
         b = SessionBuilder("/work/demo")
         b.user("first")
@@ -42,7 +44,7 @@ class SegmentStatsCase(unittest.TestCase):
         b.slash("clear")
         b.bash("make", "boom", error=True)
         b.skill("review")
-        s = stats_of(b)
+        s = self.stats_of(b)
         self.assertEqual(s.human_turns, 2)
         self.assertEqual(s.typed_turns, 2)
         self.assertEqual(s.slash, 1)  # only the command that loads a skill
@@ -53,9 +55,9 @@ class SegmentStatsCase(unittest.TestCase):
         b = SessionBuilder("/work/demo")
         b.slash("help")
         b.slash("status")
-        self.assertEqual(stats_of(b).slash, 0)
+        self.assertEqual(self.stats_of(b).slash, 0)
         b.slash("review", "x")
-        self.assertEqual(stats_of(b).slash, 1)
+        self.assertEqual(self.stats_of(b).slash, 1)
 
     def test_machine_text_is_not_a_human_turn(self):
         b = SessionBuilder("/work/demo")
@@ -65,14 +67,14 @@ class SegmentStatsCase(unittest.TestCase):
         b.skill_body("review")
         b.compact()
         b.sidechain_user("subagent prompt")
-        s = stats_of(b)
+        s = self.stats_of(b)
         self.assertEqual((s.human_turns, s.typed_turns, s.slash), (0, 0, 0))
 
     def test_answer_and_denial_are_human_turns(self):
         b = SessionBuilder("/work/demo")
         b.answer("Which?", "the short one")
         b.reject("Bash", "use make instead")
-        s = stats_of(b)
+        s = self.stats_of(b)
         self.assertEqual(s.human_turns, 2)
         self.assertEqual(s.typed_turns, 2)
 
@@ -81,14 +83,14 @@ class SegmentStatsCase(unittest.TestCase):
         # model's, so it is not typed text.
         b = SessionBuilder("/work/demo")
         b.suggestion("run the tests")
-        s = stats_of(b)
+        s = self.stats_of(b)
         self.assertEqual(s.human_turns, 1)
         self.assertEqual(s.typed_turns, 0)
 
     def test_paste_only_turn_is_not_typed(self):
         b = SessionBuilder("/work/demo")
         b.paste("", "pasted body")
-        s = stats_of(b)
+        s = self.stats_of(b)
         self.assertEqual(s.human_turns, 1)
         self.assertEqual(s.typed_turns, 0)
 
@@ -98,7 +100,7 @@ class SegmentStatsCase(unittest.TestCase):
                          (0, 0, 0, 0, 0))
 
 
-class GateCase(unittest.TestCase):
+class GateCase(Sealed):
     def test_no_human_turn_is_skipped_even_with_errors(self):
         s = SegmentStats(human_turns=0, typed_turns=0, slash=5, errors=4, skill_loads=3)
         self.assertEqual(gate.gate(s, 3), "no-human-turn")
@@ -110,7 +112,7 @@ class GateCase(unittest.TestCase):
         b.sdk_prompt("do the thing")
         b.bash("make", "boom", error=True)
         b.skill("review")
-        self.assertEqual(gate.gate(stats_of(b), 3), "no-human-turn")
+        self.assertEqual(gate.gate(self.stats_of(b), 3), "no-human-turn")
 
     def test_small_quiet_segment_is_skipped(self):
         s = SegmentStats(human_turns=2, typed_turns=2, slash=0, errors=0, skill_loads=0)
@@ -134,44 +136,44 @@ class GateCase(unittest.TestCase):
         self.assertEqual(gate.gate(s, 4), "too-small")
 
     def test_segments_without_typed_text_are_never_screened(self):
-        three = stats_of(suggestions(3))
+        three = self.stats_of(suggestions(3))
         self.assertEqual(three.typed_turns, 0)
         self.assertEqual(gate.gate(three, 3), "no-human-turn")
 
         b = suggestions(1)
         b.bash("make", "boom", error=True)
-        self.assertEqual(gate.gate(stats_of(b), 3), "no-human-turn")
+        self.assertEqual(gate.gate(self.stats_of(b), 3), "no-human-turn")
 
         b = SessionBuilder("/work/demo")
         b.paste("", "pasted body")
         b.skill("review")
-        self.assertEqual(gate.gate(stats_of(b), 3), "no-human-turn")
+        self.assertEqual(gate.gate(self.stats_of(b), 3), "no-human-turn")
 
         b = SessionBuilder("/work/demo")
         b.reject("Bash", "")
         b.skill("review")
-        self.assertEqual(gate.gate(stats_of(b), 3), "no-human-turn")
+        self.assertEqual(gate.gate(self.stats_of(b), 3), "no-human-turn")
 
     def test_one_typed_turn_among_suggestions_passes_the_first_check(self):
         b = suggestions(2)
         b.user("use make, not the script")
-        s = stats_of(b)
+        s = self.stats_of(b)
         self.assertEqual((s.human_turns, s.typed_turns), (3, 1))
         self.assertIsNone(gate.gate(s, 3))
         b = suggestions(1)
         b.user("use make, not the script")
-        self.assertEqual(gate.gate(stats_of(b), 3), "too-small")
+        self.assertEqual(gate.gate(self.stats_of(b), 3), "too-small")
         b.bash("make", "boom", error=True)
-        self.assertIsNone(gate.gate(stats_of(b), 3))
+        self.assertIsNone(gate.gate(self.stats_of(b), 3))
 
     def test_end_to_end_three_typed_turns(self):
         b = SessionBuilder("/work/demo")
         for t in ("one", "two", "three"):
             b.user(t)
-        self.assertIsNone(gate.gate(stats_of(b), 3))
+        self.assertIsNone(gate.gate(self.stats_of(b), 3))
 
 
-class SkipReasonCase(unittest.TestCase):
+class SkipReasonCase(Sealed):
     def call(self, env=None, path: Optional[str] = "/home/u/.claude/projects/p/s.jsonl", repo=None, paused=False,
              globs=(), agent_id=None):
         return gate.skip_reason(env or {}, path, repo or make_repo(), paused, globs, agent_id)

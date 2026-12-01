@@ -128,6 +128,20 @@ class Rows:
     def get(self, state: str, folder: str) -> Optional[Row]:
         return self.by_state[state].get(folder)
 
+    def reread(self, state: str, folder: str) -> Optional[Row]:
+        """The folder's row as stored now, which another process may have changed since these
+        rows were read; the rows held here take it too."""
+        r = self.conn.execute(
+            "SELECT item_id, folder, state, hash, version, files, scratch FROM materialized "
+            "WHERE repo_id = ? AND checkout = ? AND folder = ? AND state = ?",
+            (self.repo_id, self.checkout, folder, state)).fetchone()
+        if r is None:
+            self.by_state[state].pop(folder, None)
+            return None
+        row = _row(r)
+        self.by_state[state][folder] = row
+        return row
+
     def _insert(self, row: Row) -> None:
         self.conn.execute(
             "INSERT OR REPLACE INTO materialized "

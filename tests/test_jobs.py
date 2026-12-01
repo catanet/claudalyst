@@ -98,13 +98,22 @@ def _run_processes(ctx, target, args_for, count):
     queue = ctx.Queue()
     barrier = ctx.Barrier(count)
     procs = [ctx.Process(target=target, args=args_for(barrier, queue)) for _ in range(count)]
-    for p in procs:
-        p.start()
-    results = [queue.get(timeout=JOIN_TIMEOUT) for _ in procs]
-    for p in procs:
-        p.join(JOIN_TIMEOUT)
-        if p.is_alive():
-            p.terminate()
+    started = []
+    try:
+        for p in procs:
+            p.start()
+            started.append(p)
+        results = [queue.get(timeout=JOIN_TIMEOUT) for _ in procs]  # drained before the joins
+        for p in started:
+            p.join(JOIN_TIMEOUT)
+    finally:  # a child that failed must not leave the others running past the fixture
+        for p in started:
+            if p.is_alive():
+                p.terminate()
+        for p in started:
+            p.join(JOIN_TIMEOUT)
+        queue.close()
+        queue.cancel_join_thread()
     return results, procs
 
 
@@ -418,6 +427,39 @@ class LockTests(unittest.TestCase):
                 self.assertFalse(taker._take_over(judged))
             self.assertEqual(path.read_text(encoding="utf-8"), judged[0])
 
+    def test_a_failed_takeover_drops_its_claim_so_the_next_taker_is_not_held_up(self):
+        with temp_env() as t:
+            path = t.paths.locks / "x.lock"
+            self._write_lock(path, self._dead_pid(), time.time())
+            taker = locks.Lock(path, 3600)
+            judged = judged_of(taker)
+            self._old(path, age=10)  # a refresh lands between the judgment and the rename
+            taker._token = "taker"
+            self.assertFalse(taker._take_over(judged))
+            self.assertEqual(list(t.paths.locks.glob("x.lock.*.takeover")), [])
+            lock = locks.Lock(path, 3600)
+            self.assertTrue(lock.acquire())
+            lock.release()
+
+    def test_a_claim_holding_another_token_is_left_in_place(self):
+        with temp_env() as t:
+            path = t.paths.locks / "x.lock"
+            self._write_lock(path, self._dead_pid(), time.time())
+            taker = locks.Lock(path, 3600)
+            judged = judged_of(taker)
+            taker._token = "taker"
+            real_side = taker._side
+
+            def side_after_replacement(suffix):
+                for p in t.paths.locks.glob("x.lock.*.takeover"):
+                    p.write_text("other", encoding="utf-8")
+                return real_side(suffix)
+
+            with mock.patch.object(taker, "_side", side_after_replacement):
+                self.assertFalse(taker._take_over(judged))
+            claims = list(t.paths.locks.glob("x.lock.*.takeover"))
+            self.assertEqual([p.read_text(encoding="utf-8") for p in claims], ["other"])
+
     def test_sweep_matches_only_its_own_side_files(self):
         with temp_env() as t:
             hexa = "a" * 32
@@ -682,9 +724,8 @@ class JobTests(unittest.TestCase):
             text = json.dumps(data).replace('"created": 100.0', '"created": 1e999')
             (t.paths.jobs_pending / "big.json").write_text(text, encoding="utf-8")
             data = asdict(make_job("huge"))
-            text = json.dumps(data).replace('"attempts": 0', '"created": ' + "9" * 400 +
-                                            ', "attempts": 0')
-            (t.paths.jobs_pending / "huge.json").write_text(text, encoding="utf-8")
+            data["created"] = 10 ** 400  # an integer too large for a float
+            (t.paths.jobs_pending / "huge.json").write_text(json.dumps(data), encoding="utf-8")
             self.assertIsNone(jobs.claim(t.paths, "a", 1e12))
             self.assertEqual(len(list(t.paths.jobs_bad.iterdir())), 3)
 
@@ -948,6 +989,19 @@ class JobTests(unittest.TestCase):
             self.assertFalse(jobs.has_pending(t.paths, "b", "merge", "scope-1"))
             self.assertFalse(jobs.has_pending(t.paths, "a", "segment", "scope-1"))
 
+    def test_has_pending_file_stops_at_a_job_file_without_reading_it(self):
+        with temp_env() as t:
+            self.assertFalse(jobs.has_pending_file(t.paths))  # no folder yet
+            t.paths.jobs_pending.mkdir(parents=True, exist_ok=True)
+            (t.paths.jobs_pending / "j0.json.tmp").write_text("x", encoding="utf-8")
+            (t.paths.jobs_pending / "bad name.json").write_text("x", encoding="utf-8")
+            (t.paths.jobs_pending / "d1.json").mkdir()
+            with mock.patch.object(jobs, "_load", side_effect=AssertionError("parsed")), \
+                    mock.patch.object(jobs, "_list", side_effect=AssertionError("listed")):
+                self.assertFalse(jobs.has_pending_file(t.paths))
+                jobs.enqueue(t.paths, make_job("x1", account="b"))
+                self.assertTrue(jobs.has_pending_file(t.paths))
+
     def test_earlier_jobs_sees_a_job_claimed_during_the_pending_pass(self):
         with temp_env() as t:
             jobs.enqueue(t.paths, make_job("e1", session_id="s", start_offset=0, end_offset=10))
@@ -1052,7 +1106,7 @@ class JobTests(unittest.TestCase):
             jobs.finish(t.paths, c)
             created = {p for p in t.paths.root.parent.rglob("*")} - before
             for p in created:
-                self.assertTrue(str(p).startswith(str(t.paths.root)), str(p))
+                self.assertIn(t.paths.root, p.parents, str(p))  # not a sibling like store-x
             self.assertFalse((t.paths.root.parent.parent / "escape").exists())
 
     def test_job_file_with_hostile_id_is_not_trusted(self):

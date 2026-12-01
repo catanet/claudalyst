@@ -177,8 +177,13 @@ class Dir:
             if exc.errno in _VANISHED:
                 return None
             raise
-        opened = os.fstat(fd)
-        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink > 1:
+        try:
+            opened = os.fstat(fd)
+            plain = stat.S_ISREG(opened.st_mode) and opened.st_nlink <= 1
+        except BaseException:
+            os.close(fd)
+            raise
+        if not plain:
             os.close(fd)
             return None
         return fd
@@ -204,7 +209,12 @@ class Dir:
         fd = self._open_regular(name)
         if fd is None:
             return None
-        if os.fstat(fd).st_size > MAX_READ:
+        try:
+            too_large = os.fstat(fd).st_size > MAX_READ
+        except BaseException:
+            os.close(fd)
+            raise
+        if too_large:
             os.close(fd)
             return None
         hasher = hashlib.sha256()

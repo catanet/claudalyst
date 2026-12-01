@@ -160,6 +160,29 @@ class DbTests(unittest.TestCase):
         entry = db.ledger_get(self.conn, "s1")
         self.assertEqual((entry.offset, entry.enqueued_offset), (10, 10))
 
+    def test_a_skip_is_crossed_once_a_commit_reaches_it_and_never_before(self):
+        db.ledger_mark_enqueued(self.conn, "s1", 100)  # an earlier range is outstanding
+        db.ledger_skip(self.conn, "s1", 200)
+        db.ledger_skip(self.conn, "s1", 300)  # an adjoining skip
+        self.assertEqual((db.ledger_get(self.conn, "s1").offset,
+                          db.ledger_reach(self.conn, "s1")), (0, 0))
+        db.ledger_commit(self.conn, "s1", 100, "r100")
+        entry = db.ledger_get(self.conn, "s1")
+        self.assertEqual((entry.offset, entry.record_id, entry.enqueued_offset),
+                         (300, "r100", 300))
+        db.ledger_skip(self.conn, "s2", 50)  # nothing known before it: reached, not committed
+        self.assertEqual((db.ledger_get(self.conn, "s2").offset,
+                          db.ledger_reach(self.conn, "s2")), (0, 50))
+        db.ledger_reset(self.conn, "s2", 0)  # a reset forgets the skips
+        self.assertEqual(db.ledger_reach(self.conn, "s2"), 0)
+
+    def test_runs_since_leaves_out_dropped_runs(self):
+        now = 1_000_000.0
+        db.run_started(self.conn, "j1", "acct", "repo", now - 10)
+        db.run_finished(self.conn, "j1", "dropped", "retries-exhausted", now)
+        db.run_closed(self.conn, "j2", "acct", "repo", now - 10, "dropped", "x", now)
+        self.assertEqual(db.runs_since(self.conn, "acct", now - 3600), 0)
+
     def test_runs_since_counts_window(self):
         now = 1_000_000.0
         db.run_started(self.conn, "j1", "acct", "repo", now - 4000)
@@ -391,11 +414,14 @@ class DbTests(unittest.TestCase):
         self.assertTrue(db.is_busy(caught.exception))
 
     def test_failed_commit_rolls_back_the_connection(self):
-        with self.assertRaises(sqlite3.Error):
+        reached = []
+        with self.assertRaises(sqlite3.IntegrityError):
             with db.transaction(self.conn):
                 self.conn.execute("PRAGMA defer_foreign_keys = ON")
                 self.conn.execute(
                     "INSERT INTO item_repos (item_id, repo_id) VALUES ('missing', 'r')")
+                reached.append(1)
+        self.assertEqual(reached, [1])
         self.assertFalse(self.conn.in_transaction)
         self.assertEqual(
             self.conn.execute("SELECT COUNT(*) FROM item_repos").fetchone()[0], 0)
@@ -441,7 +467,6 @@ class ReviewMarkTests(unittest.TestCase):
             self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
         finally:
             conn.close()
-        self.conn = self.env.conn()
 
     def test_pending_is_ordered_by_commit_order_not_by_time(self):
         from claudalyst import items

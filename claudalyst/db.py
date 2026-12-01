@@ -14,7 +14,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Union
+from typing import Dict, Iterator, List, Optional, Tuple, Union
 
 BUSY_TIMEOUT_S = 10.0
 SCHEMA_VERSION = 5
@@ -471,9 +471,72 @@ def ledger_mark_enqueued(conn: sqlite3.Connection, session_id: str, offset: int)
             (session_id, offset))
 
 
+LEDGER_SKIPS_PREFIX = "ledger-skips:"  # meta key prefix: a session's skips not yet committed
+
+
+def _skips(conn: sqlite3.Connection, session_id: str) -> List[Tuple[int, int]]:
+    """The session's skipped stretches the committed offset has not crossed yet, as
+    `(start, end)` pairs sorted by start; an entry that is not such a pair is left out."""
+    try:
+        value = json.loads(meta_get(conn, LEDGER_SKIPS_PREFIX + session_id) or "[]")
+    except ValueError:
+        return []
+    pairs = []  # type: List[Tuple[int, int]]
+    for pair in value if isinstance(value, list) else []:
+        if (isinstance(pair, list) and len(pair) == 2
+                and all(type(n) is int for n in pair) and pair[0] < pair[1]):
+            pairs.append((pair[0], pair[1]))
+    return sorted(pairs)
+
+
+def _set_skips(conn: sqlite3.Connection, session_id: str,
+               skips: List[Tuple[int, int]]) -> None:
+    key = LEDGER_SKIPS_PREFIX + session_id
+    if skips:
+        meta_set(conn, key, json.dumps([list(pair) for pair in skips]))
+    else:
+        conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+
+
+def _across(offset: int, skips: List[Tuple[int, int]]) -> int:
+    """`offset` moved across each skip whose start it reaches, adjoining skips included."""
+    for start, end in skips:
+        if start > offset:
+            break
+        offset = max(offset, end)
+    return offset
+
+
+def ledger_reach(conn: sqlite3.Connection, session_id: str) -> int:
+    """The committed offset moved across the skips it reaches: where the session's next range
+    starts once the work before it is done."""
+    return _across(ledger_get(conn, session_id).offset, _skips(conn, session_id))
+
+
+def ledger_skip(conn: sqlite3.Connection, session_id: str, offset: int) -> None:
+    """Mark the range from the enqueued offset up to `offset` taken without a job (a paused or
+    excluded stretch), and record it as a skip, joined to a skip it adjoins. The committed
+    offset is not moved here: a job published without its ledger write is invisible to the
+    ledger, so the skip is crossed only when a commit reaches its start (`ledger_commit`), and
+    never ahead of earlier outstanding work. Neither offset moves backward."""
+    with transaction(conn):
+        start = ledger_get(conn, session_id).enqueued_offset
+        if offset <= start:
+            return
+        ledger_mark_enqueued(conn, session_id, offset)
+        skips = _skips(conn, session_id)
+        if skips and skips[-1][1] == start:
+            skips[-1] = (skips[-1][0], offset)
+        else:
+            skips.append((start, offset))
+        _set_skips(conn, session_id, skips)
+
+
 def ledger_commit(conn: sqlite3.Connection, session_id: str, offset: int,
                   record_id: Optional[str]) -> None:
-    """Record how far a transcript is processed; never moves backward.
+    """Record how far a transcript is processed; never moves backward. A committed offset that
+    reaches the start of a skip moves across it, and across the skips adjoining it, keeping
+    the record id (`ledger_skip`).
 
     The record id changes only together with an offset that is not behind.
     """
@@ -486,6 +549,17 @@ def ledger_commit(conn: sqlite3.Connection, session_id: str, offset: int,
             "THEN excluded.record_id ELSE ledger.record_id END, "
             "offset = MAX(ledger.offset, excluded.offset)",
             (session_id, offset, record_id))
+        skips = _skips(conn, session_id)
+        if not skips:
+            return
+        committed = ledger_get(conn, session_id).offset
+        reached = _across(committed, skips)
+        if reached > committed:
+            conn.execute("UPDATE ledger SET offset = ? WHERE session_id = ?",
+                         (reached, session_id))
+        left = [pair for pair in skips if pair[1] > reached]
+        if left != skips:
+            _set_skips(conn, session_id, left)
 
 
 LEDGER_GENERATION_PREFIX = "ledger-generation:"  # meta key prefix: the reset count of a session
@@ -500,9 +574,10 @@ def ledger_generation(conn: sqlite3.Connection, session_id: str) -> int:
 
 
 def ledger_reset(conn: sqlite3.Connection, session_id: str, offset: int) -> None:
-    """Set both offsets to a value, backward included, and forget the record id. The session's
-    generation goes up by one."""
+    """Set both offsets to a value, backward included, and forget the record id and the skips.
+    The session's generation goes up by one."""
     with transaction(conn):
+        _set_skips(conn, session_id, [])
         meta_set(conn, LEDGER_GENERATION_PREFIX + session_id,
                  str(ledger_generation(conn, session_id) + 1))
         conn.execute(
@@ -535,9 +610,25 @@ def run_finished(conn: sqlite3.Connection, job_id: str, outcome: str,
             (at, outcome, reason, job_id))
 
 
+def run_closed(conn: sqlite3.Connection, job_id: str, account: str, repo_id: Optional[str],
+               started: float, outcome: str, reason: Optional[str], at: float) -> None:
+    """`run_finished`, adding the row first when the job never reached `run_started`; an
+    added row's start is `started`."""
+    with transaction(conn):
+        conn.execute(
+            "INSERT INTO runs (job_id, account, repo_id, started, finished, outcome, reason) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT (job_id) DO UPDATE SET finished = excluded.finished, "
+            "outcome = excluded.outcome, reason = excluded.reason",
+            (job_id, account_value(account), repo_id, started, at, outcome, reason))
+
+
 def runs_since(conn: sqlite3.Connection, account: str, since: float) -> int:
+    """The account's runs started at or after `since`, the hourly budget's count; a dropped
+    run is left out, so a drop never takes a place in the budget."""
     row = conn.execute(
-        "SELECT COUNT(*) AS n FROM runs WHERE account = ? AND started >= ?",
+        "SELECT COUNT(*) AS n FROM runs WHERE account = ? AND started >= ? "
+        "AND (outcome IS NULL OR outcome != 'dropped')",
         (account_value(account), since)).fetchone()
     return int(row["n"])
 

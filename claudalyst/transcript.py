@@ -719,7 +719,8 @@ def parse(path: Path, start: int = 0, end: Optional[int] = None) -> Parsed:
     the byte after the last line consumed. Bad JSON and unknown record types
     are skipped, and so are sidechain records (counted in the meta). A line
     over MAX_RECORD_BYTES is skipped whole without being held in memory, and a
-    record of an unexpected shape is skipped; each is counted in `classes`.
+    record of an unexpected shape is skipped; each is counted in `classes`, which
+    holds only the classes with a positive count.
     """
     with open(str(path), "rb") as f:
         f.seek(0, 2)
@@ -749,7 +750,7 @@ def parse(path: Path, start: int = 0, end: Optional[int] = None) -> Parsed:
                 _guarded(st, d)
     st.withhold_waiting()
     return Parsed(events=st.events, end_offset=pos, last_record_id=st.last_id, meta=st.meta,
-                  classes=dict(st.classes))
+                  classes={k: n for k, n in st.classes.items() if n})
 
 
 def split_at_compactions(events: List[Event]) -> List[List[Event]]:

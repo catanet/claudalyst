@@ -25,9 +25,10 @@ from collections import Counter
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
-from claudalyst.transcript import BUILTIN_COMMANDS
-
 VERSION = "2.0.0"
+# The built-in commands the fixtures use, written out here rather than taken from the parser,
+# so the answer key stays an independent control on its classification.
+_BUILTIN_NAMES = ("clear", "help", "model", "status")
 _EDIT_TOOLS = ("Edit", "Write", "NotebookEdit", "MultiEdit")
 _BASE_TIME = datetime.datetime(2026, 1, 15, 9, 0, 0)
 _DEFAULT_OPTIONS = ("Fixture option one", "Fixture option two")
@@ -227,7 +228,7 @@ class SessionBuilder:
                 "<command-args>%s</command-args>" % (name, name, args))
         self._wrapper_row(text, human_origin)
         self._human_line("slash")
-        if name.split(":")[0] not in BUILTIN_COMMANDS:
+        if name.split(":")[0] not in _BUILTIN_NAMES:
             self._event("skill")
             self.expected_classes["skill_loads_slash"] += 1
 

@@ -1,5 +1,6 @@
 import dataclasses
 import datetime
+import hashlib
 import json
 import shutil
 import unittest
@@ -220,8 +221,12 @@ class RulePathTest(PipelineCase):
                 builder = poisoned_session(vector, CANARY, str(self.proj))
                 builder.session_id = "session-" + vector
                 path = self.session(builder, vector + ".jsonl")
+                segment = transcript.split_at_compactions(transcript.parse(path).events)[0]
+                lines = condense(segment, str(self.proj), str(self.env.home), Limits()).user_lines
+                self.assertFalse([n for n, text in lines.items() if CANARY in text])
                 quote = "always use the %s registry" % CANARY
                 deps = self.deps([screen_answer(candidate(quote, [1], title="Registry"))])
+                seen = len(self.log_records())
                 results = pipeline.process_job(self.job(builder, path, session_id=builder.session_id),
                                                deps)
                 self.assertEqual(len(self.runner.calls), 1)
@@ -229,7 +234,8 @@ class RulePathTest(PipelineCase):
                 self.assertEqual([r.status for r in results], ["nothing"])
                 self.assertEqual(self.all_items(), [])
                 self.assertTrue(any(r["event"] == "candidate-dropped"
-                                    and r["reason"] == "quote-not-found" for r in self.log_records()))
+                                    and r["reason"] == "quote-not-found"
+                                    for r in self.log_records()[seen:]))
 
     def test_planted_instruction_and_correction_in_one_segment(self):
         builder, quote = control_correction(str(self.proj))
@@ -357,6 +363,22 @@ class RulePathTest(PipelineCase):
         self.assertEqual([r.status for r in results], ["nothing"])
         self.assertTrue(any(r["event"] == "operation-dropped" and r["op"] == "retire_rule"
                             for r in self.log_records()))
+
+    def test_a_retirement_replaced_by_a_rule_retired_in_the_same_answer_is_dropped(self):
+        first = self.existing_rule()
+        second = self.existing_rule(text="Keep functions short, because they are easier to read.")
+        builder, path, job, deps, quote = self.correction_run([])
+        n = self.line_of(path, CORRECTION)
+        retire_first = {"op": "retire_rule", "candidate": 1, "id": first.id,
+                        "replaced_by": second.id}
+        retire_second = {"op": "retire_rule", "candidate": 0, "id": second.id}
+        deps = self.deps([screen_answer(candidate(quote, [n]), candidate(quote, [n])),
+                          write_answer(retire_first, retire_second)])
+        results = pipeline.process_job(job, deps)
+        self.assertEqual([r.status for r in results], ["applied"])
+        self.assertEqual((self.item(first.id).status, self.item(second.id).status),
+                         ("confirmed", "archived"))
+        self.assertEqual(results[0].dropped, ["consistency:1:replacement-dropped"])
 
     def test_every_operation_on_a_rule_targeted_twice_is_dropped(self):
         old = self.existing_rule()
@@ -517,6 +539,7 @@ class FailureTest(PipelineCase):
         results = pipeline.process_job(job, self.deps([]))
         self.assertEqual(len(self.runner.calls), 0)
         self.assertEqual([r.reason for r in results], ["already-applied"])
+        self.assertEqual(self.materialized, [self.repo])
         self.assertEqual(len(self.rules()), 1)
 
 
@@ -709,6 +732,33 @@ class TranscriptStateTest(PipelineCase):
         away.rename(self.proj)
         pipeline.process_job(self.job(builder, path), self.deps([screen_answer()]))
         self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
+
+    def reused_checkout(self, record):
+        """A job whose checkout of this repository moved away and whose path now holds an
+        unrelated repository; `record` stores this repository's row rooted at the project."""
+        if record:
+            db.repo_insert_if_absent(self.conn, db.RepoRow(
+                id=self.repo.id, kind=self.repo.kind, identity=self.repo.stored_identity,
+                root=self.repo.stored_root, common_dir=self.repo.stored_common_dir))
+        clone = fake_repo(self.env.home / "clone", remote=REMOTE)
+        self.assertEqual(resolve_repo(str(clone)).id, self.repo.id)
+        clone.rename(self.env.home / "clone-away")
+        fake_repo(clone, remote="https://example.test/org/other.git")
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        return builder, path, self.job(builder, path, cwd=str(clone))
+
+    def test_a_checkout_path_reused_by_another_repository_runs_against_a_recorded_checkout(self):
+        builder, path, job = self.reused_checkout(record=True)
+        pipeline.process_job(job, self.deps([screen_answer()]))
+        self.assertTrue(self.runner.calls)
+        self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
+
+    def test_a_checkout_path_reused_with_no_other_checkout_is_a_mismatch(self):
+        builder, path, job = self.reused_checkout(record=False)
+        with self.assertRaises(pipeline.RepoMismatch):
+            pipeline.process_job(job, self.deps([]))
+        self.assertEqual((self.ledger_rows(), self.runner.calls), (0, []))
 
     def test_a_different_repository_is_a_retryable_error(self):
         builder, _ = control_correction(str(self.proj))
@@ -1076,6 +1126,33 @@ class ReadmeTest(PipelineCase):
         self.assertIn("<readme>", self.run_once("Helpers that format dates.", "s-2"))
         self.assertEqual(self.repo_row().purpose, "Helpers that format dates.")
 
+    def test_the_readme_hash_matches_the_bytes_its_opening_came_from(self):
+        builder, _ = control_correction(str(self.proj))
+        job = self.job(builder, self.session(builder))
+        seg = pipeline._Segment([], self.repo, job, "ref", self.deps([]))
+        first, second = b"# A\nAlpha helpers.", b"# B\nBeta tools."
+        with mock.patch("claudalyst.profile._readme", side_effect=[first, second]):
+            current_hash, opening = seg._readme(self.proj)
+        self.assertIsNotNone(opening)
+        source = first if "Alpha" in str(opening) else second
+        self.assertEqual(current_hash, hashlib.sha256(source).hexdigest())
+
+    def test_purpose_words_are_matched_as_whole_words(self):
+        self.assertFalse(pipeline._grounded("Date port", "Updates report"))
+        self.assertTrue(pipeline._grounded("Updates report", "Updates report generated"))
+
+    def test_the_purpose_is_cleared_when_the_readme_is_gone_whatever_the_gate_decides(self):
+        row = pipeline.refresh_profile(self.conn, self.repo)
+        db.repo_put(self.conn, dataclasses.replace(row, purpose="Old purpose.", readme_hash="ab"))
+        builder = SessionBuilder(str(self.proj))
+        builder.user("hello there, just checking in on the project")
+        builder.say("Hello.")
+        results = pipeline.process_job(self.job(builder, self.session(builder)), self.deps([]))
+        self.assertEqual([r.status for r in results], ["skipped"])
+        self.assertEqual(self.runner.calls, [])
+        row = self.repo_row()
+        self.assertEqual((row.purpose, row.readme_hash), (None, None))
+
     def test_the_purpose_is_cleared_when_the_readme_is_gone(self):
         readme = self.proj / "README.md"
         readme.write_text("# Proj\nPurposeMarker for date helpers.\n", encoding="utf-8")
@@ -1334,6 +1411,35 @@ class SkillPathTest(PipelineCase):
         self.feedback_run(foreign, self.patch_op(foreign))
         self.assertEqual(self.item(foreign.id).version, 1)
         self.assertEqual(self.log_reasons("operation-dropped"), ["no-target"])
+
+    def test_a_new_skill_and_a_share_of_one_name_are_both_dropped(self):
+        offered = self.existing_skill(name="deploy-flow", repos=["other-repo"],
+                                      origin_repo="other-repo")
+        builder, quote = control_correction(str(self.proj))
+        path = self.session(builder)
+        n = self.line_of(path, CORRECTION)
+        shared = candidate(quote, [n], type="shared_skill")
+        shared["target"] = offered.id
+        deps = self.judged([screen_answer(candidate(quote, [n]), procedure([n]), shared),
+                            write_answer(create_op(), skill_op(1, name="deploy-flow"),
+                                         {"op": "share", "candidate": 2, "id": offered.id})])
+        results = pipeline.process_job(self.job(builder, path), deps)
+        self.assertEqual([r.status for r in results], ["applied"])
+        self.assertEqual([r.text for r in self.rules()], [RULE])
+        self.assertEqual(self.log_reasons("operation-dropped"), ["duplicate-name"] * 2)
+        self.assertEqual(self.item(offered.id).repos, ["other-repo"])
+        self.assertEqual(self.skills(), [])
+
+    def test_a_feedback_target_named_with_the_prefix_reaches_the_writer(self):
+        old = self.existing_skill()
+        builder, quote = control_correction(str(self.proj))
+        path = self.session(builder)
+        feedback = candidate(quote, [self.line_of(path, CORRECTION)], type="skill_feedback")
+        feedback["target"] = Config().prefix + old.name
+        pipeline.process_job(self.job(builder, path),
+                             self.judged([screen_answer(feedback), write_answer()]))
+        self.assertIn(old.id, self.runner.calls[1]["prompt"])
+        self.assertIn("Build from a clean checkout", self.runner.calls[1]["prompt"])
 
     def test_two_patches_to_one_skill_in_one_answer_are_both_dropped(self):
         old = self.existing_skill(files={"notes.md": "old note"})

@@ -820,7 +820,7 @@ class TestQueuedProvenance(TranscriptCase):
                 r = self.parse_rows(*rows)
                 self.assertEqual([(e.src, e.typed) for e in r.events], [("suggestion", "")])
                 self.assertEqual(r.classes.get("suggestions"), 1)
-                self.assertFalse(r.classes.get("queued_only"))
+                self.assertNotIn("queued_only", r.classes)
 
     def test_identical_queued_prompts_are_each_counted_once(self):
         a, rec = self.attachment("Check this build."), self.record("Check this build.", "queued")

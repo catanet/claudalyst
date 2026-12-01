@@ -98,7 +98,7 @@ Claudalyst is built and tested on Linux and WSL.
 | Requirement                         | Why Claudalyst needs it                                                                                                 | Get it                                                                                      |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | Claude Code, logged in              | Runs the hooks, and the background worker uses its `claude` command for the model calls.                                | [Claude Code](https://docs.anthropic.com/en/docs/claude-code)                               |
-| Python 3.9 or newer on `PATH`       | Runs Claudalyst, with the standard library only. The launcher finds `python3`, `python` or the `py` launcher.           | Your distribution's `python3` package.                                                      |
+| Python 3.9 or newer on `PATH` (3.11+ recommended)       | Runs Claudalyst, with the standard library only. The launcher finds `python3`, `python` or the `py` launcher.           | Your distribution's `python3` package.                                                      |
 | SQLite 3.24 or newer                | Holds the store. It is the version built into Python's `sqlite3` module.                                                | Check with `python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'`.                    |
 | Git (optional)                      | Tells repositories and their checkouts apart, read-only. A folder without git still works, identified by its path.      | Your distribution's `git` package.                                                          |
 
@@ -244,6 +244,7 @@ You can also edit a learned skill's folder in the repository directly. At the ne
    - **Stores it never purges:** a store gets its marker file only when Claudalyst creates the folder or finds it empty. A store made before the marker existed, or a folder that already held other files, keeps working but is never purged automatically. Check such a folder and delete it by hand.
    - **What it removes:** the learned skill folders it wrote in every checkout it knows, then the store.
    - **What stays:** the line in each repository's `.git/info/exclude`, and a small lock folder named `.<store folder name>.lifetime` next to the store, which keeps concurrent commands safe. Both are harmless, and you can delete them by hand.
+   - **What it keeps:** a learned skill folder holding files you changed or added after Claudalyst wrote it. Purge keeps it, names it on a `kept ...` line after `purged`, and you delete it by hand.
 2. Run `/plugin uninstall claudalyst@claudalyst`.
 
 Uninstalling alone leaves the store and the learned skill folders in place.

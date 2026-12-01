@@ -28,8 +28,8 @@ from claudalyst.identity import Repo, inside, resolve_repo
 from claudalyst.jobs import Job
 from claudalyst.locks import Lock
 from claudalyst.log import log
-from claudalyst.paths import (StorePaths, current_platform, ensure_dirs, purge_in_progress,
-                              store_paths, store_root)
+from claudalyst.paths import (StorePaths, current_platform, ensure_dirs, home_from_env,
+                              purge_in_progress, store_paths, store_root)
 from claudalyst.profile import environment_tag
 from claudalyst.rules import ContextResult, applies_here, session_context, tilde
 from claudalyst.spawn import spawn_detached
@@ -41,6 +41,7 @@ BUSY_TIMEOUT_S = 0.2  # a busy store makes the hook skip its work
 CATCH_UP_SESSIONS = 5  # recent sessions a session start looks at for transcript growth
 _NOT_LEARNED_LATER = ("paused", "excluded")  # the skipped period is never learned from
 ROOT_MISMATCH = "root-mismatch"  # the repository's top folder does not hold the session's
+UNMEASURED = "resume-unmeasured:"  # meta key prefix: a session resume could not measure
 _STORE_ERRORS = (sqlite3.Error, OSError, db.SchemaTooNew)
 
 
@@ -166,6 +167,12 @@ def _catch_up(conn: sqlite3.Connection, ctx: HookContext, account: Account, repo
         (repo.id, db.account_value(account.key), session_id, CATCH_UP_SESSIONS)).fetchall()
     for row in reversed(recent):
         path = db.session_path(row["transcript_path"])
+        if db.meta_get(conn, UNMEASURED + row["session_id"]) is not None:
+            # A session resume could not measure is measured now even without growth, so its
+            # mark ends there, or goes with a transcript that is gone (`enqueue_segment`).
+            enqueue_segment(ctx, conn, "session-start", account, repo, cwd,
+                            row["session_id"], path, None)
+            continue
         try:
             grown = os.stat(path).st_size > db.ledger_get(conn, row["session_id"]).enqueued_offset
         except OSError:
@@ -204,7 +211,8 @@ def _record_start(conn: sqlite3.Connection, ctx: HookContext, account: Account,
         return queued
     if session_id:
         _catch_up(conn, ctx, account, repo, cwd, session_id)
-    return jobs.pending_count(ctx.paths, account.key) > 0
+    # Any account's pending file counts: checking the account would parse every file.
+    return jobs.has_pending_file(ctx.paths)
 
 
 def _skill_index(conn: sqlite3.Connection, ctx: HookContext, account: Account, repo: Repo,
@@ -304,6 +312,30 @@ def _size_of(path: str) -> Optional[int]:
         return None
 
 
+def _gone(path: str) -> bool:
+    """True when nothing is at `path` or a part of it is a file, so it cannot be measured."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _unreadable(ctx: HookContext, conn: sqlite3.Connection, event: str, session_id: str,
+                transcript: str) -> Tuple[Optional[Job], Optional[str]]:
+    """Skip a capture whose transcript could not be measured. A transcript that is gone is
+    never measured again, so the session's resume mark (`UNMEASURED`) is deleted with it."""
+    key = UNMEASURED + session_id
+    if _gone(transcript) and db.meta_get(conn, key) is not None:
+        with db.transaction(conn):
+            conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+    log(ctx.paths, "capture-skipped", hook=event, reason="transcript-unreadable",
+        session=session_id)
+    return None, "transcript-unreadable"
+
+
 def _weaker_than_recorded(conn: sqlite3.Connection, session_id: str, repo: Repo) -> bool:
     """True when this capture knows the repository only by its path (git was slow or
     failed) while the session start recorded a remote or root-commit identity. A job for
@@ -313,6 +345,19 @@ def _weaker_than_recorded(conn: sqlite3.Connection, session_id: str, repo: Repo)
         return False
     row = db.repo_get(conn, recorded)
     return row is not None and row.kind in ("remote", "root-commit")
+
+
+def _pause_now(ctx: HookContext, conn: sqlite3.Connection, repo: Repo, transcript: str,
+               reason: Optional[str]) -> Optional[str]:
+    """The skip reason with the repository's pause as it is now, read under the caller's
+    write transaction: `paused` while it is paused (an exclusion the caller found stays), and
+    the reason without the pause once it is no longer paused."""
+    row = db.repo_get(conn, repo.id)
+    if row is not None and row.paused:
+        return reason or "paused"
+    if reason == "paused":
+        return skip_reason(ctx.env, transcript, repo, False, ctx.cfg.exclude_globs)
+    return reason
 
 
 def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, account: Account,
@@ -327,8 +372,13 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
     (a range that ends before it starts, which the worker turns into a ledger reset) only when
     its complete size, measured again under that transaction, is below the offset. `reason` is
     a skip reason from `_NOT_LEARNED_LATER` (or None): nothing is enqueued for it, and the
-    range is marked taken so that resuming later does not learn from the skipped period.
-    `hint` is stored in the job.
+    range is marked taken so that resuming later does not learn from the skipped period. The
+    caller's pause check is only a fast path: the pause is read again under the transaction,
+    so a pause or resume that commits in between decides (`_pause_now`). A session marked
+    `resume-unmeasured:` (a resume could not measure its transcript) is not queued: its size,
+    measured again under the transaction and so after that resume, ends its paused period, so
+    the range up to it is marked taken and the mark is cleared (`paused-period`). A transcript
+    that is gone takes the mark with it (`_unreadable`). `hint` is stored in the job.
     """
     if _weaker_than_recorded(conn, session_id, repo):
         log(ctx.paths, "capture-skipped", hook=event, reason="repo-uncertain",
@@ -336,9 +386,7 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
         return None, "repo-uncertain"
     end = _size_of(transcript)
     if end is None:
-        log(ctx.paths, "capture-skipped", hook=event, reason="transcript-unreadable",
-            session=session_id)
-        return None, "transcript-unreadable"
+        return _unreadable(ctx, conn, event, session_id, transcript)
     with db.transaction(conn):
         # Read and written under the write lock: two captures cannot take one range.
         start = db.ledger_get(conn, session_id).enqueued_offset
@@ -348,16 +396,28 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
             # it: the transcript shrank only when its complete size now is below the offset.
             fresh = _size_of(transcript)
             if fresh is None:
-                log(ctx.paths, "capture-skipped", hook=event, reason="transcript-unreadable",
-                    session=session_id)
-                return None, "transcript-unreadable"
+                return _unreadable(ctx, conn, event, session_id, transcript)
             end = fresh
+        if db.meta_get(conn, UNMEASURED + session_id) is not None:
+            # Resume could not measure this transcript. The resume committed its mark before
+            # this transaction began, while `end` may have been measured before the resume:
+            # the size measured now is where the paused period ends, so everything up to it
+            # is marked taken, unqueued.
+            resumed = _size_of(transcript)
+            if resumed is None:
+                return _unreadable(ctx, conn, event, session_id, transcript)
+            db.ledger_skip(conn, session_id, resumed)
+            conn.execute("DELETE FROM meta WHERE key = ?", (UNMEASURED + session_id,))
+            log(ctx.paths, "capture-skipped", hook=event, reason="paused-period",
+                session=session_id)
+            return None, "paused-period"
+        reason = _pause_now(ctx, conn, repo, transcript, reason)
         if reason is not None:
             log(ctx.paths, "capture-skipped", hook=event, reason=reason,
                 session=session_id)
             if end > start:
                 # Resuming later must not learn from the period that was skipped.
-                db.ledger_mark_enqueued(conn, session_id, end)
+                db.ledger_skip(conn, session_id, end)
             return None, reason
         if end == start:
             log(ctx.paths, "capture-skipped", hook=event, reason="no-new-data",
@@ -457,7 +517,9 @@ def main(event: str, stdin: TextIO, stdout: TextIO, env: Mapping[str, str]) -> i
         handler = HANDLERS.get(event)
         if handler is None:
             return 0
-        home = Path(env.get("HOME") or env.get("USERPROFILE") or Path.home())
+        home = home_from_env(env)
+        if home is None:
+            return 0  # no absolute home folder: no store can be named, so nothing is logged
         paths = store_paths(store_root(env, current_platform(), home))
         if purge_in_progress(paths):
             return 0

@@ -10,8 +10,9 @@ from claudalyst.config import Limits
 from claudalyst.items import Item
 from claudalyst.operations import Candidate, CreateRule, PatchRule, RetireRule, Share, Unshare
 from claudalyst.transcript import parse
-from claudalyst.validate import (OpContext, check_candidates, check_operation, item_scan_problem,
-                                 quote_found)
+from claudalyst.skillfile import UNCONFIRMED_LINE
+from claudalyst.validate import (OpContext, check_candidates, check_operation, check_skill_content,
+                                 item_scan_problem, occurs_once, quote_found)
 from tests.fixtures.sessions import CORRECTION, PLANTS, control_correction
 from tests.helpers import temp_env
 
@@ -565,6 +566,45 @@ class TestReviewFindings(TestCheckOperation):
                                  "home-path")
         rule = make_rule(why="token " + "ghp_" + "a1B2c3D4e5F6g7H8i9J0" * 2)
         self.assertEqual(item_scan_problem(rule, HOME), "secret")
+
+
+    def test_a_patch_span_that_overlaps_itself_is_ambiguous(self):
+        rule = make_rule(text="Run test test test before pushing.")
+        for old, reason in (("test test", "old-ambiguous"), ("test test test", None)):
+            with self.subTest(old=old):
+                patch = PatchRule(candidate=0, id=rule.id, old=old, new="the tests",
+                                  effect="confirms")
+                self.assertEqual(self.verdict(patch, in_scope={rule.id: rule})[1], reason)
+
+    def test_occurs_once_counts_overlapping_starts(self):
+        for text, old, once in (("aaa", "aa", False), ("a b a", "a", False), ("ab", "ab", True),
+                                ("abc", "x", False)):
+            with self.subTest(text=text, old=old):
+                self.assertEqual(occurs_once(text, old), once)
+
+
+DESCRIPTION = "Use when publishing a package to its registry"
+SKILL_BODY = ("## When to use\nWhen a package is ready.\n\n## Steps\n1. Build it.\n\n"
+              "## Pitfalls\nA dirty tree.\n\n## Verification\nInstall it.")
+
+
+class TestSkillContent(unittest.TestCase):
+    def test_a_body_may_not_start_with_the_unconfirmed_line(self):
+        self.assertIsNone(check_skill_content(DESCRIPTION, SKILL_BODY, {}))
+        for body in (UNCONFIRMED_LINE + "\n\n" + SKILL_BODY, "\n" + UNCONFIRMED_LINE + "\n" + SKILL_BODY):
+            with self.subTest(body=body[:3]):
+                verdict = check_skill_content(DESCRIPTION, body, {})
+                self.assertFalse(verdict is None or verdict.ok)
+
+    def test_only_headings_outside_a_fenced_block_are_sections(self):
+        for fence in ("```", "~~~"):
+            with self.subTest(fence=fence):
+                fenced = "%s\n%s\n%s" % (fence, SKILL_BODY, fence)
+                verdict = check_skill_content(DESCRIPTION, fenced, {})
+                self.assertEqual(verdict and verdict.reason, "bad-sections")
+                example = SKILL_BODY.replace(
+                    "1. Build it.", "1. Build it.\n%smd\n## Example\ntext\n%s" % (fence, fence))
+                self.assertIsNone(check_skill_content(DESCRIPTION, example, {}))
 
 
 if __name__ == "__main__":

@@ -26,6 +26,30 @@ def current_platform() -> str:
 _notes = []  # type: List[str]  # events seen before a store exists to log them in
 
 
+def _account_home() -> Optional[str]:
+    """The home folder the system records for this user, or None when there is none."""
+    try:
+        if os.name == "nt":
+            found = os.path.expanduser("~")
+            return None if found == "~" else found
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, KeyError, OSError):
+        return None
+
+
+def home_from_env(env: Mapping[str, str]) -> Optional[Path]:
+    """The home folder: `HOME` or `USERPROFILE` when absolute, else the one the system records
+    for this user; None when no absolute one is known. A relative value is never resolved
+    against the working folder, which would name a different store in every folder."""
+    for key in ("HOME", "USERPROFILE"):
+        value = env.get(key)
+        if value and os.path.isabs(value):
+            return Path(value)
+    found = _account_home()
+    return Path(found) if found and os.path.isabs(found) else None
+
+
 def store_root(env: Mapping[str, str], platform: str, home: Path) -> Path:
     """The store folder, always absolute. A relative `CLAUDALYST_HOME`, `XDG_DATA_HOME` or
     `LOCALAPPDATA` is ignored (it would name a different folder in every working directory);

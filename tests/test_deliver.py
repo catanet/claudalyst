@@ -7,7 +7,7 @@ from typing import Any, List
 from unittest import mock
 
 from claudalyst import db, deliver, items, safedir, sync
-from claudalyst.config import Config
+from claudalyst.config import Config, load_config
 from claudalyst.identity import resolve_repo
 from claudalyst.locks import Lock
 from tests.helpers import fake_repo, fake_worktree, temp_env
@@ -117,6 +117,37 @@ class CheckoutConflictsTest(DeliverCase):
         self.go()
         self.assertIsNone(db.meta_get(self.conn, deliver.conflicts_key(self.repo.id)))
         self.assertEqual(self.stored(), [])
+
+
+    def test_a_checkout_reads_the_older_shared_list_until_its_own_is_stored(self):
+        old = [{"folder": CFG.prefix + "old", "kind": sync.NO_ID}]
+        db.meta_set(self.conn, deliver.conflicts_key(self.repo.id), json.dumps(old))
+        self.assertEqual(deliver.stored_conflicts(self.conn, self.repo.id, self.repo.root), old)
+        db.meta_set(self.conn, deliver.conflicts_key(self.repo.id, self.repo.root), "[]")
+        self.assertEqual(deliver.stored_conflicts(self.conn, self.repo.id, self.repo.root), [])
+
+
+class ChoicesTest(DeliverCase):
+    def test_delivery_uses_the_settings_chosen_after_the_caller_loaded_them(self):
+        self.env.paths.config.write_text(json.dumps({"shared_edits": "global",
+                                                     "edits_confirm": "yes"}),
+                                         encoding="utf-8")
+        cfg = load_config(self.env.paths.config)
+        self.env.paths.config.write_text(json.dumps({"shared_edits": "local",
+                                                     "edits_confirm": "propose"}),
+                                         encoding="utf-8")
+        seen = []  # type: List[Config]
+        real = deliver.sync_repo
+
+        def spy(*args: Any, **kw: Any) -> Any:
+            seen.append(args[3])
+            return real(*args, **kw)
+
+        with mock.patch.object(deliver, "sync_repo", spy):
+            deliver.deliver_safely(self.conn, self.env.paths, self.repo, cfg, self.env.home,
+                                   "default", "os:linux", "hook")
+        self.assertEqual([(c.shared_edits, c.edits_confirm) for c in seen],
+                         [("local", "propose")])
 
 
 class IndexTest(DeliverCase):

@@ -15,7 +15,7 @@ from .condense import quote_form
 from .operations import (Candidate, CreateRule, CreateSkill, Operation, PatchRule, PatchSkill,
                          RetireRule, Share, Unshare)
 from .scrub import find_secret, has_home_path
-from .skillfile import safe_relative_path
+from .skillfile import UNCONFIRMED_LINE, safe_relative_path
 
 RULE_MAX_WORDS = 25
 SKILL_MAX_WORDS = 500
@@ -39,7 +39,8 @@ _TARGET_TYPES = ("skill_feedback", "shared_skill")
 _CANDIDATE_REF = re.compile(r"\Acandidate:(0|[1-9][0-9]{0,5})\Z")
 _NAME = re.compile(r"\A[a-z][a-z0-9]*(-[a-z0-9]+)*\Z")
 _DIGIT_RUN = re.compile(r"[0-9]{2}")
-_HEADING = re.compile(r"^##[ \t]+(.+?)[ \t]*$", re.MULTILINE)
+_HEADING = re.compile(r"##[ \t]+(.+?)[ \t]*\Z")
+_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
 _NOT_ALNUM = re.compile(r"[^a-z0-9]+")
 
 
@@ -250,13 +251,56 @@ def _says_when(description: str) -> bool:
             and any(c.isalnum() for c in rest))
 
 
+def _headings(body: str) -> List[Tuple[str, int, int]]:
+    """Each `## ` heading line outside a fenced code block: (its title, where the line starts,
+    where it ends). A fence opens on a line of three or more backticks or tildes and closes on a
+    line of at least as many of the same character and nothing else."""
+    found = []  # type: List[Tuple[str, int, int]]
+    fence = None  # type: Optional[str]
+    start = 0
+    for line in body.split("\n"):
+        end = start + len(line)
+        marker = _FENCE.match(line)
+        if fence is None and marker is not None:
+            fence = marker.group(1)
+        elif fence is None:
+            heading = _HEADING.match(line)
+            if heading is not None:
+                found.append((heading.group(1), start, end))
+        elif (marker is not None and marker.group(1)[0] == fence[0]
+              and len(marker.group(1)) >= len(fence) and not line[marker.end():].strip()):
+            fence = None
+        start = end + 1
+    return found
+
+
 def _sections_filled(body: str) -> bool:
-    """True when the body's headings are exactly the four sections, each with some content."""
-    found = list(_HEADING.finditer(body))
-    if tuple(m.group(1).strip().casefold() for m in found) != SKILL_SECTIONS:
+    """True when the body's headings outside fenced code blocks are exactly the four sections,
+    each with some content."""
+    found = _headings(body)
+    if tuple(title.strip().casefold() for title, _, _ in found) != SKILL_SECTIONS:
         return False
-    ends = [m.start() for m in found[1:]] + [len(body)]
-    return all(body[m.end():end].strip() for m, end in zip(found, ends))
+    ends = [line_start for _, line_start, _ in found[1:]] + [len(body)]
+    return all(body[line_end:end].strip() for (_, _, line_end), end in zip(found, ends))
+
+
+def occurs_once(text: str, old: str) -> bool:
+    """True when `old` starts at exactly one position of `text`, overlapping matches counted."""
+    first = text.find(old)
+    return first >= 0 and text.find(old, first + 1) < 0
+
+
+def once_in_either(first: str, second: str, old: str) -> bool:
+    """True when `old` starts at exactly one position of the two texts together, overlapping
+    matches counted."""
+    return ((occurs_once(first, old) and old not in second)
+            or (old not in first and occurs_once(second, old)))
+
+
+def _starts_with_marker(body: str) -> bool:
+    """True when the body opens with the line that marks an unconfirmed skill's file."""
+    text = body.strip("\n")
+    return text == UNCONFIRMED_LINE or text.startswith(UNCONFIRMED_LINE + "\n")
 
 
 def check_skill_content(description: str, body: str,
@@ -264,7 +308,9 @@ def check_skill_content(description: str, body: str,
     """The checks a skill passes whether it is created or patched; None when it passes.
 
     The description is one line that starts with "Use when" and says when in more than those
-    two words; the body has exactly the four sections, each with content. `files` holds the
+    two words; the body has exactly the four sections (headings inside a fenced code block do
+    not count), each with content, and does not open with the line that marks an unconfirmed
+    skill's file (`skillfile.UNCONFIRMED_LINE`, which rendering adds). `files` holds the
     supporting files' names, or maps names to contents, whose sizes are then checked too.
     Size failures (the description's characters, the body's words or characters, a file's
     characters, the number of files) are form failures, within the write schema's limits.
@@ -273,7 +319,7 @@ def check_skill_content(description: str, body: str,
         return Verdict(False, "bad-description")
     if len(description) > DESCRIPTION_MAX:
         return Verdict(False, "too-long", form=True)
-    if not _sections_filled(body):
+    if _starts_with_marker(body) or not _sections_filled(body):
         return Verdict(False, "bad-sections")
     if _words(body) > SKILL_MAX_WORDS or len(body) > BODY_MAX_CHARS:
         return Verdict(False, "too-long", form=True)
@@ -321,7 +367,7 @@ def _check_patch_skill(op: PatchSkill, ctx: OpContext) -> Verdict:
             current = files.get(op.file)
             if current is None or op.old not in current:
                 return Verdict(False, "old-mismatch")
-            if current.count(op.old) > 1:
+            if not occurs_once(current, op.old):
                 return Verdict(False, "old-ambiguous")
             files[op.file] = current.replace(op.old, op.new, 1)
         elif op.file in files:
@@ -329,10 +375,9 @@ def _check_patch_skill(op: PatchSkill, ctx: OpContext) -> Verdict:
         else:
             files[op.file] = op.new
     else:
-        found = description.count(op.old) + body.count(op.old) if op.old else 0
-        if found == 0:
+        if not op.old or (op.old not in description and op.old not in body):
             return Verdict(False, "old-mismatch")
-        if found > 1:
+        if not once_in_either(description, body, op.old):
             return Verdict(False, "old-ambiguous")
         description = description.replace(op.old, op.new, 1)
         body = body.replace(op.old, op.new, 1)
@@ -471,8 +516,8 @@ def check_operation(op: Operation, ctx: OpContext) -> Verdict:
     (a body over the word limit is a form failure), three requests each for `should` and
     `should_not`, supporting files whose names pass `skillfile.safe_relative_path` and do not
     collide, and room under `max_skills`. A `PatchSkill` needs a live Claudalyst skill in scope;
-    its `old` text occurs exactly once in the description and body together, or in the named
-    file (an empty `old` adds a named file that does not exist), and the patched skill passes
+    its `old` text starts at exactly one position of the description and body together, or of
+    the named file (overlapping matches count, `occurs_once`) (an empty `old` adds a named file that does not exist), and the patched skill passes
     the same content checks.
 
     An item that is not user-scoped and also lives in another repository cannot be retired, nor
@@ -490,8 +535,8 @@ def check_operation(op: Operation, ctx: OpContext) -> Verdict:
     item a patch results in (`item_scan_problem`). A rule's text is one line. A user-wide rule
     (a new one, or a patch of one) is checked against the rule tombstones of every repository,
     a new repository rule against those of this repository, and a patched one against those of
-    this repository and of every repository it lives in. A `PatchRule` whose `old` text occurs
-    exactly once in the stored rule passes (absent: `old-mismatch`; repeated:
+    this repository and of every repository it lives in. A `PatchRule` whose `old` text starts
+    at exactly one position of the stored rule passes (absent: `old-mismatch`; repeated:
     `old-ambiguous`); the apply step replaces that single occurrence, and a patch that leaves
     the text unchanged is `no-change`. Words are counted after NFKC with each format character
     (such as a zero-width space) as a word break. Reasons are fixed codes.
@@ -531,7 +576,7 @@ def check_operation(op: Operation, ctx: OpContext) -> Verdict:
             return problem
         if not op.old or op.old not in target.text:
             return Verdict(False, "old-mismatch")
-        if target.text.count(op.old) > 1:
+        if not occurs_once(target.text, op.old):
             return Verdict(False, "old-ambiguous")
         result = target.text.replace(op.old, op.new, 1)
         if result == target.text:

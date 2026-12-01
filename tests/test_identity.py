@@ -1,5 +1,4 @@
 import os
-import shutil
 import sqlite3
 import tempfile
 import subprocess
@@ -8,16 +7,18 @@ from pathlib import Path
 from unittest import mock
 
 from claudalyst import git as git_module
-from claudalyst.git import GitWriteRefused, READ_COMMANDS, run_git
+from claudalyst.git import GitWriteRefused, run_git
 from claudalyst import identity
 from claudalyst.identity import inside, normalize_remote, repo_id_for, resolve_repo
-from tests.helpers import fake_repo, fake_worktree
+from tests.helpers import fake_repo, fake_worktree, temp_env
 
 
 class TempCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="claudalyst-id-")).resolve()
-        self.addCleanup(shutil.rmtree, str(self.tmp), ignore_errors=True)
+        sealed = temp_env()
+        home = sealed.__enter__().home
+        self.addCleanup(sealed.__exit__, None, None, None)
+        self.tmp = Path(tempfile.mkdtemp(prefix="claudalyst-id-", dir=str(home))).resolve()
         real_env = git_module._clean_env
         ceiling = str(self.tmp.parent)
 
@@ -93,6 +94,11 @@ class TestNormalizeSafety(unittest.TestCase):
         self.assertEqual(normalize_remote("a@b@host:o/r"), "host/o/r")
         self.assertEqual(normalize_remote("ext::sh -c touch% x"), "")
 
+    def test_a_bracketed_address_gives_the_same_id_in_both_forms(self):
+        scp = normalize_remote("git@[2001:db8::1]:/org/repo.git")
+        self.assertTrue(scp)
+        self.assertEqual(scp, normalize_remote("ssh://git@[2001:db8::1]/org/repo.git"))
+
     def test_non_remotes_have_no_identity(self):
         for url in ["", "  ", "../repo", "/srv/git/repo.git", "file:///srv/repo", "./x",
                     "foo/bar:baz"]:
@@ -112,11 +118,6 @@ class TestRunGit(TempCase):
             for args in refused:
                 with self.assertRaises(GitWriteRefused):
                     run_git(str(self.tmp), *args)
-
-    def test_allowed_commands_are_reads_without_output_options(self):
-        for cmd in READ_COMMANDS:
-            self.assertIn(cmd[0], ("rev-parse", "remote", "rev-list"))
-            self.assertFalse(any(a.startswith("--output") for a in cmd))
 
     def test_fixed_options_and_clean_env(self):
         seen = {}
@@ -242,6 +243,18 @@ class TestResolve(TempCase):
             self.skipTest("this file system folds case")
         self.assertFalse(identity._folds_case(str(upper)))
         self.assertNotEqual(resolve_repo(str(upper)).id, resolve_repo(str(lower)).id)
+
+    @unittest.skipIf(os.name == "nt", "needs symbolic links")
+    def test_a_link_named_like_the_folder_in_another_case_does_not_fold_it(self):
+        folder = self.tmp / "Docs"
+        folder.mkdir()
+        before = identity._path_identity(str(folder))
+        try:
+            (self.tmp / "dOCS").symlink_to(folder)
+        except FileExistsError:
+            self.skipTest("this file system folds case")
+        self.assertEqual(before, os.path.realpath(str(folder)))
+        self.assertEqual(identity._path_identity(str(folder)), before)
 
     def test_plain_folders_are_folded_where_the_file_system_folds_case(self):
         upper, lower = self.tmp / "Docs", self.tmp / "docs"

@@ -168,9 +168,30 @@ def _shown(line: str) -> str:
     return "".join(ch for ch in line if ch == "\t" or unicodedata.category(ch)[0] != "C")
 
 
+def _part_diff(label: str, stored: Optional[str], proposed: Optional[str]) -> List[str]:
+    """The lines showing how one part changes: a unified diff of its lines, then a note for
+    what a line diff cannot show (a file added or removed, a final newline added or removed,
+    other line-ending changes). None means the part is absent."""
+    old, new = stored or "", proposed or ""
+    out = [_shown(line) for line in difflib.unified_diff(
+        old.splitlines(), new.splitlines(), "stored " + label, "proposed " + label,
+        lineterm="")]
+    if stored is None:
+        out.append("%s: added%s" % (label, "" if new else ", empty"))
+    elif proposed is None:
+        out.append("%s: removed%s" % (label, "" if old else ", it was empty"))
+    elif old and new and old.endswith("\n") != new.endswith("\n"):
+        out.append("%s: final newline %s" % (label, "added" if new.endswith("\n")
+                                             else "removed"))
+    elif not out:
+        out.append("%s: line endings changed" % label)
+    return out
+
+
 def proposal_text(conn: sqlite3.Connection, proposal_id: str) -> str:
     """What a held edit changes, for the person to read: a heading line, then a unified diff
-    of each part it changes against the stored skill. Reads only; `Refused` `unknown-id` for
+    of each part it changes against the stored skill, with a note for a change a line diff
+    cannot show (`_part_diff`). Reads only; `Refused` `unknown-id` for
     an id that names no proposal, `no-target` when its skill is gone."""
     p = db.proposal_get(conn, proposal_id) if valid_proposal_id(proposal_id) else None
     if p is None:
@@ -181,15 +202,13 @@ def proposal_text(conn: sqlite3.Connection, proposal_id: str) -> str:
     out = ["proposal %s: skill %s (%s) in %s, checkout %s" % (
         p.id, one_line(item.name, NAME_LIMIT), item.id, _repo_label(conn, p.repo_id),
         _checkout_label(p))]
-    parts = [("description", item.description, p.description), ("body", item.body, p.body)]
-    parts += [("file " + rel, item.files.get(rel, ""), p.files.get(rel, ""))
+    parts = [("description", item.description, p.description),
+             ("body", item.body, p.body)]  # type: List[Tuple[str, Optional[str], Optional[str]]]
+    parts += [("file " + rel, item.files.get(rel), p.files.get(rel))
               for rel in sorted(set(p.files) | set(item.files))]
     for name, stored, proposed in parts:
         if stored != proposed:
-            label = one_line(name, NAME_LIMIT)
-            out.extend(_shown(line) for line in difflib.unified_diff(
-                stored.splitlines(), proposed.splitlines(), "stored " + label,
-                "proposed " + label, lineterm=""))
+            out.extend(_part_diff(one_line(name, NAME_LIMIT), stored, proposed))
     if p.confirms:
         out.append("removes the \"not yet confirmed\" line")
     if len(out) == 1:

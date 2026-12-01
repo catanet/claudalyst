@@ -301,6 +301,18 @@ class BudgetAndQueueTests(WorkerCase):
         self.assertEqual(runner.calls, [])
         self.assertIsNone(self.run_row("job-1"))
 
+    def test_a_retried_job_keeps_its_place_in_the_budget(self):
+        self.enqueue("job-a", created=1.0)
+        self.enqueue("job-b", created=2.0, session_id="other-session")
+        cfg = replace(Config(), hourly_job_budget=1)
+        self.work(runner=ScriptedRunner([TransientError("down")]), cfg=cfg)
+        retry = ScriptedRunner([SCREEN_EMPTY])
+        self.work(runner=retry, clock=self.later(2 * worker.BACKOFF_S[0]), cfg=cfg)
+        self.assertEqual(len(retry.calls), 1)
+        self.assertEqual(self.run_row("job-a")["outcome"], "done")
+        self.assertEqual([j["id"] for j in self.pending()], ["job-b"])  # a second job waits
+        self.assertIsNone(self.run_row("job-b"))
+
     def test_a_purge_holding_the_store_stops_the_worker_before_it_claims(self):
         self.enqueue()
         release = lifetime.acquire_exclusive(self.paths)
@@ -394,6 +406,20 @@ class BudgetAndQueueTests(WorkerCase):
                                                1e12, self.conn), "dropped")
         self.assertEqual(db.ledger_get(self.conn, self.builder.session_id).offset, 100)
 
+    def test_a_dropped_job_right_after_a_skipped_stretch_commits_across_it(self):
+        db.ledger_skip(self.conn, self.builder.session_id, 50)  # a paused stretch, 0..50
+        self.enqueue("after", start_offset=50, end_offset=100, attempts=worker.MAX_RETRIES)
+        self.assertEqual(worker.handle_failure(self.paths, self.claim(), RunnerError("x"),
+                                               1e12, self.conn), "dropped")
+        self.assertEqual(db.ledger_get(self.conn, self.builder.session_id).offset, 100)
+
+    def test_a_dropped_run_row_is_not_taken_off_a_retried_jobs_count(self):
+        now = time.time()
+        db.run_closed(self.conn, "job-1", ACCOUNT, self.repo.id, now - 10, "dropped", "x", now)
+        db.run_started(self.conn, "other", ACCOUNT, self.repo.id, now - 5)
+        self.enqueue()
+        self.assertFalse(worker.start_run(self.conn, self.claim().job, ACCOUNT, 1, now))
+
     def test_a_job_whose_claims_expired_too_often_is_dropped_with_its_ledger_and_outcome(self):
         self.enqueue(attempts=worker.MAX_RETRIES)
         c = self.claim(now=time.time())
@@ -404,6 +430,16 @@ class BudgetAndQueueTests(WorkerCase):
         self.assertEqual(self.pending() + self.running(), [])
         self.assertEqual(db.ledger_get(self.conn, self.builder.session_id).offset, self.size)
         self.assertEqual(self.run_row("job-1")["outcome"], "dropped")
+
+    def test_a_job_dropped_before_its_run_started_still_records_a_dropped_run(self):
+        self.enqueue(attempts=worker.MAX_RETRIES, created=time.time() - 2 * 3600)
+        c = self.claim(now=time.time())  # its worker stops before `start_run`
+        old = time.time() - 3 * 3600
+        os.utime(str(c.path), (old, old))
+        self.work(runner=ScriptedRunner([]))
+        row = self.run_row("job-1")
+        self.assertEqual((row["outcome"], row["reason"]), ("dropped", "retries-exhausted"))
+        self.assertEqual(db.runs_since(self.conn, ACCOUNT, time.time() - 3600), 0)
 
     def test_a_drop_interrupted_before_its_ledger_commit_is_finished_at_the_next_start(self):
         class Crash(BaseException):
@@ -484,6 +520,27 @@ class BudgetAndQueueTests(WorkerCase):
         self.assertEqual(runner.calls, [])
         self.assertEqual(self.pending() + self.running(), [])
         self.assertIsNone(self.run_row("job-1"))
+
+    def test_a_recovered_job_that_was_applied_closes_its_run_once(self):
+        self.enqueue()
+        db.run_started(self.conn, "job-1", ACCOUNT, self.repo.id, time.time())
+        db.ledger_commit(self.conn, self.builder.session_id, self.size, None)
+        self.work(runner=ScriptedRunner([]))
+        row = self.run_row("job-1")
+        self.assertEqual(row["outcome"], "done")
+        self.assertIsNotNone(row["finished"])
+        self.assertEqual(self.pending() + self.running(), [])
+        self.enqueue()  # recovered again: the finished record stays as it was
+        self.work(runner=ScriptedRunner([]), clock=self.later(60))
+        self.assertEqual(tuple(self.run_row("job-1")), tuple(row))
+
+    def test_an_applied_job_records_its_run_before_its_queue_file_goes(self):
+        self.enqueue()
+        with mock.patch.object(jobs, "finish", side_effect=SystemExit(1)), \
+                self.assertRaises(SystemExit):
+            self.work(runner=ScriptedRunner([SCREEN_EMPTY]))
+        self.assertEqual(self.run_row("job-1")["outcome"], "done")
+        self.assertEqual(len(self.running()), 1)  # left for the next worker's recovery
 
     def test_inverted_range_is_not_done_and_resets_the_ledger(self):
         sid = self.builder.session_id
@@ -572,7 +629,7 @@ class SlotAndLockTests(WorkerCase):
         job = jobs.Job(id="j1", kind="segment", account=keys[0], cwd=str(self.proj),
                        repo_id=self.repo.id, env_tag="os:linux")
         self.assertTrue(worker.start_run(self.conn, job, keys[0], 1, 100.0))
-        self.assertFalse(worker.start_run(self.conn, job, keys[0], 1, 101.0))
+        self.assertFalse(worker.start_run(self.conn, replace(job, id="j2"), keys[0], 1, 101.0))
         self.assertEqual(db.runs_since(self.conn, keys[1], 0.0), 0)
 
     def test_locks_are_released_when_the_worker_exits(self):
@@ -669,7 +726,9 @@ class EnvironmentTests(WorkerCase):
         scrub = {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}
         home = str(self.env.home)
         self.assertEqual(worker._account_problem(scrub, account, home), "account-unbound")
-        self.assertIsNone(worker._account_problem(scrub, ACCOUNT, home))
+        # A scrubbed shell cannot tell its account, the default one included.
+        self.assertEqual(worker._account_problem(scrub, ACCOUNT, home), "account-unbound")
+        self.assertIsNone(worker._account_problem(dict(scrub, **SPAWNED), ACCOUNT, home))
         self.assertIsNone(worker._account_problem(SPAWNED, account, home))
         bound = dict(scrub, CLAUDE_CONFIG_DIR=account)
         self.assertIsNone(worker._account_problem(bound, account, home))
@@ -680,6 +739,15 @@ class EnvironmentTests(WorkerCase):
         self.assertEqual(worker._account_problem({}, account, home), "account-unbound")
         self.assertIsNone(worker._account_problem({}, ACCOUNT, home))
         self.assertIsNone(worker._account_problem({"CLAUDE_CONFIG_DIR": account}, account, home))
+
+    def test_a_hand_run_scrubbed_worker_claims_no_default_job(self):
+        self.enqueue()
+        env, log = self.stub("success", [SCREEN_EMPTY])
+        env["CLAUDE_CODE_SUBPROCESS_ENV_SCRUB"] = "1"
+        self.work(env)
+        self.assertEqual(self.stub_calls(log), [])
+        self.assertEqual(len(self.pending()), 1)
+        self.assertEqual(self.events("worker-finished")[-1]["reason"], "account-unbound")
 
     def test_a_hand_run_worker_for_another_account_claims_nothing(self):
         account = str(self.env.home / "acct")

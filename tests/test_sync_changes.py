@@ -212,6 +212,20 @@ class EditTest(ChangesCase):
                 self.assertEqual(self.log_events("edit-rejected")[-1].get("reason"),
                                  "store-changed")
 
+    def test_a_rejected_deletion_of_a_file_the_store_changed_is_not_undone(self):
+        item = self.valid("x", files={"notes.md": "n", "keep.md": "k"})
+        self.run_sync()
+        worker = self.get(item)
+        worker.files = {"notes.md": "from the worker", "keep.md": "k"}
+        items.put(self.conn, worker)
+        (self.folder("x") / "notes.md").unlink()
+        for _ in range(2):
+            report = self.run_sync()
+            self.assertEqual(report.imported, [])
+            self.assertIn(sync.EDIT_REJECTED, report.kinds(PREFIX + "x"))
+            self.assertFalse((self.folder("x") / "notes.md").exists())
+        self.assertEqual(self.get(item).files, worker.files)
+
     def test_a_field_the_user_left_alone_keeps_the_worker_patch(self):
         item = self.valid("x")
         self.run_sync()
@@ -497,6 +511,20 @@ class FormTest(ChangesCase):
         self.assertEqual((after.status, after.confirmations, after.version, after.body),
                          ("confirmed", item.confirmations + 1, item.version, item.body))
         self.assertNotIn(UNCONFIRMED_LINE, self.skill_md("x").read_text(encoding="utf-8"))
+
+    def test_a_touch_of_a_folder_written_confirmed_does_not_confirm_a_later_version(self):
+        item = self.valid("x")
+        self.run_sync()
+        patched = self.get(item)
+        patched.body = patched.body.replace("None known.", "None known yet.")
+        patched.status = "unconfirmed"
+        items.put(self.conn, patched)
+        self.edit_skill_md("x", "Check x.", "Check x.   ")
+        report = self.run_sync()
+        self.assertEqual(report.imported, [])
+        after = self.get(item)
+        self.assertEqual((after.status, after.confirmations, after.version),
+                         ("unconfirmed", patched.confirmations, patched.version))
 
     def test_a_change_the_parser_ignores_is_rejected_and_left_as_written(self):
         item = self.valid("x")
@@ -789,6 +817,23 @@ class ProposeTest(ChangesCase):
         self.assertNotIn("my way", self.skill_md("x").read_text(encoding="utf-8"))
         self.assertEqual((self.get(item).version, self.proposed()), (item.version, []))
 
+    def test_a_rejection_during_the_sync_that_judges_the_edit_is_not_undone(self):
+        item = self.edited()
+        [proposal] = self.proposed()
+        real = edits._Detector._propose
+
+        def reject_first(detector, *args, **kw):
+            review.reject(self.conn, self.env.paths, proposal.id)
+            return real(detector, *args, **kw)
+
+        with mock.patch.object(edits._Detector, "_propose", reject_first):
+            written = self.run_sync().written
+        self.assertEqual(self.proposed(), [])
+        written += self.run_sync().written
+        self.assertEqual(written, [PREFIX + "x"])  # the stored version, written back once
+        self.assertNotIn("my way", self.skill_md("x").read_text(encoding="utf-8"))
+        self.assertEqual((self.get(item).version, self.proposed()), (item.version, []))
+
     def test_putting_the_folder_back_drops_the_proposal(self):
         self.edited()
         self.edit_skill_md("x", "1. Do x my way.", "1. Do x.")
@@ -832,6 +877,31 @@ class ProposeTest(ChangesCase):
                 assert parsed is not None
                 self.assertEqual((parsed.item_id, "my way" in text), (target, True))
                 self.assertEqual(self.proposed(), [])
+
+    def test_an_edit_after_accepting_a_copy_is_proposed_for_the_copy(self):
+        root2 = fake_repo(self.work / "other", remote="https://example.test/acme/other.git")
+        repo2 = resolve_repo(str(root2))
+        shared = self.valid("shared", repos=[self.repo.id, repo2.id])
+        self.run_sync()
+        self.edit_skill_md("shared", "1. Do shared.", "1. Do shared my way.")
+        self.run_sync()
+        [first] = self.proposed()
+        fork = self.accept(first)
+        self.assertNotEqual(fork, shared.id)
+        self.edit_skill_md("shared", "1. Do shared my way.", "1. Do shared my way, twice.")
+        report = self.run_sync()
+        self.assertEqual(report.conflicts, [])
+        [second] = self.proposed()
+        self.assertEqual(second.item_id, fork)
+        self.assertIn("twice", second.body)
+        self.accept(second)
+        report = self.run_sync()
+        self.assertEqual((report.written, report.conflicts), ([PREFIX + "shared"], []))
+        text = self.skill_md("shared").read_text(encoding="utf-8")
+        parsed = parse_skill_md(text)
+        assert parsed is not None
+        self.assertEqual((parsed.item_id, "twice" in text), (fork, True))
+        self.assertEqual((self.run_sync().written, self.proposed()), ([], []))
 
     def before_its_transaction(self, action: Callable[[sqlite3.Connection], object]):
         """Run `action` on a second connection when this connection next opens a write
@@ -940,7 +1010,8 @@ class CheckoutTest(ChangesCase):
         report = self.run_sync(repo=self.wt_repo)
         self.assertEqual((report.tombstoned, report.written), ([], [PREFIX + "b"]))
         self.assertEqual(self.tombstoned_here(), [])
-        self.assertEqual(self.read_id("b"), b.id)
+        parsed = parse_skill_md((self.wt_folder("b") / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertEqual(parsed.item_id if parsed else None, b.id)
 
 
 class NoSkillsFolderTest(ChangesCase):

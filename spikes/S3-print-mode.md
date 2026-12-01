@@ -7,8 +7,9 @@ Owner-run. Confirms that the argument list in `claudalyst/runner.py` (`print_mod
 1. Run `claude --help` and compare it with `print_mode_argv` flag by flag: `-p`, `--model`, `--effort`, `--max-turns`, `--tools`, `--disallowedTools`, `--output-format`, `--json-schema`, `--no-session-persistence`. Note any flag that is missing, renamed or takes a different value form.
 2. From an empty scratch folder, run one call with exactly that argument list, a tiny schema (for example an object with one string property) and a short prompt on stdin. Make sure `CLAUDE_CODE_EFFORT_LEVEL` is unset in that shell.
 3. Record the envelope's top-level keys, and whether `structured_output` is present.
-4. Check that no session file was created for the call, and that the reply used no tool.
-5. When a usage-limit failure next occurs, record the exact text, the exit code, and whether `is_error` and `api_error_status` are set. Note whether a reset time follows a `|`.
+4. Check that no session file was created for the call.
+5. Control: run the same prompt style without `--tools` and `--disallowedTools`, asking for something that needs a harmless built-in tool (for example, reading a named scratch file) and, if an MCP server is configured, a harmless MCP tool. Confirm both are used. Then run the same prompts with the exact `print_mode_argv` and confirm neither tool is available.
+6. When a usage-limit failure next occurs, record the exact text, the exit code, and whether `is_error` and `api_error_status` are set. Note whether a reset time follows a `|`.
 
 ## Expected
 

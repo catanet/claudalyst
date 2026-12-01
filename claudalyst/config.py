@@ -155,7 +155,7 @@ def load_config(path: Path) -> Config:
     try:
         with open(str(path), encoding="utf-8") as handle:
             raw = json.load(handle)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # RecursionError: nested past the parser
         return Config()
     if not isinstance(raw, dict):
         return Config()

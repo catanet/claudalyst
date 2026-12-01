@@ -5,9 +5,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from claudalyst import fsutil
-from claudalyst.paths import (MARKER_TEXT, PURGE_STALE_S, ensure_dirs, purge_in_progress,
-                              store_paths, store_root)
+from claudalyst import fsutil, paths
+from claudalyst.paths import (MARKER_TEXT, PURGE_STALE_S, ensure_dirs, home_from_env,
+                              purge_in_progress, store_paths, store_root)
 
 
 class StoreRootTests(unittest.TestCase):
@@ -38,6 +38,20 @@ class StoreRootTests(unittest.TestCase):
             old = time.time() - PURGE_STALE_S - 5
             os.utime(str(p.purging), (old, old))
             self.assertFalse(purge_in_progress(p))  # a purge that died does not block forever
+
+    def test_a_relative_home_never_names_the_store(self):
+        account_home = os.path.abspath(os.sep + "account-home")
+        with mock.patch.object(paths, "_account_home", return_value=account_home):
+            for env in ({"HOME": "rel"}, {"HOME": "rel", "USERPROFILE": "rel"}, {}):
+                home = home_from_env(env)
+                self.assertEqual(home, Path(account_home))
+                assert home is not None
+                self.assertTrue(store_root(env, "linux", home).is_absolute())
+            self.assertEqual(home_from_env({"HOME": account_home + "2"}),
+                             Path(account_home + "2"))
+        for fallback in (None, "rel"):
+            with mock.patch.object(paths, "_account_home", return_value=fallback):
+                self.assertIsNone(home_from_env({"HOME": "rel"}))
 
     def test_store_root_ignores_config_dir(self):
         self.assertEqual(

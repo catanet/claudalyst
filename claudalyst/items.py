@@ -192,7 +192,7 @@ def _set_repos(conn: sqlite3.Connection, item_id: str, repos: List[str]) -> None
 _CONTENT_FIELDS = ("text", "why", "name", "description", "body", "files", "requirements")
 _ROW_FIELDS = _CONTENT_FIELDS + (
     "status", "user_scope", "origin_repo", "tied_to", "created_by_claudalyst",
-    "replaced_by", "not_shown", "stale_flag", "forked_from", "user_pending")
+    "replaced_by", "stale_flag", "forked_from", "user_pending")
 
 
 def _written_at(conn: sqlite3.Connection, old: "Item") -> float:
@@ -234,8 +234,8 @@ def put(conn: sqlite3.Connection, item: Item) -> None:
     and a repository added or removed gets a `repo-added` or `repo-removed` change
     record; `version` advances, and the previous content is
     kept in `versions`, only when the text, why, name, description, body, files or
-    requirements changed. The counters kept by `add_evidence`, `bump` and `record_load`
-    are left as stored. Checking a new item against tombstones is the caller's job
+    requirements changed. The counters kept by `add_evidence`, `bump` and `record_load`,
+    and the `not_shown` flag kept by `set_not_shown`, are left as stored. Checking a new item against tombstones is the caller's job
     through `is_tombstoned`.
 
     After the transaction commits the object is refreshed from the stored row; when
@@ -296,13 +296,13 @@ def put(conn: sqlite3.Connection, item: Item) -> None:
                 "UPDATE items SET status = ?, user_scope = ?, requirements = ?, "
                 "origin_repo = ?, text = ?, why = ?, tied_to = ?, name = ?, "
                 "description = ?, body = ?, files = ?, created_by_claudalyst = ?, "
-                "version = ?, replaced_by = ?, not_shown = ?, stale_flag = ?, "
+                "version = ?, replaced_by = ?, stale_flag = ?, "
                 "forked_from = ?, user_pending = ? WHERE id = ?",
                 (item.status, int(item.user_scope),
                  json.dumps(list(item.requirements)), item.origin_repo, item.text,
                  item.why, item.tied_to, item.name, item.description, item.body,
                  json.dumps(dict(item.files)), int(item.created_by_claudalyst),
-                 version, item.replaced_by, int(item.not_shown),
+                 version, item.replaced_by,
                  int(item.stale_flag), item.forked_from, int(item.user_pending), item.id))
             _bump_revision(conn, item.id, now)
             action = "updated"
@@ -722,11 +722,16 @@ def mirror_files(paths: StorePaths, item: Item) -> None:
     write_skill_folder(folder, _render(item), item.files)
 
 
+def _raise(error: OSError) -> None:
+    raise error
+
+
 def _mirror_listing(folder: Path) -> Set[str]:
     """Every entry under the folder that is not a folder (links included, never followed), as
-    a path relative to it with `/` separators."""
+    a path relative to it with `/` separators. A folder that cannot be listed raises
+    `OSError`, so an unreadable part is never taken for an empty one."""
     found = set()  # type: Set[str]
-    for current, dirs, names in os.walk(str(folder)):
+    for current, dirs, names in os.walk(str(folder), onerror=_raise):
         base = Path(current).relative_to(folder)
         for name in names + [d for d in dirs if os.path.islink(os.path.join(current, d))]:
             found.add((base / name).as_posix())
@@ -739,7 +744,8 @@ def _prune_mirror(folder: Path, item: Item) -> None:
         return
     for rel in sorted(_mirror_listing(folder) - ({"SKILL.md"} | set(item.files))):
         os.unlink(str(folder / rel))
-    for current, _, _ in sorted(os.walk(str(folder)), key=lambda w: -len(w[0])):
+    for current, _, _ in sorted(os.walk(str(folder), onerror=_raise),
+                                key=lambda w: -len(w[0])):
         if Path(current) != folder and not os.path.islink(current):
             try:
                 os.rmdir(current)

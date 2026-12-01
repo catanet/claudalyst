@@ -2,7 +2,6 @@ import json
 import os
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List
@@ -155,14 +154,21 @@ class TestCliRunner(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "pid liveness check is POSIX-only")
     def test_slow_run_times_out_and_is_killed(self):
-        r, log = self.runner("slow")
-        with self.assertRaises(RunnerTimeout) as caught:
-            self.call(r, timeout=0.3)
+        r, _log = self.runner("slow")
+        started = []  # type: List[Any]
+        real = runner.subprocess.Popen
+
+        def spawn(*args: Any, **kwargs: Any) -> Any:
+            started.append(real(*args, **kwargs))
+            return started[-1]
+
+        with mock.patch.object(runner.subprocess, "Popen", side_effect=spawn):
+            with self.assertRaises(RunnerTimeout) as caught:
+                self.call(r, timeout=0.3)
         # nothing was printed before the deadline: no answer was reached
         self.assertIsInstance(caught.exception, TransientError)
-        logged = read_log(log)
-        if logged:
-            self.assertFalse(alive(logged[0]["pid"]))
+        [proc] = started
+        self.assertIsNotNone(proc.poll())  # stopped whether or not it got to log anything
 
     @unittest.skipIf(os.name == "nt", "pid liveness check is POSIX-only")
     def test_output_over_the_limit_is_malformed_and_the_child_is_killed(self):
@@ -229,21 +235,14 @@ class TestClassifyAndParse(unittest.TestCase):
         self.assertIs(type(err), RunnerError)
 
     def test_retry_after_is_seconds_from_now_and_clamped(self):
-        now = time.time()
-        err = typed(classify_failure(1, "", "usage limit reached|%d" % int(now + 600)),
-                    UsageLimitError)
-        assert err.retry_after is not None
-        self.assertGreater(err.retry_after, 500)
-        self.assertLessEqual(err.retry_after, 600)
-        past = typed(classify_failure(1, "", "usage limit reached|%d" % int(now - 5000)),
-                     UsageLimitError)
-        assert past.retry_after is not None
-        self.assertGreater(past.retry_after, 0)
-        self.assertLess(past.retry_after, 60)
-        far = typed(classify_failure(1, "", "usage limit reached|%d" % int(now + 10 ** 8)),
-                    UsageLimitError)
-        assert far.retry_after is not None
-        self.assertLessEqual(far.retry_after, 7 * 24 * 3600)
+        now = 1700000000
+        cases = ((now + 600, 600.0), (now - 5000, runner.MIN_RETRY_AFTER),
+                 (now + 10 ** 8, runner.MAX_RETRY_AFTER), ((now + 90) * 1000, 90.0))
+        with mock.patch("claudalyst.runner.time.time", return_value=float(now)):
+            for epoch, expected in cases:
+                err = typed(classify_failure(1, "", "usage limit reached|%d" % epoch),
+                            UsageLimitError)
+                self.assertEqual(err.retry_after, expected, epoch)
 
     def test_result_text_is_the_fallback_answer(self):
         out = json.dumps({"type": "result", "is_error": False, "result": '{"k": 2}'})
@@ -319,9 +318,10 @@ class TestFileRunner(unittest.TestCase):
             out = folder / "out" / (key + ".json")
             out.write_text('{"ok": true}', encoding="utf-8")
             self.assertEqual(r.run("the prompt", **kw), {"ok": True})
-            out.write_text("{nope", encoding="utf-8")
-            with self.assertRaises(MalformedOutput):
-                r.run("the prompt", **kw)
+            for bad in (b"{nope", b"\xff\xfe{"):  # not JSON, not UTF-8
+                out.write_bytes(bad)
+                with self.assertRaises(MalformedOutput):
+                    r.run("the prompt", **kw)
 
     @unittest.skipIf(os.name == "nt", "POSIX modes")
     def test_folders_are_private_and_no_temporary_file_remains(self):

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 from unittest import mock
 
-from claudalyst import db, items, materialized, safedir, sync
+from claudalyst import db, deliver, items, materialized, safedir, sync
 from claudalyst.config import Config, load_config
 from claudalyst.identity import Repo, repo_id_for, resolve_repo
 from claudalyst.items import Item
@@ -252,15 +252,53 @@ class MaterializeTest(SyncCase):
                 [row] = [r for r in self.rows() if r[1] == item.id]
                 self.assertEqual(sorted(json.loads(row[5])), ["SKILL.md", "notes/guide.md"])
 
+    def test_a_dropped_folder_in_the_way_of_a_new_file_is_replaced(self):
+        for interrupted in (False, True):
+            with self.subTest(interrupted=interrupted):
+                name = "y" if interrupted else "x"
+                item = self.skill(name, files={"notes/deep/guide.md": "g", "notes/a.md": "a"})
+                self.run_sync()
+                item.files = {"notes": "n"}
+                items.put(self.conn, item)
+                if interrupted:
+                    with self.failing("write", when=lambda leaf: leaf == "notes"):
+                        self.assertEqual(self.run_sync().kinds(PREFIX + name), [sync.IO_ERROR])
+                report = self.run_sync()
+                self.assertEqual((report.written, report.conflicts), ([PREFIX + name], []))
+                self.assertEqual((self.folder(name) / "notes").read_text(encoding="utf-8"), "n")
+                [row] = [r for r in self.rows() if r[1] == item.id]
+                self.assertEqual(sorted(json.loads(row[5])), ["SKILL.md", "notes"])
+
+    def test_a_user_file_in_a_dropped_folder_in_the_way_of_a_new_file_stays(self):
+        item = self.skill("x", files={"notes/guide.md": "g"})
+        self.run_sync()
+        mine = self.folder("x") / "notes" / "mine.txt"
+        mine.write_text("mine", encoding="utf-8")
+        item.files = {"notes": "n"}
+        items.put(self.conn, item)
+        for _ in range(2):
+            self.assertEqual(self.run_sync().kinds(PREFIX + "x"), [sync.FOREIGN_FILE])
+            self.assertEqual(mine.read_text(encoding="utf-8"), "mine")
+
+    def test_a_changed_file_in_a_dropped_folder_in_the_way_of_a_new_file_stays(self):
+        item = self.skill("x", files={"notes/guide.md": "g"})
+        self.run_sync()
+        guide = self.folder("x") / "notes" / "guide.md"
+        guide.write_text("mine", encoding="utf-8")
+        item.files = {"notes": "n"}
+        items.put(self.conn, item)
+        self.assertNotIn(PREFIX + "x", self.run_sync().written)
+        self.assertEqual(guide.read_text(encoding="utf-8"), "mine")
+
     def test_a_changed_file_in_the_way_of_a_new_folder_stays(self):
         item = self.skill("x", files={"notes": "n"})
         self.run_sync()
         (self.folder("x") / "notes").write_text("mine", encoding="utf-8")
         item.files = {"notes/guide.md": "g"}
         items.put(self.conn, item)
-        # the fixture's body lacks the skill sections, so the edit is not imported either
-        self.assertCountEqual(self.run_sync().kinds(PREFIX + "x"),
-                              [sync.EDIT_REJECTED, sync.FOREIGN_FILE])
+        # the fixture's body lacks the skill sections, so the edit is rejected and the folder
+        # left alone
+        self.assertEqual(self.run_sync().kinds(PREFIX + "x"), [sync.EDIT_REJECTED])
         self.assertEqual((self.folder("x") / "notes").read_text(encoding="utf-8"), "mine")
 
     def test_scope_status_and_environment_decide_the_set(self):
@@ -475,8 +513,9 @@ class OwnershipTest(SyncCase):
         items.put(self.conn, item)
         report = self.run_sync()
         self.assertEqual((self.folder("x") / "SKILL.md").read_text(encoding="utf-8"), edited)
-        # the fixture's body lacks the skill sections, so the edit is not imported either
-        self.assertCountEqual(report.kinds(PREFIX + "x"), [sync.EDIT_REJECTED, sync.FOREIGN_FILE])
+        # the fixture's body lacks the skill sections, so the edit is rejected and the folder
+        # left alone
+        self.assertEqual(report.kinds(PREFIX + "x"), [sync.EDIT_REJECTED])
 
     def test_user_file_added_to_a_learned_folder_survives(self):
         item = self.skill("x")
@@ -771,6 +810,15 @@ class FailureTest(SyncCase):
         skill_md = (self.folder("x") / "SKILL.md").read_text(encoding="utf-8")
         self.assertEqual(json.loads(row[5]), {"SKILL.md": sha(skill_md), "a.md": sha("a2")})
         self.assertEqual(self.states(), [(PREFIX + "x", "done")])
+
+    def test_a_skills_folder_that_cannot_be_listed_fails_the_run_and_indexes_the_skill(self):
+        item = self.skill("x")
+        with self.failing("listdir"):
+            report = self.run_sync()
+        self.assertTrue(report.failed)
+        self.assertEqual(report.written, [])
+        index = deliver.index_skills(self.conn, self.repo, report, "os:linux")
+        self.assertEqual([i.id for i in index or []], [item.id])
 
     def check_failure_at(self, method, nth):
         item, before = self.update_fixture()
@@ -1249,8 +1297,8 @@ class ChangedFileTest(SyncCase):
         items.put(self.conn, item)
         report = self.run_sync()
         self.assertEqual((self.folder("x") / "gone.md").read_text(encoding="utf-8"), "mine")
-        self.assertCountEqual(report.kinds(PREFIX + "x"), [sync.EDIT_REJECTED, sync.FOREIGN_FILE])
-        self.assertIn(PREFIX + "x", report.written)
+        self.assertEqual(report.kinds(PREFIX + "x"), [sync.EDIT_REJECTED])
+        self.assertNotIn(PREFIX + "x", report.written)  # a rejected edit's folder is left alone
 
 
 class FrontmatterTest(SyncCase):

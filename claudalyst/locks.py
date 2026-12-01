@@ -94,7 +94,8 @@ class Lock:
     renamed to a name only the caller knows, and the renamed file is checked before it is
     removed; a file that turns out not to be the expected one is linked back. Among
     processes that judged the same stale lock, a claim file named for the lock's content
-    and holding the taker's token lets only one of them proceed.
+    and holding the taker's token lets only one of them proceed; a taker that finds the
+    lock changed removes its own claim the same way.
 
     Gaps that file operations cannot close, so a holder that writes shared state
     should check held() first:
@@ -229,6 +230,32 @@ class Lock:
             except OSError:
                 pass
 
+    def _drop_claim(self, claim: Path) -> None:
+        """Remove this taker's claim after a takeover it did not complete, so the next
+        taker of the same content is not held up until the sweep; a claim holding another
+        token is left (and linked back if it was moved aside meanwhile)."""
+        token = self._token
+        if not token:
+            return
+        text, _ = self._read(claim)
+        if text != token:
+            return
+        moved = self._side("release")
+        try:
+            os.rename(str(claim), str(moved))
+        except OSError:
+            return
+        text, _ = self._read(moved)
+        if text != token:
+            try:
+                os.link(str(moved), str(claim))
+            except OSError:
+                pass
+        try:
+            moved.unlink()
+        except OSError:
+            pass
+
     def _take_over(self, judged: Tuple[str, float]) -> bool:
         """Replace the lock judged stale (content and modification time); False if it
         changed meanwhile, including a refresh, or another process is taking it over."""
@@ -253,10 +280,12 @@ class Lock:
         try:
             os.rename(str(self.path), str(moved))
         except OSError:
+            self._drop_claim(claim)
             return False
         text, mtime = self._read(moved)  # a rename keeps the modification time
         if text != judged_text or mtime != judged_mtime:
             self._put_back(moved)
+            self._drop_claim(claim)
             return False
         try:
             moved.unlink()

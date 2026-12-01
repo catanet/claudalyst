@@ -1,10 +1,15 @@
+import contextlib
 import json
 import os
 import random
-import time
+import re
 import uuid
 import unittest
+from typing import Any, Callable, List
+from unittest import mock
 
+from claudalyst import scrub as scrub_module
+from claudalyst.locks import Lock
 from claudalyst.log import log
 from claudalyst.paths import store_paths
 from claudalyst.scrub import find_secret, has_home_path, scrub
@@ -151,13 +156,12 @@ class TestLeakRegressions(unittest.TestCase):
         self.assertTrue(has_home_path("'C:\\\\Users\\\\a'", "/nowhere/x"))
 
     def test_pathological_input_is_linear(self):
+        def work(text):
+            scrub(text, "/tmp/h")
+            find_secret(text)
         for unit in ("a.a.a.", "a-a-a-", "a:a:a:", "a://a:"):
-            def work(n, unit=unit):
-                text = unit * n
-                scrub(text, "/tmp/h")
-                find_secret(text)
             with self.subTest(unit=unit):
-                _grows_linearly(self, work, 300)
+                _scans_grow_linearly(self, lambda n, unit=unit: unit * n, work, 300)
 
 
 _B64 = _ALNUM + "+/"
@@ -249,17 +253,58 @@ def _ordinary_texts():
     ]
 
 
-def _grows_linearly(test, work, small, runs=3):
-    """Time work(n) at small and 4 * small (best of runs); a quadratic cost fails."""
-    def best(n):
-        times = []
-        for _ in range(runs):
-            start = time.perf_counter()
-            work(n)
-            times.append(time.perf_counter() - start)
-        return min(times)
-    t_small, t_large = best(small), best(4 * small)
-    test.assertLess(t_large, 10 * t_small + 0.02)
+class _CountingPattern:
+    """A compiled pattern that adds one per call, plus the length of each string
+    argument, to a shared tally before delegating to the real pattern."""
+
+    def __init__(self, pattern: Any, tally: List[int]):
+        self._pattern = pattern
+        self._tally = tally
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._pattern, name)
+        if not callable(attr):
+            return attr
+
+        def counted(*args: Any, **kwargs: Any) -> Any:
+            self._tally[0] += 1 + sum(len(a) for a in args if isinstance(a, str))
+            return attr(*args, **kwargs)
+        return counted
+
+
+def _scan_cost(run: Callable[[], Any]) -> int:
+    """Calls plus characters handed to the scrubber's patterns while run() executes."""
+    tally = [0]
+
+    def wrap(pattern: Any) -> Any:
+        return None if pattern is None else _CountingPattern(pattern, tally)
+
+    real_home_regex = scrub_module._home_regex
+    with contextlib.ExitStack() as stack:
+        for name, value in list(vars(scrub_module).items()):
+            if isinstance(value, re.Pattern):
+                stack.enter_context(mock.patch.object(scrub_module, name, wrap(value)))
+        stack.enter_context(mock.patch.object(
+            scrub_module, "_PATTERNS", [(n, wrap(p), r) for n, p, r in scrub_module._PATTERNS]))
+        stack.enter_context(mock.patch.object(
+            scrub_module, "_HOME_PATTERNS", [wrap(p) for p in scrub_module._HOME_PATTERNS]))
+        stack.enter_context(mock.patch.object(
+            scrub_module, "_home_regex", lambda home: wrap(real_home_regex(home))))
+        run()
+    return tally[0]
+
+
+def _scans_grow_linearly(test, make, work, small):
+    """Count the pattern work of work(make(n)) at small and 4 * small; a quadratic cost fails.
+
+    The inputs are built before counting. Work inside a single regex call (backtracking)
+    is not counted, only the calls and the characters each one is handed.
+    """
+    small_text, large_text = make(small), make(4 * small)
+    cost_small = _scan_cost(lambda: work(small_text))
+    cost_large = _scan_cost(lambda: work(large_text))
+    test.assertGreater(cost_small, 0)
+    test.assertLess(cost_large, 6 * cost_small)
 
 
 class TestEntropyBattery(unittest.TestCase):
@@ -351,7 +396,7 @@ class TestEntropyBattery(unittest.TestCase):
         }
         for name, make in makers.items():
             with self.subTest(case=name):
-                _grows_linearly(self, lambda n: scrub(make(n), "/tmp/h/me"), 2000)
+                _scans_grow_linearly(self, make, lambda text: scrub(text, "/tmp/h/me"), 2000)
 
 
 class TestLog(unittest.TestCase):
@@ -373,6 +418,72 @@ class TestLog(unittest.TestCase):
             log(env.paths, "after")
             self.assertTrue((env.paths.logs / "claudalyst.log.1").exists())
             self.assertLess(path.stat().st_size, 1024 * 1024)
+
+    def oversized(self, env: Any) -> Any:
+        path = env.paths.logs / "claudalyst.log"
+        path.write_text("x" * (1024 * 1024 + 1), encoding="utf-8")
+        (env.paths.logs / "claudalyst.log.1").write_text("history\n", encoding="utf-8")
+        return path
+
+    def test_a_held_rotation_lock_skips_rotation_and_still_appends(self):
+        with temp_env() as env:
+            path = self.oversized(env)
+            other = Lock(env.paths.logs / "claudalyst.log.lock", 60.0)
+            self.assertTrue(other.acquire())  # another process is rotating
+            log(env.paths, "after")
+            other.release()
+            self.assertEqual((env.paths.logs / "claudalyst.log.1").read_text(encoding="utf-8"),
+                             "history\n")
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")[1024 * 1024 + 1:])
+                             ["event"], "after")
+
+    def test_a_log_rotated_by_another_process_meanwhile_is_not_rotated_again(self):
+        with temp_env() as env:
+            path = self.oversized(env)
+            real = Lock.acquire
+            calls = []  # type: List[Lock]
+
+            def rotated_first(lock: Lock) -> bool:
+                calls.append(lock)
+                os.replace(str(path), str(env.paths.logs / "claudalyst.log.1"))
+                return real(lock)  # the other process rotated between the size check and here
+
+            with mock.patch.object(Lock, "acquire", rotated_first):
+                log(env.paths, "after")
+            self.assertEqual(len(calls), 1)
+            self.assertEqual((env.paths.logs / "claudalyst.log.1").stat().st_size,
+                             1024 * 1024 + 1)
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["event"], "after")
+
+    def test_a_rotation_lock_lost_before_the_move_skips_rotation_and_still_appends(self):
+        with temp_env() as env:
+            path = self.oversized(env)
+            lock_path = env.paths.logs / "claudalyst.log.lock"
+            real = Lock.acquire
+
+            def taken_over_after(lock: Lock) -> bool:
+                taken = real(lock)  # then this process stalls and another takes the lock over
+                lock_path.write_text(json.dumps({"host": "h", "pid": 1, "time": 0.0,
+                                                 "token": "other"}), encoding="utf-8")
+                return taken
+
+            with mock.patch.object(Lock, "acquire", taken_over_after):
+                log(env.paths, "after")
+            self.assertEqual((env.paths.logs / "claudalyst.log.1").read_text(encoding="utf-8"),
+                             "history\n")
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8")[1024 * 1024 + 1:])
+                             ["event"], "after")
+
+    def test_a_stale_rotation_lock_is_taken_over(self):
+        with temp_env() as env:
+            path = self.oversized(env)
+            stale = env.paths.logs / "claudalyst.log.lock"
+            stale.write_text(json.dumps({"host": "elsewhere", "pid": 1, "time": 0.0,
+                                         "token": "t"}), encoding="utf-8")
+            os.utime(str(stale), (0.0, 0.0))
+            log(env.paths, "after")
+            self.assertLess(path.stat().st_size, 1024 * 1024)
+            self.assertFalse(stale.exists())
 
     @unittest.skipIf(os.name == "nt", "POSIX file modes")
     def test_log_file_is_private(self):

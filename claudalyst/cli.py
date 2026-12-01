@@ -33,8 +33,8 @@ from .identity import Repo, inside, resolve_repo
 from .locks import Lock
 from .log import LOG_NAME, log
 from .materialized import checkouts
-from .paths import (MARKER_TEXT, StorePaths, current_platform, ensure_dirs, purge_in_progress,
-                    store_paths, store_root)
+from .paths import (MARKER_TEXT, StorePaths, current_platform, ensure_dirs, home_from_env,
+                    purge_in_progress, store_paths, store_root)
 from .profile import environment_tag
 from .rules import tilde
 from .scrub import scrub
@@ -95,7 +95,9 @@ def _refuse(stdout: TextIO, code: str, rc: int = 1) -> int:
 
 def _parse(args: Sequence[str], valued: Tuple[str, ...] = (),
            switches: Tuple[str, ...] = ()) -> Tuple[List[str], Dict[str, Any]]:
-    """Positional words and options; an unknown or repeated option is a usage error."""
+    """Positional words and options; an unknown or repeated option is a usage error, and so
+    is a valued option whose value is one of the command's own options (`--hint --session`).
+    A value that only starts with '-' is kept."""
     words = []  # type: List[str]
     options = {}  # type: Dict[str, Any]
     rest = iter(args)
@@ -106,7 +108,7 @@ def _parse(args: Sequence[str], valued: Tuple[str, ...] = (),
             options[arg] = True
         elif arg in valued and arg not in options:
             value = next(rest, None)
-            if value is None:
+            if value is None or value in valued or value in switches:
                 raise _Usage()
             options[arg] = value
         else:
@@ -134,6 +136,14 @@ def _repo(options: Mapping[str, Any]) -> Optional[str]:
     return str(value)
 
 
+def _home(env: Mapping[str, str]) -> Path:
+    """The home folder (`paths.home_from_env`); refused as `home-unknown` without one."""
+    home = home_from_env(env)
+    if home is None:
+        raise review.Refused("home-unknown")
+    return home
+
+
 class _Context:
     """The store a command works on."""
 
@@ -141,7 +151,7 @@ class _Context:
         """`create` makes the store's folders first, before anything is read, logged or
         locked; `status` and `purge` do not create a store."""
         self.env = env
-        self.home = Path(env.get("HOME") or env.get("USERPROFILE") or Path.home())
+        self.home = _home(env)
         self.paths = store_paths(store_root(env, current_platform(), self.home))
         if create:
             if purge_in_progress(self.paths):
@@ -587,18 +597,31 @@ def _skip_paused_period(conn: sqlite3.Connection, repo_id: str,
     transcript's current complete size, so the bytes written while learning was paused are
     never learned from. A session ran during the pause when it started at or after
     `paused_at` or its transcript changed since then; an older session keeps its offset, for
-    `backfill`. Without a recorded pause time every session is advanced."""
+    `backfill`. Without a recorded pause time every session is advanced. A session whose row
+    was last seen before the pause is older unless its transcript's `stat` shows a change
+    since then; one whose `stat` fails keeps its offset and is never marked. A missing
+    transcript (or a path through a file) is passed over; one that ran during the pause but
+    cannot be read is marked (`hook.UNMEASURED`), so its first size measurement afterwards
+    ends the paused period instead (`hook.enqueue_segment`). A measurement here ends any mark
+    an earlier resume left."""
     for row in conn.execute("SELECT session_id, transcript_path, last_seen FROM sessions "
                             "WHERE repo_id = ?", (repo_id,)).fetchall():
         path = Path(db.session_path(row["transcript_path"]))
-        try:
-            if (paused_at is not None and row["last_seen"] < paused_at
-                    and os.stat(str(path)).st_mtime < paused_at - MTIME_SLACK_S):
+        if paused_at is not None and row["last_seen"] < paused_at:
+            try:
+                if os.stat(str(path)).st_mtime < paused_at - MTIME_SLACK_S:
+                    continue
+            except OSError:
                 continue
+        try:
             end = complete_size(path)
-        except OSError:
+        except (FileNotFoundError, NotADirectoryError):
             continue
-        db.ledger_mark_enqueued(conn, row["session_id"], end)
+        except OSError:
+            db.meta_set(conn, hook.UNMEASURED + row["session_id"], "1")
+            continue
+        conn.execute("DELETE FROM meta WHERE key = ?", (hook.UNMEASURED + row["session_id"],))
+        db.ledger_skip(conn, row["session_id"], end)
 
 
 def _pause(args: Sequence[str], ctx: _Context, stdout: TextIO, paused: bool) -> int:
@@ -913,17 +936,29 @@ def _is_store(paths: StorePaths) -> bool:
     return version >= 1
 
 
-def _purge_checkout(ctx: _Context, conn: sqlite3.Connection, repo_id: str, root: str) -> bool:
+def _purge_checkout(ctx: _Context, conn: sqlite3.Connection, repo_id: str,
+                    root: str) -> Tuple[bool, List[Path]]:
     """Remove the learned folders of one checkout of a repository (`sync.remove_all_learned`).
-    False when the lock was busy or a removal failed or met a link: the rows are then still the
-    record of which folders are ours."""
+    Returns whether that finished, and the folders kept because they hold files the user
+    changed or added (`user-files-kept`). Not finished when the lock was busy or a removal
+    failed or met a link: the rows are then still the record of which folders are ours."""
     row = db.repo_get(conn, repo_id)
     repo = (Repo(repo_id, "path", "", root, None) if row is None
             else Repo(row.id, row.kind, row.identity, root, row.common_dir))
-    report = sync.remove_all_learned(conn, ctx.paths, repo, ctx.home,
-                                     ctx.home / ".claude" / "skills")
+    user_skills = ctx.home / ".claude" / "skills"
+    report = sync.remove_all_learned(conn, ctx.paths, repo, ctx.home, user_skills)
+    skills = sync.skills_dir_for(repo, ctx.home, user_skills)
+    kept = [skills / c.folder for c in report.conflicts
+            if c.kind == sync.USER_FILES_KEPT and skills is not None]
     return not report.busy and not any(
-        c.kind in (sync.UNSAFE_PATH, sync.IO_ERROR) for c in report.conflicts)
+        c.kind in (sync.UNSAFE_PATH, sync.IO_ERROR) for c in report.conflicts), kept
+
+
+def _shown_path(path: Path, home: Path) -> str:
+    """A path for one output line: under the home folder as `~/...`, quoted as JSON when it
+    holds a character that cannot be printed (a line break, say)."""
+    text = tilde(str(path), home)
+    return text if text.isprintable() else json.dumps(text)
 
 
 def _unlink(path: Path) -> None:
@@ -1059,15 +1094,22 @@ def _purge(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
     if hold is None:
         raise review.Refused("store-busy")
     try:
-        _purge_held(ctx)
+        kept = _purge_held(ctx, hold)
     finally:
         hold()
     _say(stdout, "purged")
+    for folder in kept:
+        _say(stdout, "kept %s: it holds files changed or added since Claudalyst wrote it; "
+                     "delete it by hand" % _shown_path(folder, ctx.home))
     return 0
 
 
-def _purge_held(ctx: _Context) -> None:
-    """The purge itself, under the exclusive store-lifetime hold."""
+def _purge_held(ctx: _Context, hold: lifetime.ExclusiveHold) -> List[Path]:
+    """The purge itself, under the exclusive store-lifetime hold, which it refreshes before
+    each checkout; the learned folders kept for the user's files. A hold found lost at a
+    refresh (another purge took it over) stops the purge there, and right before the store is
+    removed, a shared holder that got in meanwhile (`hold.confirm`) stops it too: both refuse
+    it as `store-busy`, with the store and its marker kept for a retry."""
     locks = _take_store_locks(ctx)
     if locks is None:
         raise review.Refused("store-busy")
@@ -1079,11 +1121,19 @@ def _purge_held(ctx: _Context) -> None:
     try:
         _mark_purging(ctx.paths)
         complete = True
+        kept = []  # type: List[Path]
         with closing(ctx.connect()) as conn:
             for repo_id, root in checkouts(conn):  # a main checkout, its work trees, clones
-                complete = _purge_checkout(ctx, conn, repo_id, root) and complete
+                if not hold.refresh():
+                    raise review.Refused("store-busy")
+                done, left = _purge_checkout(ctx, conn, repo_id, root)
+                complete = done and complete
+                kept.extend(left)
+        if not hold.confirm():
+            raise review.Refused("store-busy")
         if not complete or not _remove_store(ctx.paths, release):
             raise review.Refused("purge-incomplete")
+        return kept
     finally:
         release()
         try:
@@ -1107,8 +1157,7 @@ def _dispatch(command: str, args: Sequence[str], env: Mapping[str, str], stdout:
         raise _Usage()
     if command == "purge":
         return _dispatch_held(command, args, env, stdout, progress, stdin)
-    home = Path(env.get("HOME") or env.get("USERPROFILE") or Path.home())
-    paths = store_paths(store_root(env, current_platform(), home))
+    paths = store_paths(store_root(env, current_platform(), _home(env)))
     if not paths.root.exists() and (command == "status" or (command == "config" and not args)):
         return _dispatch_held(command, args, env, stdout, progress, stdin)
     with lifetime.shared(paths) as held:

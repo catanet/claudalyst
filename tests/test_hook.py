@@ -10,13 +10,14 @@ from contextlib import ExitStack, closing
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
-from claudalyst import db, deliver, hook, items, jobs, lifetime, upkeep_due, worker
+from claudalyst import db, deliver, hook, items, jobs, lifetime, paths, upkeep_due, worker
 from claudalyst.config import INITIALIZED, Config
 from claudalyst.identity import Repo, resolve_repo
 from claudalyst.locks import Lock
+from claudalyst.log import log
 from claudalyst.paths import current_platform
 from claudalyst.profile import environment_tag
 from claudalyst.rules import NOTICE_PREFIX
@@ -258,6 +259,17 @@ class TestSessionStart(HookCase):
         self.assertEqual(len(self.spawned), 1)
         self.assertEqual(self.spawned[0].argv[-3:], ["worker", "--account", "default"])
         self.assertEqual(self.spawned[0].env["CLAUDALYST_HOME"], str(self.te.paths.root))
+
+    def test_the_pending_check_reads_no_job_file(self) -> None:
+        repo, repo_id = self.repo("a")
+        payload = self.payload(repo, "s1", self.transcript("s1", 1))
+        for n in range(3):  # any account's backlog starts a worker, which claims its own
+            jobs.enqueue(self.te.paths, jobs.Job(id="j%d" % n, kind="segment", account="other",
+                                                 cwd=str(repo), repo_id=repo_id, env_tag="x"))
+        with mock.patch.object(jobs, "_load", side_effect=AssertionError("parsed")), \
+                mock.patch.object(jobs, "_list", side_effect=AssertionError("listed")):
+            self.capture(payload, "session-start")
+        self.assertEqual([s.argv[-1] for s in self.spawned], ["default"])
 
     def add_skill(self, repo_id: str, name: str = "deploy-site") -> items.Item:
         item = items.Item(id=items.new_id("skill"), kind="skill", status="confirmed",
@@ -611,6 +623,39 @@ class TestCatchUp(HookCase):
             self.start(repo, "new")
         self.assertEqual(self.segments(), [])
 
+    def test_a_session_resume_could_not_measure_ends_its_pause_at_catch_up(self) -> None:
+        repo, _ = self.repo("a")
+        for grown in (True, False):
+            with self.subTest(grown=grown):
+                name = "old-%s" % grown
+                path = self.earlier(repo, name, 3, 100.0)
+                with closing(self.te.conn()) as conn:
+                    db.meta_set(conn, hook.UNMEASURED + name, "1")
+                    if not grown:
+                        db.ledger_mark_enqueued(conn, name, path.stat().st_size)
+                self.start(repo, "new")
+                self.assertEqual(self.segments(), [])
+                self.assertEqual(self.enqueued_offset(name), path.stat().st_size)
+                with closing(self.te.conn()) as conn:
+                    self.assertIsNone(db.meta_get(conn, hook.UNMEASURED + name))
+
+    def test_a_marked_session_whose_transcript_is_gone_loses_its_mark_at_catch_up(self) -> None:
+        repo, _ = self.repo("a")
+        for gone in (True, False):
+            with self.subTest(gone=gone):
+                name = "old-%s" % gone
+                path = self.earlier(repo, name, 3, 100.0)
+                with closing(self.te.conn()) as conn:
+                    db.meta_set(conn, hook.UNMEASURED + name, "1")
+                if gone:
+                    path.unlink()
+                    self.start(repo, "new")
+                else:  # unreadable for now: measured at a later capture
+                    with mock.patch.object(hook, "_size_of", return_value=None):
+                        self.start(repo, "new")
+                with closing(self.te.conn()) as conn:
+                    self.assertEqual(db.meta_get(conn, hook.UNMEASURED + name) is None, gone)
+
     def test_only_the_latest_few_sessions_are_visited_and_not_the_current_one(self) -> None:
         repo, _ = self.repo("a")
         for n in range(hook.CATCH_UP_SESSIONS + 2):
@@ -883,13 +928,19 @@ class TestCapture(HookCase):
             handle = real_open(path, mode, *args, **kw)
             return _CountingFile(handle, reads) if mode == "rb" else handle
 
-        for session_id, lines in (("small", 20), ("large", 4000)):
-            path = self.transcript(session_id, lines, tail='{"partial')
+        allowance = 2 * 65536
+        for session_id, filler in (("small", 0), ("large", 200000)):
+            path = self.transcript(session_id, 3, tail='{"partial')
+            if filler:  # one long line ahead of the short ones: the file outgrows the allowance
+                pad = json.dumps({"type": "user", "pad": "x" * filler}) + "\n"
+                path.write_text(pad + path.read_text(encoding="utf-8"), encoding="utf-8")
+                self.assertGreater(path.stat().st_size, allowance)
             reads.clear()
             with mock.patch("claudalyst.transcript.parse", side_effect=AssertionError("parsed")), \
                     mock.patch("claudalyst.transcript.open", counting_open, create=True):
                 self.capture(self.payload(repo, session_id, path), "session-end")
-            self.assertLessEqual(sum(reads), 2 * 65536)
+            self.assertGreater(sum(reads), 0)  # the counted open is the one capture uses
+            self.assertLessEqual(sum(reads), allowance)
         self.assertEqual(len(self.pending()), 2)
 
     def test_unknown_account_skips_and_logs(self) -> None:
@@ -925,6 +976,67 @@ class TestCapture(HookCase):
         self.assertEqual(self.spawned, [])
         reasons = {e["reason"] for e in self.logged("capture-skipped")}
         self.assertEqual(reasons, {"subagent", "excluded", "paused"})
+
+    def test_a_paused_stretch_is_reached_only_when_nothing_before_it_is_outstanding(
+            self) -> None:
+        repo, repo_id = self.repo("a")
+        with closing(self.te.conn()) as conn:
+            db.repo_put(conn, db.RepoRow(id=repo_id, kind="remote", identity="x", root="r",
+                                         common_dir=None, paused=True))
+        for outstanding in (0, 10):
+            with self.subTest(outstanding=outstanding):
+                name = "s%d" % outstanding
+                path = self.transcript(name, 2)
+                with closing(self.te.conn()) as conn:
+                    db.ledger_mark_enqueued(conn, name, outstanding)  # a queued earlier range
+                self.capture(self.payload(repo, name, path))
+                with closing(self.te.conn()) as conn:
+                    entry = db.ledger_get(conn, name)
+                    reach = db.ledger_reach(conn, name)
+                self.assertEqual(entry.enqueued_offset, complete_size(path))
+                self.assertEqual((entry.offset, reach),
+                                 (0, 0 if outstanding else complete_size(path)))
+
+    def pause_changed_after_the_check(self, paused: bool) -> Tuple[Path, int]:
+        """Capture once while another process flips the pause between the capture's pause
+        check and its write, settling the ledger as `pause` or `resume` does, and then writes
+        more lines; returns the transcript and the ledger offset that change left."""
+        repo, repo_id = self.repo("a")
+        path = self.transcript("s1", 3)
+        with closing(self.te.conn()) as conn:
+            db.repo_put(conn, db.RepoRow(id=repo_id, kind="remote", identity="x", root="r",
+                                         common_dir=None, paused=not paused))
+        real = hook.skip_reason
+        settled = []  # type: List[int]
+
+        def check_then_flip(*args: Any, **kw: Any) -> Optional[str]:
+            reason = real(*args, **kw)
+            if settled:  # the flip happens once, after the capture's own check
+                return reason
+            with closing(self.te.conn()) as conn, db.transaction(conn):
+                settled.append(complete_size(path))
+                db.ledger_mark_enqueued(conn, "s1", settled[0])
+                db.set_paused(conn, repo_id, paused)
+            with open(str(path), "a", encoding="utf-8") as handle:
+                handle.write("".join('{"type": "user", "n": %d}\n' % n for n in range(3)))
+            return reason
+
+        with mock.patch.object(hook, "skip_reason", check_then_flip):
+            self.capture(self.payload(repo, "s1", path))
+        return path, settled[0]
+
+    def test_a_resume_after_the_pause_check_queues_what_follows_it(self) -> None:
+        path, resumed = self.pause_changed_after_the_check(False)
+        (job,) = self.pending()
+        self.assertEqual((job["start_offset"], job["end_offset"]),
+                         (resumed, complete_size(path)))
+        self.assertEqual(self.enqueued_offset("s1"), complete_size(path))
+
+    def test_a_pause_after_the_pause_check_queues_nothing_written_during_it(self) -> None:
+        path, _ = self.pause_changed_after_the_check(True)
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.spawned, [])
+        self.assertEqual(self.enqueued_offset("s1"), complete_size(path))
 
     def test_unreadable_transcript_is_logged_quietly(self) -> None:
         repo, _ = self.repo("a")
@@ -996,6 +1108,24 @@ class TestMain(HookCase):
         self.assertIn("everywhere rule", self.run_main("session-start", payload,
                                                        self.te.env)[1])
 
+    def test_a_relative_home_creates_no_store_under_the_working_folder(self) -> None:
+        repo, _ = self.repo("a")
+        payload = self.payload(repo, "s1", self.transcript("s1", 1))
+        work = self.te.home / "work"
+        work.mkdir()
+        env = {k: v for k, v in self.te.env.items() if k != "CLAUDALYST_HOME"}
+        env.update(HOME="rel", USERPROFILE="rel")
+        before = os.getcwd()
+        os.chdir(str(work))
+        self.addCleanup(os.chdir, before)
+        account_home = self.te.home / "account"
+        for fallback in (None, str(account_home)):
+            with mock.patch.object(paths, "_account_home", return_value=fallback):
+                for event in EVENTS:
+                    self.assertEqual(self.run_main(event, payload, env)[0], 0)
+            self.assertEqual(list(work.iterdir()), [])
+        self.assertTrue((account_home / ".local" / "share" / "claudalyst").is_dir())
+
     def test_a_fresh_store_is_marked_before_the_config_is_read(self) -> None:
         repo, _ = self.repo("a")
         fresh = self.te.home / "fresh-store"
@@ -1003,6 +1133,25 @@ class TestMain(HookCase):
         with mock.patch.object(hook, "load_config", side_effect=RuntimeError("x")):
             self.run_main("pre-compact", self.payload(repo, "s1", self.transcript("s1", 1)), env)
         self.assertTrue((fresh / ".claudalyst-store").is_file())
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "named pipes")
+    def test_a_named_pipe_at_the_log_never_blocks(self) -> None:
+        import threading
+        self.te.paths.logs.mkdir(parents=True, exist_ok=True)
+        os.mkfifo(str(self.te.paths.logs / "claudalyst.log"))
+        errors = []  # type: List[BaseException]
+
+        def work() -> None:
+            try:
+                log(self.te.paths, "x")
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=work, daemon=True)
+        thread.start()
+        thread.join(30)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
 
     def test_broken_store_is_silent(self) -> None:
         repo, _ = self.repo("a")

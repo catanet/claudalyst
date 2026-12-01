@@ -904,5 +904,32 @@ class IdShapeTest(unittest.TestCase):
         self.assertFalse(review.valid_id(None))
 
 
+
+class ProposalTextTest(ReviewCase):
+    def shown(self, skill: items.Item, files: Dict[str, str]) -> str:
+        p = db.Proposal(id="p-0123456789ab", item_id=skill.id, repo_id="repo-a",
+                        checkout="c", root=None, folder="learned-x", version=skill.version,
+                        description=skill.description, body=skill.body, files=files,
+                        hashes={}, confirms=False)
+        db.proposal_put(self.conn, p)
+        return review.proposal_text(self.conn, p.id)
+
+    def test_removing_an_empty_file_is_shown_as_a_change(self):
+        skill = self.skill(files={"scripts/run.sh": "echo run\n", "empty.md": ""})
+        text = self.shown(skill, {"scripts/run.sh": "echo run\n"})
+        self.assertNotIn("no change", text)
+        self.assertIn("empty.md", text)
+
+    def test_dropping_a_final_newline_is_shown_as_a_change(self):
+        skill = self.skill()
+        text = self.shown(skill, {"scripts/run.sh": "echo run"})
+        self.assertNotIn("no change", text)
+        self.assertIn("scripts/run.sh", text)
+
+    def test_an_identical_proposal_shows_no_change(self):
+        skill = self.skill()
+        self.assertTrue(self.shown(skill, dict(skill.files)).endswith("no change"))
+
+
 if __name__ == "__main__":
     unittest.main()
