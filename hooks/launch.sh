@@ -7,7 +7,7 @@ case "$0" in
     */*) HERE=${0%/*} ;;
     *) HERE=. ;;
 esac
-ROOT=$(cd "$HERE/.." && pwd)
+ROOT=$(unset CDPATH; cd "$HERE/.." && pwd)
 CHECK='import sys; sys.exit(sys.version_info < (3, 9))'
 
 # Fails a command, never a hook event.

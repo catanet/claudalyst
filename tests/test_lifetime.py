@@ -1,6 +1,8 @@
+import errno
 import json
 import os
 import socket
+import time
 import unittest
 from typing import Callable, TypeVar
 from unittest import mock
@@ -131,6 +133,98 @@ class LifetimeTest(unittest.TestCase):
         self.assertTrue(hold.confirm())
         self.plant_holder(os.getppid())
         self.assertFalse(hold.confirm())
+
+    def test_a_shared_hold_that_cannot_be_inspected_is_live_and_kept(self):
+        self.plant_holder(os.getppid())
+        holder = lifetime.lock_dir(self.paths) / "shared-planted.lock"
+        real = os.lstat
+
+        def failing(path, *args, **kwargs):
+            if str(path) == str(holder):
+                raise OSError(errno.EIO, "I/O error")
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(os, "lstat", side_effect=failing), \
+                mock.patch.object(lifetime, "WAIT_S", 0.0):
+            hold = lifetime.acquire_exclusive(self.paths)
+        if hold is not None:
+            hold()
+        self.assertIsNone(hold)
+        self.assertTrue(holder.exists())
+
+    def stale_marker(self) -> None:
+        """Age the exclusive lock file past its stale age, as a purge stalled without a refresh
+        leaves it: only the OS lock then keeps shared holds out."""
+        path = lifetime.lock_dir(self.paths) / "exclusive.lock"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        old = time.time() - 700.0
+        path.write_text(json.dumps(dict(record, time=old)), encoding="utf-8")
+        os.utime(str(path), (old, old))
+
+    @unittest.skipIf(os.name == "nt", "flock is a POSIX lock")
+    def test_an_os_lock_that_cannot_be_checked_counts_as_held(self):
+        import fcntl
+        hold = lifetime.acquire_exclusive(self.paths)
+        assert hold is not None
+        self.addCleanup(hold)
+        self.stale_marker()
+        held = str(lifetime.lock_dir(self.paths) / "exclusive.held")
+        real_open, real_flock = os.open, fcntl.flock
+
+        def failing_open(path, flags, *args, **kwargs):
+            if str(path) == held:
+                raise OSError(errno.EIO, "I/O error")
+            return real_open(path, flags, *args, **kwargs)
+
+        def failing_flock(fd, operation):
+            if operation & fcntl.LOCK_SH:
+                raise OSError(errno.ENOLCK, "No locks available")
+            return real_flock(fd, operation)
+
+        for name, patch in (("open", mock.patch.object(os, "open", side_effect=failing_open)),
+                            ("flock", mock.patch.object(fcntl, "flock",
+                                                        side_effect=failing_flock))):
+            with self.subTest(step=name), patch:
+                shared = lifetime.acquire_shared(self.paths)
+                if shared is not None:
+                    shared()
+                self.assertIsNone(shared)
+
+    @unittest.skipIf(os.name == "nt", "flock is a POSIX lock")
+    def test_the_os_lock_is_skipped_only_where_locking_is_unsupported(self):
+        import fcntl
+        folder = lifetime.lock_dir(self.paths)
+        for code, works in ((errno.ENOLCK, False), (errno.EOPNOTSUPP, True)):
+            failing = OSError(code, os.strerror(code))
+            with self.subTest(errno=errno.errorcode[code]):
+                with mock.patch.object(fcntl, "flock", side_effect=failing):
+                    hold = lifetime.acquire_exclusive(self.paths)
+                    if hold is not None:
+                        hold()
+                    # No purge holds the store now, whatever the refused one left behind.
+                    shared = [lifetime.acquire_shared(self.paths) for _ in range(2)]
+                    for release in shared:
+                        if release is not None:
+                            release()
+                self.assertEqual(hold is not None, works)
+                self.assertNotIn(None, shared)
+                self.assertFalse((folder / "exclusive.lock").exists())
+
+    @unittest.skipIf(os.name == "nt", "flock is a POSIX lock")
+    def test_an_os_lock_that_cannot_be_checked_is_free_once_its_purge_is_gone(self):
+        import fcntl
+        hold = lifetime.acquire_exclusive(self.paths)
+        assert hold is not None
+        self.addCleanup(hold)
+        path = lifetime.lock_dir(self.paths) / "exclusive.lock"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps(dict(record, pid=4_000_000_000 // 2 - 1)), encoding="utf-8")
+        failing = OSError(errno.ENOLCK, os.strerror(errno.ENOLCK))
+        with mock.patch.object(fcntl, "flock", side_effect=failing):
+            shared = lifetime.acquire_shared(self.paths)  # the file's purge died
+        self.assertIsNotNone(shared)
+        assert shared is not None
+        shared()
 
     def test_a_second_exclusive_hold_is_refused(self):
         release = lifetime.acquire_exclusive(self.paths)

@@ -364,6 +364,20 @@ class RunUpkeepTests(UpkeepCase):
         self.assertEqual([j["payload"]["ids"] for j in self.queued()], [queued["payload"]["ids"]])
         self.assertIn(one.id, queued["payload"]["ids"])
 
+    def test_a_queued_group_never_shows_a_rule_since_corrected_to_another_subject(self) -> None:
+        self.add("rule", text="Run the formatter before every commit.", requirements=["tool:fmt"])
+        two = self.add("rule", text="Run the formatter before each commit.",
+                       requirements=["tool:fmt"])
+        self.upkeep()
+        (queued,) = self.queued()
+        job = Job(id="j", kind="merge", account=ACCOUNT, cwd="", repo_id="", env_tag="",
+                  payload=queued["payload"])
+        self.assertEqual(len(upkeep.prepare_merge(self.conn, job)[0]), 2)
+        corrected = self.get(two.id)
+        corrected.text, corrected.status = "Never commit the deploy credentials.", "confirmed"
+        items.put(self.conn, corrected)
+        self.assertEqual(upkeep.prepare_merge(self.conn, job), ([], "too-few-items"))
+
 
 class MergeGroupTests(UpkeepCase):
     def groups(self) -> List[List[str]]:
@@ -415,11 +429,12 @@ class MergeGroupTests(UpkeepCase):
         self.assertFalse([g for g in groups if original.id in g and copy.id in g])
 
     def test_a_copy_of_a_local_copy_is_never_grouped_with_the_first_original(self) -> None:
+        # One repository, so only the lineage, not a copy's repositories, keeps them apart.
         original = self.add("skill", name="release-a-package", repos=["repo-a"])
-        copy = self.add("skill", name="release-a-package", repos=["repo-b"],
-                        origin_repo="repo-b", forked_from=original.id)
-        self.add("skill", name="release-a-package", repos=["repo-c"], origin_repo="repo-c",
-                 forked_from=copy.id)
+        copy = self.add("skill", name="release-a-package", repos=["repo-a"],
+                        forked_from=original.id)
+        self.add("skill", name="release-a-package", repos=["repo-a"], forked_from=copy.id)
+        items.set_status(self.conn, copy.id, "archived")
         self.assertEqual(self.groups(), [])
 
     def test_a_local_copy_is_grouped_only_within_the_repositories_it_lives_in(self) -> None:
@@ -458,7 +473,8 @@ class MergeCase(UpkeepCase):
                     clock=lambda: NOW, home=str(self.env.home))
 
     def job(self, *group: items.Item, key: str = "group:test", **payload: Any) -> Job:
-        values = {"key": key, "reason": "similar", "ids": [i.id for i in group]}  # type: Dict[str, Any]
+        values = {"key": key, "reason": "similar", "ids": [i.id for i in group],
+                  "revisions": {i.id: i.revision for i in group}}  # type: Dict[str, Any]
         values.update(payload)
         return Job(id="merge-1", kind="merge", account=ACCOUNT, cwd="", repo_id="", env_tag="",
                    payload=values)
@@ -818,6 +834,27 @@ class ProcessMergeTests(MergeCase):
         self.assertEqual(self.get(later.id).replaced_by, mine.id)
         self.assertFalse([i.id for i in items.in_scope(self.conn, "repo-a", "skill")
                           if self.LOCAL in i.body])
+
+    def test_a_patch_never_puts_a_shown_originals_wording_over_its_local_copy(self) -> None:
+        original = self.add("skill", name="release-a-package", repos=[])  # each repo copied it
+        copy = self.add("skill", name="release-a-package", repos=["repo-b"], origin_repo="repo-b",
+                        forked_from=original.id,
+                        body=BODY.replace("Build from a clean checkout", self.LOCAL))
+        other = self.add("skill", name="cut-a-release", repos=["repo-b"], origin_repo="repo-b")
+        self.merge([copy, original, other], merge_answer(copy.id, [other.id], old=self.LOCAL,
+                                                         new="Build from a clean checkout"))
+        self.assertEqual(self.dropped(), ["fork-scope"])
+        self.assertIn(self.LOCAL, self.get(copy.id).body)
+        # The kept item takes the copy in after the plan: the lineage is read again to apply.
+        survivor = self.add("skill", name="ship-library-builds", repos=["repo-b"],
+                            origin_repo="repo-b")
+        patch = merge_answer(survivor.id, [other.id], old="Build from a clean checkout",
+                             new="Build from the tagged checkout")
+        with self.assertRaises(items.Conflict):
+            self.merge_racing([survivor, original, other], patch,
+                              [survivor, copy], merge_answer(survivor.id, [copy.id]))
+        self.assertNotIn("tagged checkout", self.get(survivor.id).body)
+        self.assertIn(self.get(other.id).status, items.LIVE)
 
     def merge_racing(self, group: List[items.Item], answer: Any,
                      other_group: List[items.Item], other_answer: Any) -> None:
@@ -1195,7 +1232,7 @@ class ProcessMergeTests(MergeCase):
         changed = self.get(gone.id)
         changed.text = "Run the formatter before each single commit."
         items.put(self.conn, changed)
-        self.assertEqual(upkeep.prepare_merge(self.conn, self.job(keep, gone))[1], "")
+        self.assertEqual(upkeep.prepare_merge(self.conn, self.job(keep, changed))[1], "")
 
     def test_a_judgment_belongs_to_the_group_not_to_the_job_key(self) -> None:
         keep, gone = self.two_rules()

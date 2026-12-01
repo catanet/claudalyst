@@ -3,12 +3,15 @@ import datetime
 import hashlib
 import json
 import shutil
+import sqlite3
 import unittest
+from contextlib import closing
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, List
 from unittest import mock
 
-from claudalyst import apply, db, items, materialized, pipeline, profile, prompts, transcript
+from claudalyst import (apply, cli, db, items, jobs, materialized, pipeline, profile, prompts,
+                        transcript)
 from claudalyst.condense import condense
 from claudalyst.config import Config, Limits
 from claudalyst.identity import Repo, resolve_repo
@@ -653,6 +656,36 @@ class TranscriptStateTest(PipelineCase):
         entry = db.ledger_get(self.conn, builder.session_id)
         self.assertEqual((entry.offset, entry.enqueued_offset), (size, size))
 
+    def test_a_stretch_a_resume_skips_while_the_ledger_is_reset_is_never_queued(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)  # replaced while paused by a file shorter than the queue
+        sid = builder.session_id
+        db.ledger_mark_enqueued(self.conn, sid, transcript.complete_size(path) + 500)
+        real = db.ledger_skipped_within
+        inner = []  # type: List[bool]
+
+        def resumed_meanwhile(conn, session_id, size):
+            floor = real(conn, session_id, size)
+            if not inner:  # a resume would commit the paused stretch it measured here
+                with closing(self.env.conn(busy_timeout=0.05)) as other:
+                    try:
+                        with db.transaction(other):
+                            cli._end_paused_period(other, sid, path)
+                        inner.append(True)
+                    except sqlite3.OperationalError:
+                        inner.append(False)
+            return floor
+
+        job = self.job(builder, path, start=0, end=transcript.complete_size(path) + 500)
+        with mock.patch.object(db, "ledger_skipped_within", side_effect=resumed_meanwhile):
+            results = pipeline.process_job(job, self.deps([]))
+        self.assertEqual([r.reason for r in results], ["transcript-shrank"])
+        self.assertEqual(inner, [False])  # held off until the reset is written
+        with db.transaction(self.conn):
+            cli._end_paused_period(self.conn, sid, path)
+        self.assertEqual(db.ledger_get(self.conn, sid).enqueued_offset,
+                         transcript.complete_size(path))
+
     def test_a_capture_that_measures_a_grown_transcript_meanwhile_is_no_shrink(self):
         builder, _ = control_correction(str(self.proj))
         path = self.session(builder)
@@ -829,6 +862,137 @@ class TranscriptStateTest(PipelineCase):
         job = self.job(builder, self.folder / "x.jsonl", kind="merge")
         with self.assertRaises(ValueError):
             pipeline.process_job(job, self.deps([]))
+
+    def test_a_job_queued_before_a_ledger_reset_never_moves_the_new_ledger(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        sid = builder.session_id
+        full = path.read_bytes()
+        old = self.job(builder, path, id=jobs.segment_job_id(sid, 0), end=len(full))
+        db.ledger_mark_enqueued(self.conn, sid, len(full))
+        path.write_bytes(full[:full.index(b"\n") + 1])  # replaced by a shorter file
+        self.assertEqual([r.reason for r in pipeline.process_job(old, self.deps([]))],
+                         ["transcript-shrank"])
+        db.ledger_mark_enqueued(self.conn, sid, transcript.complete_size(path))  # its capture
+        path.write_bytes(full + full)  # the new transcript grows past the old range
+        # Run again, as after a worker that stopped before it recorded the first run.
+        results = pipeline.process_job(old, self.deps([]))
+        self.assertEqual([r.reason for r in results], ["stale-generation"])
+        self.assertEqual(db.ledger_get(self.conn, sid).offset, 0)
+
+    def test_a_reset_while_a_job_runs_keeps_its_commit_out_of_the_new_ledger(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        sid = builder.session_id
+        conn = self.conn
+
+        class Resetting(ScriptedRunner):
+            def run(self, prompt, *, model, effort, schema, timeout):
+                db.ledger_reset(conn, sid, 0)
+                return screen_answer()
+
+        deps = dataclasses.replace(self.deps([]), runner=Resetting([]))
+        pipeline.process_job(self.job(builder, path, id=jobs.segment_job_id(sid, 0)), deps)
+        self.assertEqual(db.ledger_get(self.conn, sid).offset, 0)
+
+
+def stamp(when):
+    """`when` as a transcript writes a record's time."""
+    moment = datetime.datetime.fromtimestamp(when, datetime.timezone.utc)
+    return moment.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+
+def at(wall):
+    """A clock read for the pause history that gives `wall`, with no boot clock."""
+    return lambda: (wall, None)
+
+
+class PauseGateTest(PipelineCase):
+    T = 1700000000.0  # any time in the past
+
+    def timed(self, *groups, session_id=None):
+        """A session of groups of three typed turns with replies; each record of a group
+        `(word, when)` carries `when`: a time, a string as is, or None for no time."""
+        builder = SessionBuilder(str(self.proj), session_id)
+        for word, when in groups:
+            first = len(builder.rows)
+            for n in range(3):
+                builder.user("%s turn %d: keep each helper small" % (word, n))
+                builder.say("Done %d." % n)
+            for row in builder.rows[first:]:
+                if when is None:
+                    del row["timestamp"]
+                else:
+                    row["timestamp"] = when if isinstance(when, str) else stamp(when)
+        return builder, self.session(builder, (session_id or "timed") + ".jsonl")
+
+    def shown(self, builder, path):
+        """Every prompt the job's run showed the model, as one text."""
+        pipeline.process_job(self.job(builder, path), self.deps([screen_answer()] * 3))
+        return "\n".join(c["prompt"] for c in self.runner.calls)
+
+    def test_records_timed_in_a_pause_never_reach_a_prompt_and_are_passed_for_good(self):
+        paused, resumed = self.T + 1000, self.T + 2000
+        builder, path = self.timed(
+            ("qqbefore", self.T), ("qqedge", paused - pipeline.PAUSE_SLACK_S / 2),
+            ("qqpaused", paused + 500), ("qqafter", resumed + 3 * pipeline.PAUSE_SLACK_S))
+        db.pause_begin(self.conn, self.repo.id, at(paused))
+        db.pause_end(self.conn, self.repo.id, at(resumed))
+        shown = self.shown(builder, path)
+        for word in ("qqbefore", "qqafter"):
+            self.assertIn(word, shown)
+        for word in ("qqedge", "qqpaused"):  # one at the edge counts as paused
+            self.assertNotIn(word, shown)
+        self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
+
+    def test_a_pause_still_open_withholds_everything_since_it_began(self):
+        builder, path = self.timed(("qqbefore", self.T), ("qqpaused", self.T + 1000))
+        db.pause_begin(self.conn, self.repo.id, at(self.T + 500))
+        shown = self.shown(builder, path)
+        self.assertIn("qqbefore", shown)
+        self.assertNotIn("qqpaused", shown)
+
+    def test_a_segment_wholly_in_a_pause_makes_no_model_call(self):
+        builder, path = self.timed(("qqpaused", self.T + 10))
+        db.pause_begin(self.conn, self.repo.id, at(self.T))
+        db.pause_end(self.conn, self.repo.id, at(self.T + 20))
+        self.assertEqual(self.shown(builder, path), "")
+        self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
+
+    def test_a_pause_of_the_sessions_recorded_repository_or_one_it_took_part_in_counts(self):
+        for how in ("recorded", "recorded before", "noted"):
+            with self.subTest(how=how):
+                builder, path = self.timed(("qqbefore", self.T), ("qqpaused", self.T + 1000),
+                                           session_id="gate-" + how.replace(" ", "-"))
+                other = "other-" + how
+                if how.startswith("recorded"):  # its start recorded another identity
+                    db.session_seen(self.conn, builder.session_id, str(path), other,
+                                    "default", self.T)
+                if how == "recorded before":  # a later start recorded the job's repository
+                    db.session_seen(self.conn, builder.session_id, str(path), self.repo.id,
+                                    "default", self.T + 2000)
+                db.pause_begin(self.conn, other, at(self.T + 500))
+                if how == "noted":  # a capture found it in that repository's pause
+                    db.pause_note(self.conn, other, builder.session_id)
+                db.pause_end(self.conn, other, at(self.T + 1500))
+                shown = self.shown(builder, path)
+                self.assertIn("qqbefore", shown)
+                self.assertNotIn("qqpaused", shown)
+
+    def test_records_without_a_readable_time_are_withheld_once_the_repository_was_paused(self):
+        db.pause_begin(self.conn, "elsewhere", at(self.T - 1))  # another repository's pause
+        for paused in (False, True):
+            with self.subTest(paused=paused):
+                if paused:  # long before every record
+                    db.pause_begin(self.conn, self.repo.id, at(self.T - 9000))
+                    db.pause_end(self.conn, self.repo.id, at(self.T - 8000))
+                builder, path = self.timed(
+                    ("qqtimed", self.T), ("qquntimed", None), ("qqgarbled", "not a time"),
+                    session_id="untimed-%s" % paused)
+                shown = self.shown(builder, path)
+                self.assertIn("qqtimed", shown)
+                for word in ("qquntimed", "qqgarbled"):
+                    (self.assertNotIn if paused else self.assertIn)(word, shown)
 
 
 class ProfileTest(PipelineCase):

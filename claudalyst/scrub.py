@@ -5,6 +5,8 @@ import re
 from collections import Counter
 from typing import Dict, List, Optional, Pattern, Sequence, Tuple, Union
 
+from claudalyst.paths import home_forms
+
 REDACTED = "[REDACTED]"
 
 _LABELS = (r"api[_-]?key|secret|token|password|passwd|authorization|credentials?"
@@ -159,17 +161,22 @@ Homes = Union[str, Sequence[str]]  # one home folder, or every one the process k
 
 
 def _home_regex(homes: Homes) -> Optional[Pattern]:
-    """One pattern for every spelling of every home, longest first, so a home nested in
-    another is replaced whole. A drive-letter home matches in any case."""
+    """One pattern for every spelling of every home (`paths.home_forms`: as given, normalized
+    and link-resolved), longest first, so a home nested in another is replaced whole. A
+    drive-letter home matches in any case."""
     forms = {}  # type: Dict[str, bool]
     for home in ([homes] if isinstance(homes, str) else homes):
         home = (home or "").rstrip("/\\")
         if len(home) < 2:
             continue
-        back = home.replace("/", "\\")
-        fold = bool(re.match(r"[A-Za-z]:", home))
-        for form in (home, home.replace("\\", "/"), back, back.replace("\\", "\\\\")):
-            forms[form] = forms.get(form, False) or fold
+        for spelled in home_forms(home):
+            spelled = spelled.rstrip("/\\")
+            if len(spelled) < 2:
+                continue  # a link or `..` that leads to the root must not match every path
+            back = spelled.replace("/", "\\")
+            fold = bool(re.match(r"[A-Za-z]:", spelled))
+            for form in (spelled, spelled.replace("\\", "/"), back, back.replace("\\", "\\\\")):
+                forms[form] = forms.get(form, False) or fold
     if not forms:
         return None
     body = "|".join(("(?i:" + re.escape(f) + ")") if forms[f] else re.escape(f)

@@ -35,9 +35,14 @@ Two settings decide what an import does (`Config.shared_edits` and `Config.edits
   nothing in the store.
 
 In each case the row then lists the files as read, at the store's version, in the same
-transaction, so apply rewrites the folder from the store in the same run. An import the store
-refuses on its revision (a write racing in the same instant) stores nothing and is retried on
-the next run.
+transaction, so apply rewrites the folder from the store in the same run. That transaction,
+and the one that makes a local copy, also keeps the SKILL.md as read in an `edit-base` marker
+(as a proposal does, below): when the folder is not rewritten (a busy store, a crash before
+apply, a copy's rewrite that failed), a further edit is judged against what the folder holds,
+not against the merged content the row names, which the folder never held, so the store's
+change a part left alone took in stays. An import the store
+refuses on its revision (a write racing in the same instant) stores nothing, apply leaves the
+folder as it is, and it is retried on the next run.
 
 Local copy: with `shared_edits` `local` (the default), an edit (a change of text, or the "not
 yet confirmed" line removed) of a skill that also lives elsewhere (shared with another
@@ -50,7 +55,9 @@ id and the row names the copy; apply leaves the folder alone in that run. A fold
 still names the original while the skill desired there is a copy of it, or a copy of such a
 copy (up the `forked_from` line, a bounded walk), is taken up by the next run: after a rewrite
 that did not finish, after an accepted proposal, and in every other checkout of the repository.
-One already carrying the copy's id is recorded as the copy's; one still carrying the original's
+One already carrying the copy's id is recorded as the copy's, as the rewrite wrote it (the
+copy's marker holds the hash of that SKILL.md, stored before it was written), and a
+change made since is judged as an edit of the copy; one still carrying the original's
 id is replaced by the copy unless it was edited since its row was recorded. Such an edit is
 judged as one of the copy, against what the folder held: the original at the row's version (as
 apply wrote it), or a copy's content when a marker in `meta` records that copy for that very
@@ -68,32 +75,54 @@ the "not yet confirmed" line removed) is not imported. It is held in `proposals`
 the item, the checkout, the merged content and the folder's hashes as read, and the item's
 version it was merged against), one per item and checkout, with an `edit-proposed` change row so
 the review shows it. The folder is `deferred`, so apply neither rewrites nor removes it while the
-proposal is pending. The folder's row is read again when the proposal is stored, so a proposal
-accepted or rejected while the run judged the folder is not published again; so is the skill,
-so an edit of a skill removed from the repository or changed since it was read is not
-published (accept would refuse it): the folder is left as written and the next run judges it
-against what the store then holds. Each run judges the
-folder again: the same content keeps the proposal and its id; a newer edit replaces it under a new id; a folder put back, deleted or edited into
-something refused drops it, as does a run under another setting. `accept_proposal` imports it as
-the person's edit, `confirmed`, under `shared_edits` (into the skill, or as this repository's
-copy), after the same checks, and refuses `store-changed` when the skill's content changed since;
-`reject_proposal` drops it and records the folder as read, so the checkout's next sync writes
-the stored version back. Either way the folder changes at that next sync. Both record the folder
-as read also when its row still names an original the proposal's item was copied from (a
-folder the copy has not taken up yet): accept with the marker of the content it made, reject
-with the marker the row had, so a change before that sync is judged as an edit of that
-content. Each reads the
-proposal again, and accept runs its checks, in the transaction that consumes it, so a proposal
-decided meanwhile is refused `proposal-decided`.
+proposal is pending, even when the folder is no longer desired because the prefix changed or
+the skill was renamed: a folder holding a pending proposal is still judged as the skill's,
+wherever that is now desired. It keeps the proposal: an edit of the skill in the folder now
+desired is left as written (`deferred`) until the proposal is decided or dropped. The folder's
+row is read again when the proposal is stored, so a proposal accepted or rejected while the run
+judged the folder is not published again, and the folder is `deferred` for the next run to
+judge against the row the decision recorded; so is the
+skill, so an edit of a skill removed from the repository or changed in any way since it was
+read (confirmed meanwhile, say) is not published: the folder is left as written and the next
+run judges it against what the store then holds. Each run judges the folder again: the same
+content keeps the proposal and its id; a newer edit replaces it under a new id; a folder put
+back, deleted or edited into something refused drops it, as does a run under another setting.
+`accept_proposal` imports it as the person's edit, `confirmed`, under `shared_edits` (into the
+skill, or as this repository's copy), after the same checks, and refuses `store-changed` when
+the skill's content changed since; a proposal that only confirms a skill confirmed since is
+already satisfied, and accepting it copies and counts nothing. `reject_proposal` drops it and
+records the folder as read, so the checkout's next sync writes the stored version back. Either
+way the folder changes at that next sync. Both record the folder as read also when its row
+still names an original the proposal's item was copied from (a folder the copy has not taken up
+yet): accept with the marker of the content it made, reject with the marker the row had. The
+transaction that stores a proposal also keeps the SKILL.md as read (its hash, description,
+body and "not yet confirmed" line) in an `edit-base` marker in `meta`, one per folder and
+SKILL.md hash (a later proposal of the folder adds its own), so a change before that
+next sync is judged against what the folder holds: a part left as the proposal read it takes
+the store's text (an accepted proposal's store-side changes stay; a rejected change does not
+come back), and a part changed since for which the store holds other text (a change an
+accepted proposal took in from the store, or a rejected change) is refused `store-changed`,
+the folder left as written. The marker is used while the row lists exactly that SKILL.md, and
+dropped once neither the row nor a pending proposal lists it. Each decision reads the proposal
+again, and accept runs its checks, in the transaction that consumes it, so a proposal decided
+meanwhile is refused `proposal-decided`. Neither takes the repository lock, so every
+transaction of a run that stores what it judged reads the folder's row again: a folder whose
+row a decision changed meanwhile is left as it is (`deferred`) for the next run to judge
+against the new row.
 
 Pause: the caller runs detection only while the repository is learned from (`sync_repo`'s
 `learning`), a decision made before the run. Each transaction that imports, copies, proposes,
-tombstones, records a refused edit's marker or records a formatting-only edit as read reads the
+tombstones, records a refused edit's marker, records a formatting-only edit as read or records a
+rewritten copy's folder as the copy's reads the
 repository's pause again, so a pause completed since holds the folder as a paused run does:
 nothing is stored, apply leaves the folder as it is, its marker and any proposal stay, and the
-first run after resume judges it. The end of the run reads the pause again too, in the
-transaction that drops the markers and proposals no folder held: while paused it drops none,
-so a folder put back during the pause keeps its proposal.
+first run after resume judges it. So does a pause and resume both completed since the run
+began: the repository's pause generation (`db.pause_generation`), read before any folder, has
+moved, so what the run read may have been written during that pause and put back before the
+resume; the next run reads the folder again. The end of the run reads the pause again too, in
+the transaction that drops the markers and proposals no folder held: while paused, or after a
+pause since the run began, it drops none, so a folder put back during the pause keeps its
+proposal.
 
 Delete: recorded folders of desired skills that are now missing, while at least one recorded
 folder remains as a verified learned folder (a plain folder whose SKILL.md carries the recorded
@@ -134,6 +163,7 @@ IMPORT_MAX_BYTES = 64 * 1024  # per file read for an import
 UNSUPPORTED = "unsupported-change"
 _MARK = "edit-judged:"
 _COPY = "edit-copy:"  # meta: the copy whose content a row naming its original lists
+_BASE = "edit-base:"  # meta: a folder's SKILL.md as a proposal read it (`_Detector._base`)
 _LINE_MAX = 32  # the copies of copies `_line` follows
 _TOP_KEYS = ("name", "description")
 _META_KEYS = (ID_KEY, VERSION_KEY)
@@ -158,6 +188,7 @@ class _Edit:
     files: Dict[str, str]
     hashes: Dict[str, str]  # the listed files as read
     confirms: bool  # the "not yet confirmed" line was removed
+    read: "_Written"  # the SKILL.md as read: its description, body and "not yet confirmed" line
 
 
 class _Reject(Exception):
@@ -325,15 +356,22 @@ def _merge_body(base: str, mine: str, theirs: str) -> str:
 
 
 def _read_edit(fdir: Dir, folder: str, row: Row, item: Item, disk: Mapping[str, Optional[str]],
-               skill_data: bytes, written: _Written, home: str) -> _Edit:
+               skill_data: bytes, written: _Written, held: Optional[_Written],
+               home: str) -> _Edit:
     """The edit as it would be stored: the user's changes merged into the store's current text.
 
     A part the user did not change (it equals, but for formatting, what `written` holds; for a
     supporting file, its hash is the row's) keeps the store's current text; a part both changed
-    differently is _Reject `store-changed`.
+    differently is _Reject `store-changed`. `held`, when known, is the SKILL.md the row lists as
+    a proposal read it (an `edit-base` marker), and it replaces `written` as the base: a part
+    left as it was then keeps the store's text, and a part changed since that the store holds
+    other text for (one an accepted proposal took in from the store, or a rejected change) is
+    `store-changed`, never merged against `written`, which the folder did not hold.
     """
     hashes = {SKILL_FILE: sha(skill_data)}
     description, body, confirms = item.description, item.body, False
+    shown = held if held is not None else written  # what the folder held when last recorded
+    read = shown
     if hashes[SKILL_FILE] != row.files.get(SKILL_FILE):
         text = _decode(skill_data)
         parsed = parse_skill_md(text)
@@ -344,14 +382,15 @@ def _read_edit(fdir: Dir, folder: str, row: Row, item: Item, disk: Mapping[str, 
         clean, marked = _form(text)
         if not clean:
             raise _Reject(UNSUPPORTED)
+        read = _Written(parsed.description, parsed.body, marked)
         # Removing the line confirms; a folder written without it (an earlier, confirmed
         # version) confirms nothing it never showed.
-        confirms = item.status == "unconfirmed" and written.unconfirmed and not marked
-        merged = _merge(written.description, parsed.description, item.description)
+        confirms = item.status == "unconfirmed" and shown.unconfirmed and not marked
+        merged = _merge(shown.description, parsed.description, item.description)
         if merged is None:
             raise _Reject("store-changed")
         description = merged
-        body = _merge_body(written.body, parsed.body, item.body)
+        body = _merge_body(shown.body, parsed.body, item.body)
     files = dict(item.files)
     for rel in sorted(row.files):
         if rel == SKILL_FILE:
@@ -373,9 +412,11 @@ def _read_edit(fdir: Dir, folder: str, row: Row, item: Item, disk: Mapping[str, 
             raise _Reject("store-changed")
     if not all(safe_relative_path(rel) for rel in files):
         raise _Reject("bad-path")
-    for text in [description, body] + [t for pair in files.items() for t in pair]:
+    # The SKILL.md as read too: a proposal keeps it as the folder's next merge base.
+    for text in [description, body, read.description, read.body] + [
+            t for pair in files.items() for t in pair]:
         _scan(text, home)
-    return _Edit(description, body, files, hashes, confirms)
+    return _Edit(description, body, files, hashes, confirms, read)
 
 
 class _Detector:
@@ -384,6 +425,8 @@ class _Detector:
         self.conn = conn
         self.paths = paths
         self.repo_id = repo_id
+        # Read before any folder: a pause or resume since changes it (`_paused`).
+        self.generation = db.pause_generation(conn, repo_id)
         self.desired = desired
         self.home = home
         self.local = cfg.shared_edits != "global"  # an edit of a shared skill is copied here
@@ -398,15 +441,21 @@ class _Detector:
         self.held = set()  # type: Set[str]
 
     def _repo_paused(self) -> bool:
+        """True when the repository is paused, or was paused or resumed since the run began
+        (its pause generation moved): what the run read may have been written during a pause
+        that is already over."""
         row = db.repo_get(self.conn, self.repo_id)
-        return row is not None and row.paused
+        return (row is not None and row.paused) or db.pause_generation(
+            self.conn, self.repo_id) != self.generation
 
     def _paused(self, folder: str) -> bool:
         """True when the repository is paused, read inside the caller's write transaction: a
-        pause completed after the run decided to learn. The folder is then held as a paused
-        run holds it: nothing is imported, copied, proposed, tombstoned or recorded as read or
-        judged, apply leaves it as it is, its marker and proposal stay, and a run after resume
-        judges it."""
+        pause completed after the run decided to learn. So is a pause and resume both completed
+        since the run began, so an edit read during that pause (and perhaps put back before the
+        resume) is read again rather than published. The folder is then held as a paused run
+        holds it: nothing is imported, copied, proposed, tombstoned or recorded as read or
+        judged, apply leaves it as it is, its marker and proposal stay, and the next run judges
+        it."""
         if not self._repo_paused():
             return False
         if folder not in self.held:
@@ -414,6 +463,89 @@ class _Detector:
         self.held.add(folder)
         self.out.deferred.add(folder)
         return True
+
+    def _hold(self, folder: str, row: Row, item_id: str) -> bool:
+        """True, inside the caller's write transaction, when the folder is left for the next
+        run: the repository's pause moved (`_paused`), or the folder's row is no longer `row`,
+        the row it was judged against. A proposal accepted or rejected meanwhile (neither takes
+        the repository lock) records the folder anew; apply leaves the folder, which no longer
+        matches the row it works from, and the next run judges it against the new row."""
+        if self._paused(folder):
+            return True
+        current = self.rows.reread(DONE, folder)
+        if current is not None and (current.item_id, current.hash, current.version,
+                                    current.files) == (row.item_id, row.hash, row.version,
+                                                       row.files):
+            return False
+        log(self.paths, "edit-decided-meanwhile", repo=self.repo_id, item=item_id, folder=folder)
+        self.out.deferred.add(folder)
+        return True
+
+    # --- edit bases ----------------------------------------------------------------------------
+
+    def _base_key(self, folder: str, digest: str) -> str:
+        """One base per folder and SKILL.md hash: a later proposal of the folder adds its own
+        and never replaces the one the row lists."""
+        return "%s%s:%s:%s:%s" % (_BASE, self.repo_id, self.rows.checkout, folder, digest)
+
+    def _keep_base(self, folder: str, found: _Edit) -> None:
+        """Inside the caller's write transaction: keep the folder's SKILL.md as `found` read it
+        (`_base`), for a row that lists that file while the folder holds it, not the content it
+        was recorded as (a proposal decided since, or an import or a copy the folder has not
+        taken up yet)."""
+        base = json.dumps({"hash": found.hashes[SKILL_FILE],
+                           "description": found.read.description, "body": found.read.body,
+                           "unconfirmed": found.read.unconfirmed}, sort_keys=True)
+        key = self._base_key(folder, found.hashes[SKILL_FILE])
+        if db.meta_get(self.conn, key) != base:
+            db.meta_set(self.conn, key, base)
+
+    def _base(self, folder: str, row: Row) -> Optional[_Written]:
+        """The SKILL.md the folder holds as it was read, when the row lists exactly that file
+        and a marker kept it (`_keep_base`: a proposal accepted or rejected since recorded it,
+        or an import or a copy recorded it while the folder still held it); else None."""
+        digest = row.files.get(SKILL_FILE)
+        raw = None if digest is None else db.meta_get(self.conn, self._base_key(folder, digest))
+        try:
+            mark = json.loads(raw) if raw is not None else None
+        except ValueError:
+            return None
+        if not isinstance(mark, dict) or mark.get("hash") != digest:
+            return None
+        description, body, unconfirmed = (mark.get("description"), mark.get("body"),
+                                          mark.get("unconfirmed"))
+        if isinstance(description, str) and isinstance(body, str) and isinstance(unconfirmed,
+                                                                                 bool):
+            return _Written(description, body, unconfirmed)
+        return None
+
+    def clear_bases(self) -> None:
+        """Drop this checkout's edit bases whose SKILL.md neither the folder's `done` row nor a
+        pending proposal of the folder lists any more; each is checked again in the
+        transaction that drops it."""
+        start = "%s%s:%s:" % (_BASE, self.repo_id, self.rows.checkout)
+
+        def stale() -> List[str]:
+            pending = {(p.folder, p.hashes.get(SKILL_FILE))
+                       for p in db.proposals(self.conn, self.repo_id, self.rows.checkout)}
+            found = []  # type: List[str]
+            for r in self.conn.execute("SELECT key, value FROM meta WHERE substr(key, 1, ?) = ?",
+                                       (len(start), start)).fetchall():
+                folder, _, digest = r["key"][len(start):].rpartition(":")
+                try:
+                    listed = json.loads(r["value"]).get("hash")
+                except (ValueError, AttributeError):
+                    listed = None
+                row = self.rows.reread(DONE, folder)
+                if listed != digest or ((row is None or row.files.get(SKILL_FILE) != listed)
+                                        and (folder, listed) not in pending):
+                    found.append(r["key"])
+            return found
+
+        if stale():
+            with db.transaction(self.conn):
+                for key in stale():
+                    self.conn.execute("DELETE FROM meta WHERE key = ?", (key,))
 
     # --- judged markers ----------------------------------------------------------------------
 
@@ -455,12 +587,14 @@ class _Detector:
         """Drop the markers and proposals no folder held this run (`clear_marks`,
         `clear_proposals`) in one transaction that reads the pause first: a pause completed
         during the run keeps them all, as a paused run does (a folder put back during the pause
-        keeps its proposal). Then drop the stale copy markers."""
+        keeps its proposal), and so does a pause and resume completed since the run began. Then
+        drop the stale copy markers and edit bases."""
         with db.transaction(self.conn):
             if not self._repo_paused():
                 self.clear_marks(keep)
                 self.clear_proposals(keep)
         self.clear_copies()
+        self.clear_bases()
 
     # --- edits ---------------------------------------------------------------------------------
 
@@ -468,7 +602,8 @@ class _Detector:
              copy: Optional[_Copy] = None) -> None:
         """Judge the folder's edit as one of `item`. The folder carries the row's item: `item`
         itself, or, when adopting, an original `item` is a copy of. It was written from the
-        row's version of the row's item, or holds the content of `copy` (`_copy_of`)."""
+        row's version of the row's item, or holds the content of `copy` (`_copy_of`), or, when
+        the row lists the SKILL.md a proposal read, that file (`_base`)."""
         disk = {rel: _digest(fdir, rel) for rel in sorted(row.files)}
         if disk == row.files or disk.get(SKILL_FILE) is None:
             return  # unchanged, or no SKILL.md: not an edit (apply reports the folder)
@@ -493,7 +628,8 @@ class _Detector:
             if stored.kind != "skill" or not stored.created_by_claudalyst:
                 raise _Reject("not-claudalyst")
             written = _written(self.conn, row, stored, copy)
-            found = _read_edit(fdir, folder, row, stored, disk, skill_data, written, self.home)
+            found = _read_edit(fdir, folder, row, stored, disk, skill_data, written,
+                               self._base(folder, row), self.home)
             found.confirms = found.confirms and self.confirming
             changed = (found.description, found.body, found.files) != (
                 stored.description, stored.body, stored.files)
@@ -503,7 +639,7 @@ class _Detector:
                     raise _Reject(problem.reason or "invalid")
         except _Reject as rejected:
             with db.transaction(self.conn):
-                if self._paused(folder):
+                if self._hold(folder, row, item.id):
                     return  # the earlier marker and any proposal stay
                 db.meta_set(self.conn, key, json.dumps({"mark": mark,
                                                         "reason": rejected.reason}))
@@ -522,32 +658,37 @@ class _Detector:
         else:
             # Formatting only: the row lists the disk, and apply writes the store's text back.
             with db.transaction(self.conn):
-                if self._paused(folder):
+                if self._hold(folder, row, item.id):
                     return
                 _record_read(self.conn, self.rows, row, found.hashes, None)
 
     def _propose(self, folder: str, row: Row, stored: Item, found: _Edit) -> None:
-        """Hold the edit for the person (`edits_confirm` `propose`) in place of any earlier one
-        for the item in this checkout; the folder is left as written. A held proposal of the same
-        content keeps its id, so an id the review printed stays valid.
+        """Hold the edit for the person (`edits_confirm` `propose`) in place of the folder's
+        earlier one for the item (one per item and checkout); the folder is left as written. A
+        held proposal of the same content keeps its id, so an id the review printed stays valid.
 
         The folder's row is read again in the transaction that stores the proposal: when it no
         longer is the row the edit was judged against (a proposal accepted or rejected since
-        listed the disk), nothing is held and the next run judges the folder again. So is the
-        skill: one gone, out of the repository's scope or at another version since
-        (`_target_problem`, as accept would refuse it) is not proposed, and the folder is left
-        as written for the next run to judge."""
+        listed the disk), nothing is held, apply leaves the folder as it is, and the next run
+        judges it against the new row (`_hold`). So is the skill: one gone, out of the
+        repository's scope or at another version since (`_target_problem`, as accept would
+        refuse it), or changed in any other way since it was read (confirmed meanwhile, say:
+        a confirmation it no longer needs is not held), is not proposed, and the folder is left
+        as written for the next run to judge. So is an edit of a skill whose pending proposal
+        another folder of the checkout holds (`_moved`): that folder keeps it, and this one is
+        judged once the proposal is decided or dropped.
+
+        The same transaction keeps the SKILL.md as read (`_base`): once a decision on the
+        proposal records the folder as read, a later edit of it is judged against what it
+        holds, not against the accepted or rejected content."""
         now = time.time()
         with db.transaction(self.conn):
-            if self._paused(folder):
+            if self._hold(folder, row, stored.id):
                 return
-            current = self.rows.reread(DONE, folder)
-            if current is None or (current.item_id, current.files) != (row.item_id, row.files):
-                log(self.paths, "edit-decided-meanwhile", repo=self.repo_id, item=stored.id,
-                    folder=folder)
-                return
-            problem = _target_problem(self.conn, self.repo_id, items.get(self.conn, stored.id),
-                                      stored.version)
+            current = items.get(self.conn, stored.id)
+            problem = _target_problem(self.conn, self.repo_id, current, stored.version)
+            if problem is None and current is not None and current.revision != stored.revision:
+                problem = "changed"
             if problem is not None:
                 log(self.paths, "edit-not-proposed", repo=self.repo_id, item=stored.id,
                     folder=folder, reason=problem)
@@ -555,6 +696,14 @@ class _Detector:
                 return
             held = next((p for p in db.proposals(self.conn, self.repo_id, self.rows.checkout)
                          if p.item_id == stored.id), None)
+            if held is not None and held.folder != folder:
+                # Another folder of the checkout holds the skill's pending proposal (one the
+                # prefix change or a rename carried over): it keeps it, and this edit waits,
+                # as written, for the decision on it.
+                log(self.paths, "edit-not-proposed", repo=self.repo_id, item=stored.id,
+                    folder=folder, reason="proposal-pending")
+                self.out.deferred.add(folder)
+                return
             same = held is not None and (held.folder, held.description, held.body, held.files,
                                          held.confirms) == (folder, found.description,
                                                             found.body, found.files,
@@ -570,6 +719,7 @@ class _Detector:
                 db.proposal_put(self.conn, proposal)
                 if not same:
                     items.record_change(self.conn, stored.id, self.repo_id, "edit-proposed", now)
+            self._keep_base(folder, found)
         if proposal != held:
             if not same:
                 log(self.paths, "edit-proposed", repo=self.repo_id, item=stored.id,
@@ -581,15 +731,19 @@ class _Detector:
     def _import(self, folder: str, row: Row, stored: Item, found: _Edit) -> None:
         try:
             with db.transaction(self.conn):
-                if self._paused(folder):
+                if self._hold(folder, row, stored.id):
                     return
                 _import_into(self.conn, self.repo_id, stored, found.description, found.body,
                              found.files, self.confirming)
                 _record_read(self.conn, self.rows, row, found.hashes, stored)
+                # Until apply rewrites the folder it holds what was read, not the merged
+                # content the row's version names: a further edit is judged against it.
+                self._keep_base(folder, found)
         except items.Conflict:
-            # Changed in the store in the same instant: nothing is written; the next run
-            # judges the edit again.
+            # Changed in the store in the same instant: nothing is written; apply leaves the
+            # folder and the next run judges the edit again.
             log(self.paths, "edit-conflict", repo=self.repo_id, item=stored.id, folder=folder)
+            self.out.deferred.add(folder)
             return
         self.out.imported.append(folder)
         log(self.paths, "edit-imported", repo=self.repo_id, item=stored.id, folder=folder)
@@ -600,7 +754,7 @@ class _Detector:
         work left stays recorded for the next run."""
         try:
             items.do_files(self.conn, self.paths, item_ids)
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:  # a busy store too: it committed
             log(self.paths, "edit-files-failed", error=type(exc).__name__)
 
     def _lives_elsewhere(self, item: Item) -> bool:
@@ -610,33 +764,42 @@ class _Detector:
 
     def _fork(self, fdir: Dir, folder: str, row: Row, stored: Item, found: _Edit) -> None:
         """Store the edit as this repository's own copy of the skill, and withdraw the original
-        from this repository; then write the copy's SKILL.md into the folder."""
+        from this repository; then write the copy's SKILL.md into the folder. The hash of that
+        SKILL.md is stored with the copy marker before it is written, so a run that finds the
+        rewrite unrecorded (`adopt`) knows exactly what it wrote."""
         try:
             with db.transaction(self.conn):
-                if self._paused(folder):
+                if self._hold(folder, row, stored.id):
                     return
                 current = items.get(self.conn, stored.id)
                 if current is None or current.revision != stored.revision:
                     raise items.Conflict("item changed: %s" % stored.id)
                 fork = _fork_into(self.conn, self.repo_id, current, found.description,
                                   found.body, found.files, self.confirming)
+                data = render_skill_md(folder, fork.description, fork.body, fork.id,
+                                       fork.version, fork.status == "unconfirmed").encode("utf-8")
                 # The folder as read, still under the original, marked as the copy's content:
                 # a run that finds it so replaces it with the copy.
-                _record_read(self.conn, self.rows, row, found.hashes, fork)
+                _record_read(self.conn, self.rows, row, found.hashes, fork, sha(data))
+                # Until `_take_over` rewrites the folder it holds what was read, not the copy.
+                self._keep_base(folder, found)
         except items.Conflict:
+            # Changed in the store meanwhile (confirmed, say, or copied by an accepted
+            # proposal): apply leaves the folder and the next run judges it again.
             log(self.paths, "edit-conflict", repo=self.repo_id, item=stored.id, folder=folder)
+            self.out.deferred.add(folder)
             return
         self.out.imported.append(folder)
         self.out.deferred.add(folder)  # what apply would write here this run is the original
         log(self.paths, "edit-forked", repo=self.repo_id, item=stored.id, fork=fork.id,
             folder=folder)
-        self._take_over(fdir, folder, fork, found.hashes)
+        self._take_over(fdir, folder, fork, found.hashes, data)
         self.store_files([fork.id])
 
-    def _take_over(self, fdir: Dir, folder: str, fork: Item, hashes: Mapping[str, str]) -> None:
-        """Rewrite the folder's SKILL.md as the copy's and record the folder as the copy's."""
-        data = render_skill_md(folder, fork.description, fork.body, fork.id, fork.version,
-                               fork.status == "unconfirmed").encode("utf-8")
+    def _take_over(self, fdir: Dir, folder: str, fork: Item, hashes: Mapping[str, str],
+                   data: bytes) -> None:
+        """Rewrite the folder's SKILL.md as the copy's (`data`) and record the folder as the
+        copy's."""
         try:
             fdir.write(SKILL_FILE, data)
         except (OSError, Unsafe) as exc:
@@ -655,24 +818,49 @@ class _Detector:
         since the row recorded it: it is judged as an edit of the copy, against what the folder
         held. That is the original at the row's version (a folder apply wrote), or the content
         of a copy on the line when a marker records it for this row (`_copy_of`: an accepted
-        proposal, or a copy whose rewrite did not finish)."""
+        proposal, or a copy whose rewrite did not finish).
+
+        A folder carrying the copy's id was rewritten by `_take_over`, whose row was not
+        recorded. When the marker names that copy, the row lists what the rewrite wrote (the
+        SKILL.md whose hash `_fork` stored with the marker before writing it, or, for a marker
+        without it, the copy's SKILL.md at the marker's version; the other files as the row
+        lists them), not the disk: a change made since (during a pause, say) is then judged as
+        an edit of the copy, never taken as written and overwritten."""
         data = fdir.read(SKILL_FILE)
         parsed = None if data is None else parse_skill_md(data.decode("utf-8", "replace"))
+        mark = _copy_mark(self.conn, self.rows, row)
+        copy = _copy_of(self.conn, self.rows, row)
         if parsed is not None and parsed.item_id == row.item_id:
             if {rel: _digest(fdir, rel) for rel in row.files} != row.files:
-                copy = _copy_of(self.conn, self.rows, row)
                 self.edit(fdir, folder, row, item,
                           copy if copy is not None and copy[0] in line else None)
             return  # else unchanged: apply replaces it with the copy
         if parsed is None or parsed.item_id != item.id:
             return
-        files = {}  # type: Dict[str, str]
-        for rel in sorted(set(row.files) | {SKILL_FILE}):
-            digest = _digest(fdir, rel)
-            if digest is not None:
-                files[rel] = digest
-        version = parsed.version if parsed.version is not None else item.version
-        self.rows.put(Row(item.id, folder, files[SKILL_FILE], version, files, DONE))
+        if copy is not None and copy[0] == item.id:
+            files = dict(row.files)
+            wrote = None if mark is None else mark.get("wrote")
+            if isinstance(wrote, str):
+                files[SKILL_FILE] = wrote
+            else:
+                was = _written(self.conn, row, item, copy)
+                files[SKILL_FILE] = sha(render_skill_md(folder, was.description, was.body,
+                                                        copy[0], copy[1],
+                                                        was.unconfirmed).encode("utf-8"))
+            version = copy[1]
+        else:
+            files = {}  # type: Dict[str, str]
+            for rel in sorted(set(row.files) | {SKILL_FILE}):
+                digest = _digest(fdir, rel)
+                if digest is not None:
+                    files[rel] = digest
+            version = parsed.version if parsed.version is not None else item.version
+        adopted = Row(item.id, folder, files[SKILL_FILE], version, files, DONE)
+        with db.transaction(self.conn):
+            if self._hold(folder, row, item.id):
+                return
+            self.rows.put(adopted)
+        self.edit(fdir, folder, adopted, item)
 
     def clear_copies(self) -> None:
         """Drop this checkout's copy markers that no longer describe their folder's `done` row
@@ -711,7 +899,7 @@ class _Detector:
             if row is None or item is None or item.id != row.item_id:
                 continue  # not desired here: apply drops the row
             with db.transaction(self.conn):
-                if self._paused(folder):
+                if self._hold(folder, row, item.id):
                     continue
                 items.tombstone(self.conn, item, self.repo_id)
                 self.rows.drop(folder)
@@ -749,10 +937,9 @@ def _copy_key(repo_id: str, checkout: str, folder: str) -> str:
     return "%s%s:%s:%s" % (_COPY, repo_id, checkout, folder)
 
 
-def _copy_of(conn: sqlite3.Connection, rows: Rows, row: Row) -> Optional[_Copy]:
-    """The id and version of the copy whose content the folder's `done` row lists while it
-    still names the original, when a marker set by `_record_read` describes this very row
-    (its item and files); None when the folder holds the row's item as written."""
+def _copy_mark(conn: sqlite3.Connection, rows: Rows, row: Row) -> Optional[Dict[str, object]]:
+    """The copy marker set by `_record_read` for this very row (its item and files), else
+    None."""
     raw = db.meta_get(conn, _copy_key(rows.repo_id, rows.checkout, row.folder))
     try:
         mark = json.loads(raw) if raw is not None else None
@@ -761,6 +948,16 @@ def _copy_of(conn: sqlite3.Connection, rows: Rows, row: Row) -> Optional[_Copy]:
     if not isinstance(mark, dict) or (mark.get("of"), mark.get("files")) != (row.item_id,
                                                                             row.files):
         return None
+    return mark
+
+
+def _copy_of(conn: sqlite3.Connection, rows: Rows, row: Row) -> Optional[_Copy]:
+    """The id and version of the copy whose content the folder's `done` row lists while it
+    still names the original, when a marker set by `_record_read` describes this very row
+    (`_copy_mark`); None when the folder holds the row's item as written."""
+    mark = _copy_mark(conn, rows, row)
+    if mark is None:
+        return None
     copy, version = mark.get("item"), mark.get("version")
     if isinstance(copy, str) and isinstance(version, int) and not isinstance(version, bool):
         return copy, version
@@ -768,15 +965,16 @@ def _copy_of(conn: sqlite3.Connection, rows: Rows, row: Row) -> Optional[_Copy]:
 
 
 def _record_read(conn: sqlite3.Connection, rows: Rows, row: Row, hashes: Mapping[str, str],
-                 to: Optional[Item]) -> None:
+                 to: Optional[Item], wrote: Optional[str] = None) -> None:
     """Record the folder of `row` as read (`hashes`), with its copy marker, in one transaction.
 
     `to` is the item the folder's content went to. The row's own item: the row lists it at
     that item's version. A copy of the row's item, or a copy of such a copy, the folder has
     not taken up yet: the row keeps naming its item at its own version, and the marker records
     the copy's id and version, so a run that finds the folder edited again judges the edit
-    against that content (`_copy_of`). None (formatting, or a rejected proposal): the folder's
-    content went nowhere, and the marker the row had is kept."""
+    against that content (`_copy_of`); `wrote`, the hash of the copy's SKILL.md about to be
+    written into the folder (`_fork`), goes with it. None (formatting, or a rejected proposal):
+    the folder's content went nowhere, and the marker the row had is kept."""
     listed = row._replace(hash=hashes[SKILL_FILE], files=dict(hashes))
     key = _copy_key(rows.repo_id, rows.checkout, row.folder)
     with db.transaction(conn):
@@ -791,9 +989,11 @@ def _record_read(conn: sqlite3.Connection, rows: Rows, row: Row, hashes: Mapping
         if copy is None:
             conn.execute("DELETE FROM meta WHERE key = ?", (key,))
         else:
-            db.meta_set(conn, key, json.dumps({"of": listed.item_id, "item": copy[0],
-                                               "version": copy[1], "files": listed.files},
-                                              sort_keys=True))
+            mark = {"of": listed.item_id, "item": copy[0], "version": copy[1],
+                    "files": listed.files}  # type: Dict[str, object]
+            if wrote is not None:
+                mark["wrote"] = wrote
+            db.meta_set(conn, key, json.dumps(mark, sort_keys=True))
 
 
 def _import_into(conn: sqlite3.Connection, repo_id: str, stored: Item, description: str,
@@ -903,10 +1103,25 @@ def _list_disk(conn: sqlite3.Connection, p: db.Proposal, accepted: Optional[Item
         _record_read(conn, rows, row, p.hashes, accepted)
 
 
+class Accepted(str):
+    """The id of the item an accepted proposal went to. `files_pending`: the accept committed,
+    but writing the store's files then failed (a busy store, say); the work stays queued for
+    the next sync."""
+
+    files_pending = False
+
+    def __new__(cls, target: str, files_pending: bool = False) -> "Accepted":
+        made = super().__new__(cls, target)
+        made.files_pending = files_pending
+        return made
+
+
 def accept_proposal(conn: sqlite3.Connection, paths: StorePaths, proposal_id: str, cfg: Config,
-                    home: str) -> str:
+                    home: str) -> Accepted:
     """Import a proposal as the person's edit, confirmed, and drop it; the id of the item the
-    edit went to is returned.
+    edit went to is returned (`Accepted`). Once the import is committed the accept has
+    succeeded: when writing the store's files then fails, the work stays queued for the next
+    sync and the result is `files_pending`.
 
     It is imported as a sync would import it under `cfg.shared_edits`: into the skill itself,
     or, for a skill that also lives elsewhere under `local`, as a copy for the proposal's
@@ -914,8 +1129,11 @@ def accept_proposal(conn: sqlite3.Connection, paths: StorePaths, proposal_id: st
     run, in the transaction that imports it, so a removal, a change of the skill or a decision
     on the proposal made meanwhile is seen. A proposal that fails them is dropped and
     `ProposalRefused` raised with the reason (`store-changed` when the skill's content changed
-    since the edit was read); one already accepted or rejected is `proposal-decided`. The
-    checkout's next sync writes the folder from the store."""
+    since the edit was read); one already accepted or rejected is `proposal-decided`. A
+    proposal that only confirms (the "not yet confirmed" line removed, no change of text) of a
+    skill confirmed since is already satisfied: it is dropped and the folder recorded as read,
+    with no copy made and no confirmation counted again. The checkout's next sync writes the
+    folder from the store."""
     if db.proposal_get(conn, proposal_id) is None:
         raise ProposalRefused("unknown-id")
     target = ""
@@ -925,7 +1143,11 @@ def accept_proposal(conn: sqlite3.Connection, paths: StorePaths, proposal_id: st
         code = _proposal_problem(conn, p, stored, home)
         if code is None:
             assert stored is not None  # _proposal_problem refuses a missing skill
-            target = _import_proposal(conn, p, stored, cfg)
+            if _satisfied(p, stored):
+                _list_disk(conn, p, stored)
+                target = stored.id
+            else:
+                target = _import_proposal(conn, p, stored, cfg)
         db.proposal_drop(conn, p.id)
     if code is not None:
         log(paths, "edit-proposal-dropped", item=p.item_id, proposal=p.id, reason=code)
@@ -933,9 +1155,18 @@ def accept_proposal(conn: sqlite3.Connection, paths: StorePaths, proposal_id: st
     log(paths, "edit-accepted", repo=p.repo_id, item=p.item_id, target=target, proposal=p.id)
     try:
         items.do_files(conn, paths, [target])
-    except (OSError, ValueError) as exc:
-        log(paths, "edit-files-failed", error=type(exc).__name__)
-    return target
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        # The accept is committed; its store files stay queued for the next sync (a busy store
+        # included: the piece's own transaction rolled back, so its work is still recorded).
+        log(paths, "edit-files-failed", item=target, error=type(exc).__name__)
+        return Accepted(target, files_pending=True)
+    return Accepted(target)
+
+
+def _satisfied(p: db.Proposal, stored: Item) -> bool:
+    """True for a proposal that only confirms a skill no longer unconfirmed."""
+    return p.confirms and stored.status != "unconfirmed" and (
+        p.description, p.body, p.files) == (stored.description, stored.body, stored.files)
 
 
 def reject_proposal(conn: sqlite3.Connection, paths: StorePaths, proposal_id: str) -> None:
@@ -999,6 +1230,19 @@ def _state(skills: Dir, folder: str, row: Row, st: "os.stat_result") -> str:
     return _VERIFIED if parsed is not None and parsed.item_id == row.item_id else _OTHER
 
 
+def _moved(conn: sqlite3.Connection, desired: Mapping[str, Item], item_id: str
+           ) -> Optional[Item]:
+    """The skill desired under another folder name (the prefix changed, or the skill was
+    renamed) that is the row's item, or a copy of it (`_line`); None when there is none. A
+    folder holding a pending proposal is judged as that skill's, so the proposal and the
+    folder's row are carried over, and an edit in the folder now desired waits for the decision
+    (`_propose`); apply removes it once nothing in it waits for a decision."""
+    found = next((i for i in desired.values() if i.id == item_id), None)
+    if found is None:
+        found = next((i for i in desired.values() if _line(conn, i, item_id) is not None), None)
+    return found
+
+
 def _plain_folder(name: str) -> bool:
     return "/" not in name and safe_relative_path(name)
 
@@ -1031,6 +1275,7 @@ def detect(conn: sqlite3.Connection, paths: StorePaths, repo_id: str, root: str,
         found.finish(set(blocked))
         return found.out
     missing = []  # type: List[str]
+    proposed = {p.folder for p in db.proposals(conn, repo_id, found.rows.checkout)}
     skipped = set(blocked) | set(settled_foreign)  # type: Set[str]
     present = 0
     unknown = len(blocked)
@@ -1051,6 +1296,8 @@ def detect(conn: sqlite3.Connection, paths: StorePaths, repo_id: str, root: str,
         elif state == _OTHER:
             unknown += 1
         item = desired.get(folder)
+        if item is None and folder in proposed:
+            item = _moved(conn, desired, row.item_id)
         line = None if item is None or item.id == row.item_id else _line(conn, item, row.item_id)
         if item is None or (item.id != row.item_id and line is None) \
                 or folder in settled_foreign or not stat.S_ISDIR(st.st_mode):

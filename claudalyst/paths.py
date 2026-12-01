@@ -5,8 +5,11 @@ import os
 import sys
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
-from typing import List, Mapping, Optional
+from typing import List, Mapping, Optional, Tuple
+
+from claudalyst.accounts import _normalize
 
 
 def current_platform() -> str:
@@ -56,20 +59,43 @@ def home_from_env(env: Mapping[str, str]) -> Optional[Path]:
         if value and os.path.isabs(value) and _qualified(value):
             return Path(value)
     found = _account_home()
-    return Path(found) if found and os.path.isabs(found) else None
+    return Path(found) if found and os.path.isabs(found) and _qualified(found) else None
+
+
+def spellings(value: str) -> List[str]:
+    """`value` and the forms other code names it by: made absolute and normalized (as the
+    account resolver spells a folder under it), and with its links resolved both as given
+    (as the kernel resolves a `..` after a link) and once normalized."""
+    forms = [value]
+    try:
+        normal = _normalize(value)
+        forms += [normal, os.path.realpath(value), os.path.realpath(normal)]
+    except (OSError, ValueError):
+        pass
+    return list(dict.fromkeys(forms))
+
+
+@lru_cache(maxsize=64)
+def home_forms(value: str) -> Tuple[str, ...]:
+    """Every spelling a folder under the home `value` can carry (`spellings`), or just
+    `value` when it is not an absolute path of this system. Cached: scrubbing asks per text."""
+    if os.path.isabs(value) and _qualified(value):
+        return tuple(spellings(value))
+    return (value,)
 
 
 def known_homes(env: Mapping[str, str]) -> List[str]:
     """Every home folder this process can know: the `home_from_env` one, each absolute
-    qualified `HOME` and `USERPROFILE`, and the one the system records for this user. A
-    path under any of them names this user, so the log scrubs them all."""
+    qualified `HOME` and `USERPROFILE`, and the one the system records for this user, each
+    spelled as given, normalized and with links resolved (`spellings`). A path under any of
+    them names this user, so the log scrubs them all."""
     found = home_from_env(env)
     candidates = [str(found) if found is not None else None,
                   env.get("HOME"), env.get("USERPROFILE"), _account_home()]
     homes = []  # type: List[str]
     for value in candidates:
-        if value and os.path.isabs(value) and _qualified(value) and value not in homes:
-            homes.append(value)
+        if value and os.path.isabs(value) and _qualified(value):
+            homes.extend(form for form in spellings(value) if form not in homes)
     return homes
 
 

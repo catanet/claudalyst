@@ -18,7 +18,8 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import Callable, Dict, Iterator, List, Mapping, Optional, TextIO, Tuple
+from typing import (TYPE_CHECKING, Callable, Dict, Iterator, List, Mapping, Optional,
+                    TextIO, Tuple)
 
 from claudalyst import db, items, jobs, lifetime, settings, upkeep_due
 from claudalyst.accounts import Account, resolve_account, worker_env
@@ -31,9 +32,12 @@ from claudalyst.log import log
 from claudalyst.paths import (StorePaths, current_platform, ensure_dirs, home_from_env,
                               purge_in_progress, store_paths, store_root)
 from claudalyst.profile import environment_tag
-from claudalyst.rules import ContextResult, applies_here, session_context, tilde
+from claudalyst.rules import ContextResult, session_context, tilde
 from claudalyst.spawn import spawn_detached
 from claudalyst.transcript import complete_size
+
+if TYPE_CHECKING:
+    from claudalyst.sync import SyncReport
 
 OUTPUT_CAP = 10_000
 GIT_TIMEOUT_S = 0.25  # per git call, at most four: a hook never waits long for a repository
@@ -46,7 +50,6 @@ _SIZE_AT_RESUME = "size="  # a resume mark's value: the transcript's byte size i
 _NO_SIZE = "unknown"  # a resume mark's value: no size bounds its paused period
 RESUME_SCAN_BYTES = 65536  # the bytes read per step when looking for a line end
 PAUSED_AT = "paused-at:"  # meta key prefix `cli pause` writes: when the repository was paused
-PAUSED_IN = "paused-in:"  # meta key prefix: the `PAUSED_AT` value of a pause a session was in
 _STORE_ERRORS = (sqlite3.Error, OSError, db.SchemaTooNew)
 
 
@@ -164,23 +167,22 @@ def _catch_up(conn: sqlite3.Connection, ctx: HookContext, account: Account, repo
               cwd: str, session_id: str) -> None:
     """Enqueue the part of the latest few other sessions of this repository and account that
     no job covers yet, oldest first. A session is looked at only when its transcript's size
-    (a `stat`) exceeds the enqueued offset, so a missed capture (a busy store, a killed hook)
-    is made up at the next start."""
+    (a `stat`) exceeds the enqueued offset, or a resume left it marked, so a missed capture
+    (a busy store, a killed hook) is made up at the next start."""
     recent = conn.execute(
         "SELECT session_id, transcript_path FROM sessions WHERE repo_id = ? AND account = ? "
         "AND session_id != ? ORDER BY last_seen DESC, rowid DESC LIMIT ?",
         (repo.id, db.account_value(account.key), session_id, CATCH_UP_SESSIONS)).fetchall()
     for row in reversed(recent):
         path = db.session_path(row["transcript_path"])
+        try:
+            size = os.stat(path).st_size
+        except OSError:
+            continue  # nothing to measure: a resume's mark waits for the transcript to return
         # A session resume could not measure is measured now even without growth, so its
-        # mark ends there, or goes with a transcript that is gone (`enqueue_segment`).
-        grown = db.meta_get(conn, UNMEASURED + row["session_id"]) is not None
-        if not grown:
-            try:
-                grown = (os.stat(path).st_size
-                         > db.ledger_get(conn, row["session_id"]).enqueued_offset)
-            except OSError:
-                continue
+        # mark ends there (`enqueue_segment`).
+        grown = (db.meta_get(conn, UNMEASURED + row["session_id"]) is not None
+                 or size > db.ledger_get(conn, row["session_id"]).enqueued_offset)
         if grown and skip_reason(ctx.env, path, repo, False, ()) is None:
             enqueue_segment(ctx, conn, "session-start", account, repo, cwd,
                             row["session_id"], path, None)
@@ -194,14 +196,19 @@ def _record_start(conn: sqlite3.Connection, ctx: HookContext, account: Account,
     jobs. True when a worker should be started.
 
     A paused or excluded repository queues nothing about itself and starts no worker for
-    its own sake; merging the `user` rules, which are not about it, is still allowed."""
+    its own sake; merging the `user` rules, which are not about it, is still allowed. A
+    session that starts in a paused repository takes part in its pause (`note_paused`), in
+    the transaction that records it, so a later start elsewhere never takes it out."""
     # The profile is filled in by the worker; the kind lets a capture judge its identity.
     db.repo_insert_if_absent(conn, db.RepoRow(id=repo.id, kind=repo.kind,
                                               identity=repo.stored_identity,
                                               root=repo.stored_root,
                                               common_dir=repo.stored_common_dir))
-    if account.skip_reason is None and session_id and transcript:
-        db.session_seen(conn, session_id, transcript, repo.id, account.key, ctx.clock())
+    with db.transaction(conn):
+        if account.skip_reason is None and session_id and transcript:
+            db.session_seen(conn, session_id, transcript, repo.id, account.key, ctx.clock())
+        if session_id:
+            note_paused(conn, session_id, repo.id)
     hidden = set(result.not_shown)
     items.set_not_shown(conn, hidden, [i.id for i in in_repo if i.id not in hidden], repo.id)
     if account.skip_reason is not None:
@@ -219,25 +226,36 @@ def _record_start(conn: sqlite3.Connection, ctx: HookContext, account: Account,
     return jobs.has_pending_file(ctx.paths)
 
 
-def _skill_index(conn: sqlite3.Connection, ctx: HookContext, account: Account, repo: Repo,
-                 env_tag: str) -> Optional[List[items.Item]]:
-    """Bring the repository's skill folders up to date; the skills that could not be written
-    there (all of them when none can be, printed as an index instead), else None.
+def _deliver(conn: sqlite3.Connection, ctx: HookContext, account: Account, repo: Repo,
+             env_tag: str) -> Tuple[Optional["SyncReport"], Optional[Config]]:
+    """Bring the repository's skill folders up to date (`deliver.deliver_with_settings`): the
+    run's report, None when it failed or did not run, and the settings it read, None when it
+    read none. Whether edits are imported, and the folder names the session is shown, come
+    from those settings, never from the hook's own copy, which may hold defaults it fell back
+    to or a choice changed since.
 
     A paused or excluded repository still gets its skills, but no edit or deletion in it is
-    imported. A busy repository is not waited for: its skills with no verified folder in this
-    checkout are indexed, and the next start or the worker delivers. Any failure is logged and
-    leaves the rules to print."""
+    imported. Any failure is logged and leaves the rules to print."""
     if account.skip_reason is not None:
         log(ctx.paths, "delivery-skipped", source="hook", repo=repo.id,
             reason=account.skip_reason)
-        return None
+        return None, None
     # Imported here: a capture point never needs it.
     from claudalyst import deliver
-    report = deliver.deliver_safely(conn, ctx.paths, repo, ctx.cfg, ctx.home, account.key,
-                                    env_tag, "hook",
-                                    learning=deliver.learning_allowed(conn, repo, ctx.cfg))
-    skills = None if report is None else deliver.index_skills(conn, repo, report, env_tag)
+    return deliver.deliver_with_settings(conn, ctx.paths, repo, ctx.home, account.key, env_tag,
+                                         "hook")
+
+
+def _skill_index(conn: sqlite3.Connection, ctx: HookContext, repo: Repo, env_tag: str,
+                 report: Optional["SyncReport"]) -> Optional[List[items.Item]]:
+    """The skills the delivery (`_deliver`) could not write there (all of them when none can
+    be, printed as an index instead), else None. A busy repository is not waited for: its
+    skills with no verified folder in this checkout are indexed, and the next start or the
+    worker delivers."""
+    if report is None:
+        return None
+    from claudalyst import deliver
+    skills = deliver.index_skills(conn, repo, report, env_tag)
     if skills is None:
         return None
     deliver.refresh_mirrors(conn, ctx.paths, skills)  # the index tells the session to read these
@@ -267,12 +285,14 @@ def _session_start(payload: dict, ctx: HookContext) -> str:
         return _user_rules_only(ctx, repo, env_tag)
     spawn = upkeep = False
     with _store(ctx) as conn:
-        skill_index = _skill_index(conn, ctx, account, repo, env_tag)
+        report, delivered = _deliver(conn, ctx, account, repo, env_tag)
+        skill_index = _skill_index(conn, ctx, repo, env_tag, report)
         in_repo = items.in_scope(conn, repo.id, "rule")
         indexed = {i.id for i in skill_index or ()}  # not written as folders: shown bare
-        names = {str(i.name): ctx.cfg.prefix + str(i.name)
-                 for i in items.in_scope(conn, repo.id, "skill")
-                 if i.id not in indexed and applies_here(i, env_tag)}
+        from claudalyst import deliver  # imported here: a capture point never needs it
+        # The folders' names as they are on disk: from the run's settings when it wrote them,
+        # else from the folders an earlier delivery recorded.
+        names = deliver.skill_names(conn, repo, report, delivered, indexed, env_tag)
         result = session_context(
             [i for i in in_repo if i.user_scope], [i for i in in_repo if not i.user_scope],
             ctx.cfg, _notice(conn, repo.id, settings.initialized(ctx.paths.config)), skill_index, env_tag=env_tag, repo_id=repo.id,
@@ -316,17 +336,6 @@ def _size_of(path: str) -> Optional[int]:
         return None
 
 
-def _gone(path: str) -> bool:
-    """True when nothing is at `path` or a part of it is a file, so it cannot be measured."""
-    try:
-        os.stat(path)
-    except (FileNotFoundError, NotADirectoryError):
-        return True
-    except OSError:
-        return False
-    return False
-
-
 def mark_unmeasured(conn: sqlite3.Connection, session_id: str, transcript: str) -> None:
     """Mark a session whose transcript a resume could not measure (`UNMEASURED`), because it
     is unreadable or missing, with the transcript's byte size then when a `stat` gives one:
@@ -360,15 +369,16 @@ def forget_resume_size(conn: sqlite3.Connection, session_id: str) -> None:
 
 
 def note_paused(conn: sqlite3.Connection, session_id: str, repo_id: str) -> None:
-    """Record that a session takes part in its repository's current pause (`PAUSED_IN`, with
-    the pause's `PAUSED_AT` value): the pause looked at it, whether its transcript could be
-    measured or not, or a capture measured it while paused. A resume that cannot `stat` such
-    a session's transcript marks it
-    (`mark_unmeasured`) instead of keeping its offset as for a session older than the pause.
-    Without a recorded pause time nothing is noted."""
-    at = db.meta_get(conn, PAUSED_AT + repo_id)
-    if at is not None:
-        db.meta_set(conn, PAUSED_IN + session_id, at)
+    """Record that a session takes part in its repository's open pause (`db.pause_note`):
+    the pause looked at it, whether its transcript could be measured or not, it started
+    there while paused, a capture measured it while paused, or the resume found it there
+    (`cli._end_unrecorded`). A resume that cannot `stat` such a session's transcript marks
+    it (`mark_unmeasured`) instead of keeping its offset as for a session older than the
+    pause, and the worker drops the session's records timed in that pause whichever
+    repository a later job names (`pipeline.pause_windows`). The note is kept per session and
+    pause, so another repository's pause never replaces it. Without an open pause nothing is
+    noted."""
+    db.pause_note(conn, repo_id, session_id)
 
 
 def _paused_end(transcript: str, mark: str, end: int, start: int, seen: int
@@ -405,16 +415,11 @@ def _paused_end(transcript: str, mark: str, end: int, start: int, seen: int
     return end, _SIZE_AT_RESUME + str(limit)
 
 
-def _unreadable(ctx: HookContext, conn: sqlite3.Connection, event: str, session_id: str,
-                transcript: str) -> Tuple[Optional[Job], Optional[str]]:
-    """Skip a capture whose transcript could not be measured. A transcript that is gone is
-    never measured again, so the session's resume mark (`UNMEASURED`) is deleted with it. The
-    mark and the transcript's absence are read under the write lock, as the mark is deleted,
-    so a pause and resume cannot mark the session again in between."""
-    key = UNMEASURED + session_id
-    with db.transaction(conn):
-        if db.meta_get(conn, key) is not None and _gone(transcript):
-            conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+def _unreadable(ctx: HookContext, event: str, session_id: str
+                ) -> Tuple[Optional[Job], Optional[str]]:
+    """Skip a capture whose transcript could not be measured. The session's resume mark
+    (`UNMEASURED`) stays, for a transcript that is gone too: one that comes back has its
+    paused bytes skipped at its first measurement."""
     log(ctx.paths, "capture-skipped", hook=event, reason="transcript-unreadable",
         session=session_id)
     return None, "transcript-unreadable"
@@ -467,8 +472,8 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
     line is unfinished. A skipped or still paused stretch of a transcript measured below the
     offset (replaced by a shorter file, or shrunk and grown again) is measured from its start
     and kept for the shrink (`db.ledger_skip_shorter`), so the ledger restarts past it. A
-    transcript that is gone takes the mark with it (`_unreadable`). `hint` is stored in the
-    job.
+    transcript that cannot be measured, or is gone, keeps the mark (`_unreadable`). `hint` is
+    stored in the job.
     """
     if _weaker_than_recorded(conn, session_id, repo):
         log(ctx.paths, "capture-skipped", hook=event, reason="repo-uncertain",
@@ -479,7 +484,7 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
         # range, and a pause or resume commits before the measurement or after the range.
         end = _size_of(transcript)
         if end is None:
-            return _unreadable(ctx, conn, event, session_id, transcript)
+            return _unreadable(ctx, event, session_id)
         start = db.ledger_get(conn, session_id).enqueued_offset
         generation = db.ledger_generation(conn, session_id)
         mark = db.meta_get(conn, UNMEASURED + session_id)
@@ -492,7 +497,7 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
             try:
                 seen = os.stat(transcript).st_size
             except OSError:
-                return _unreadable(ctx, conn, event, session_id, transcript)
+                return _unreadable(ctx, event, session_id)
             shorter = end < start
             cut, left = _paused_end(transcript, mark, end, 0 if shorter else start, seen)
             if left is None:

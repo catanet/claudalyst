@@ -38,9 +38,13 @@ holding a local copy that the merge neither keeps nor absorbs: the new text is f
 copy that wording, and nothing would record where it came from, so a later merge could carry it
 to another repository. A local copy's wording thus enters another item only when that item
 absorbs the copy, which the merge records, so the copy's repositories bound it from then on. A
-`user`-scoped result is dropped when the prompt showed any item holding a local copy. A `group:`
-job whose items spread beyond such a copy's repositories after it was queued is grouped again
-before the prompt is built. These checks run again inside the transaction that applies the
+patch is dropped (`fork-scope`) as well when the prompt showed an item that the merge neither
+keeps nor absorbs and that is kept apart from one it does: the new text could put an original's
+wording over its local copy. A `user`-scoped result is dropped when the prompt showed any item
+holding a local copy. A `group:` job whose items spread beyond such a copy's repositories after
+it was queued is grouped again before the prompt is built, and so is one with an item changed
+since it was queued (a rule the person corrected to another subject is then asked about only
+if it is still similar). These checks run again inside the transaction that applies the
 merge, since a merge recorded in between need not change any revision. The cost is a missed
 merge, never a merge that delivers a local copy's wording to another repository. A skill's
 supporting files are never merged: the merge is dropped (`files-differ`) unless the kept skill
@@ -406,7 +410,8 @@ def _queue_merges(conn: sqlite3.Connection, paths: StorePaths, cfg: Config, acco
     by_id = {i.id: i for i in live}
     for ids in _cluster(live, _related, _Lineage(conn)):
         if not _judged(conn, [by_id[i] for i in ids]):
-            queued += _queue(paths, lock, account, "", _group_key(ids), "similar", now, ids=ids)
+            queued += _queue(paths, lock, account, "", _group_key(ids), "similar", now, ids=ids,
+                             revisions={i: by_id[i].revision for i in ids})
     rules = [i for i in live if i.kind == "rule"]
     scopes = {"user": (cfg.user_rule_budget, [r for r in rules if r.user_scope])}
     for repo_id in sorted({r for i in rules for r in i.repos}):
@@ -481,9 +486,13 @@ def _leaks(lineage: _Lineage, group: List[items.Item], others: List[items.Item],
     patch is refused when one of `others` holds a local copy: the new text is free-form and may
     copy it, and nothing would record where it came from, so a later merge could carry it
     anywhere; a copy's wording enters another item only when that item absorbs it, which the
-    merge records. A `user`-scoped result, which reaches every repository, is refused when any
-    item shown holds one, so a prompt that showed a local copy never leads to a promotion."""
-    if patch is not None and lineage.limited(others):
+    merge records. A patch is refused too when one of `others` is apart from an item of the
+    group (`_Lineage.apart`): it may hold the original of a local copy the group holds, and no
+    merge puts an original's wording over its local copy. A `user`-scoped result, which reaches
+    every repository, is refused when any item shown holds one, so a prompt that showed a local
+    copy never leads to a promotion."""
+    if patch is not None and (lineage.limited(others) or any(
+            lineage.apart(other, item) for other in others for item in group)):
         return True
     return not lineage.confined(group + others if user_scope else group, repos, user_scope)
 
@@ -504,14 +513,22 @@ def _clustered(pool: List[items.Item], related: Callable[[items.Item, items.Item
     return [[by_id[i] for i in ids] for ids in _cluster(pool, related, lineage)]
 
 
+def _unchanged(group: List[items.Item], queued: Any) -> bool:
+    """True when every item is at the revision a `group:` job recorded for it when queued."""
+    return isinstance(queued, dict) and all(
+        type(queued.get(i.id)) is int and queued[i.id] == i.revision for i in group)
+
+
 def _candidates(conn: sqlite3.Connection, key: str, payload: Dict[str, Any]
                 ) -> Optional[List[List[items.Item]]]:
     """The groups a merge job may ask about, best first, each of at most MAX_GROUP live
     Claudalyst items; None when the key names no merge job.
 
-    A `group:` job asks about the items it names, unless they have since spread beyond the
-    repositories of a local copy one of them holds (a share, or a merge, recorded after the
-    job was queued): they are then grouped again (`_cluster`), so a prompt never shows a local
+    A `group:` job asks about the items it names, unless one of them changed since the job was
+    queued (its revision is not the one the job recorded, or the job recorded none), or they
+    have since spread beyond the repositories of a local copy one of them holds (a share, or a
+    merge, recorded after the job was queued): they are then grouped again (`_cluster`), so a
+    prompt never shows an item the person has since corrected to another subject, nor a local
     copy's wording next to an item that reaches outside the copy's repositories."""
     prefix, _, rest = key.partition(":")
     if prefix == "group":
@@ -521,7 +538,8 @@ def _candidates(conn: sqlite3.Connection, key: str, payload: Dict[str, Any]
         found = [items.get(conn, i) for i in wanted[:MAX_GROUP]]
         group = _claudalyst_live([i for i in found if i is not None])
         lineage = _Lineage(conn)
-        if lineage.confined(group, *_spread(group)):
+        if _unchanged(group, payload.get("revisions")) \
+                and lineage.confined(group, *_spread(group)):
             return [group]
         return _clustered(group, _related, lineage)
     scope = payload.get("scope", rest)

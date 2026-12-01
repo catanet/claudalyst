@@ -55,7 +55,7 @@ class DirTest(unittest.TestCase):
             "unlink": lambda: closed.unlink("f"), "rmdir": lambda: closed.rmdir("d"),
             "rename": lambda: closed.rename("f", self.dir, "moved"),
             "read": lambda: closed.read("f"), "write": lambda: closed.write("new.txt", b"x"),
-            "append": lambda: closed.append("f", b"x"),
+            "append": lambda: closed.append("f", b"x"), "identity": closed.identity,
         }
         for name, step in steps.items():
             with self.subTest(step=name):
@@ -118,6 +118,22 @@ class DirTest(unittest.TestCase):
         self.assertIsNone(self.dir.read("f.txt", cap=4))
         self.assertEqual(self.dir.read("f.txt", cap=4, truncate=True), b"abcd")
         self.assertEqual(self.dir.read("f.txt", cap=6), b"abcdef")
+
+    def test_a_removal_prunes_only_the_folders_it_is_given(self):
+        for name in ("made", "theirs"):
+            (self.tmp / name).mkdir()
+            (self.tmp / name / "a.md").write_text("a", encoding="utf-8")
+        files = {"made/a.md": safedir.sha(b"a"), "theirs/a.md": safedir.sha(b"a")}
+        self.assertEqual(safedir.remove_recorded(self.dir, files, {"made"}), [])
+        self.assertEqual(sorted(os.listdir(str(self.tmp))), ["theirs"])
+
+    def test_an_open_folders_identity_is_its_own_by_descriptor_or_by_path(self):
+        (self.tmp / "sub").mkdir()
+        st = (self.tmp / "sub").stat()
+        for folder in (self.dir.child("sub"), safedir.Dir(None, str(self.tmp / "sub"))):
+            assert folder is not None
+            with folder:
+                self.assertEqual(folder.identity(), (st.st_dev, st.st_ino))
 
     def test_names_streams_entries_without_following_links(self):
         for name in ("b", "a", "c"):

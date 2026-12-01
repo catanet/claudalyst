@@ -47,6 +47,34 @@ class ChangesCase(SyncCase):
         lines = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
         return [line for line in lines if line.get("event") == event]
 
+    def policy(self, **values: str) -> None:
+        self.env.paths.config.write_text(json.dumps(values), encoding="utf-8")
+
+    def shared(self, name="shared", **kw) -> Item:
+        """A skill shared with a second repository."""
+        other = self.work / "other"
+        if not other.exists():
+            fake_repo(other, remote="https://example.test/acme/other.git")
+        return self.valid(name, repos=[self.repo.id, resolve_repo(str(other)).id], **kw)
+
+    def half_written_copy(self) -> Item:
+        """A shared skill edited here whose copy's SKILL.md was written into the folder before a
+        crash stopped the run from recording it; the original is returned."""
+        shared = self.shared()
+        self.run_sync()
+        self.edit_skill_md("shared", "1. Do shared.", "1. Do shared my way.")
+        real_put = materialized.Rows.put
+
+        def crashing_put(rows, row):
+            if row.item_id != shared.id:  # the copy's row, after its SKILL.md was rewritten
+                raise RuntimeError("crash")
+            return real_put(rows, row)
+
+        with mock.patch.object(materialized.Rows, "put", crashing_put), \
+                self.assertRaises(RuntimeError):
+            self.run_sync()
+        return shared
+
     def pause(self, paused: bool = True) -> None:
         """Pause or resume learning in the repository. `run_sync` still runs detection: as a
         run that read the state before a pause completed."""
@@ -288,6 +316,36 @@ class EditTest(ChangesCase):
         self.assertEqual(imported, [PREFIX + "x"])
         self.assertIn("Do x second.", self.get(item).body)
         self.assertIn("Do x second.", self.skill_md("x").read_text(encoding="utf-8"))
+
+    def test_an_edit_before_a_failed_rewrite_is_redone_keeps_the_store_change_it_took_in(self):
+        """An import, or a copy, took in a store-side change but the folder was not rewritten;
+        a further edit of another part must not revert that change."""
+        for shared in (False, True):
+            with self.subTest(shared=shared):
+                name = "xs" if shared else "xl"
+                self.shared(name) if shared else self.valid(name)
+                self.run_sync()
+                self.edit_skill_md(name, "1. Do %s." % name, "1. Do %s my way." % name)
+                [moved] = [i for i in items.in_scope(self.conn, self.repo.id, "skill")
+                           if i.name == name]
+                moved.body = moved.body.replace("Check %s." % name, "Check %s twice." % name)
+                items.put(self.conn, moved)
+                with self.failing("write", when=lambda n: n == "SKILL.md"):
+                    self.assertEqual(self.run_sync().imported, [PREFIX + name])
+                self.assertNotIn("twice", self.skill_md(name).read_text(encoding="utf-8"))
+                self.edit_skill_md(name, "my way.", "my way, again.")
+                # A folder apply failed to write is judged once settle has reported it.
+                imported = self.run_sync().imported + self.run_sync().imported
+                self.assertEqual(imported, [PREFIX + name])
+                [now] = [i for i in items.in_scope(self.conn, self.repo.id, "skill")
+                         if i.name == name]
+                for text in (now.body, self.skill_md(name).read_text(encoding="utf-8")):
+                    self.assertIn("Check %s twice." % name, text)
+                    self.assertIn("my way, again.", text)
+                self.run_sync()
+                bases = self.conn.execute("SELECT key FROM meta WHERE substr(key, 1, ?) = ?",
+                                          (len(edits._BASE), edits._BASE)).fetchall()
+                self.assertEqual(bases, [])  # none outlives the folder's rewrite
 
     def test_an_edit_after_a_failed_update_is_imported(self):
         item = self.valid("x", files={"a.md": "a", "b.md": "b"})
@@ -582,9 +640,6 @@ class SharedEditTest(ChangesCase):
                   if i.forked_from == item.id]
         return fork
 
-    def policy(self, **values: str) -> None:
-        self.env.paths.config.write_text(json.dumps(values), encoding="utf-8")
-
     def copies(self) -> List[Item]:
         return [i for i in items.live(self.conn) if i.forked_from]
 
@@ -762,6 +817,30 @@ class SharedEditTest(ChangesCase):
                 self.assertEqual(self.run_sync(repo=self.repo2).written, [])
 
 
+    def test_an_edit_of_a_copy_left_half_written_is_judged_as_an_edit_of_the_copy(self):
+        shared = self.half_written_copy()
+        self.policy(edits_confirm="propose")
+        notes = self.folder("shared") / "notes.md"
+        notes.write_text("later notes", encoding="utf-8")
+        for _ in range(2):
+            self.assertEqual(self.run_sync().written, [])
+        [copy] = [i for i in self.copies() if i.forked_from == shared.id]
+        [proposal] = db.proposals(self.conn)
+        self.assertEqual((proposal.item_id, proposal.files.get("notes.md")),
+                         (copy.id, "later notes"))
+        self.assertEqual(notes.read_text(encoding="utf-8"), "later notes")
+
+    def test_a_copy_left_half_written_then_widened_and_unconfirmed_is_not_confirmed(self):
+        shared = self.half_written_copy()
+        [copy] = [i for i in self.copies() if i.forked_from == shared.id]
+        copy.user_scope, copy.status = True, "unconfirmed"  # as a merge that widens it leaves it
+        items.put(self.conn, copy)
+        self.assertEqual(self.run_sync().imported, [])
+        after = self.get(copy)
+        self.assertEqual((after.status, after.confirmations), ("unconfirmed", copy.confirmations))
+        self.assertEqual([i for i in self.copies() if i.forked_from == copy.id], [])
+
+
 class PauseTest(ChangesCase):
     def test_a_pause_completed_after_the_run_decided_to_learn_holds_edits_until_resume(self):
         root2 = fake_repo(self.work / "other", remote="https://example.test/acme/other.git")
@@ -795,6 +874,52 @@ class PauseTest(ChangesCase):
         self.assertEqual(self.skill_md("x").read_text(encoding="utf-8"), text)
         self.pause(False)
         self.assertEqual(self.run_sync().written, [PREFIX + "x"])
+
+    def test_an_edit_of_a_copy_left_half_written_is_held_while_paused_and_imported_at_resume(self):
+        shared = self.half_written_copy()
+        self.pause()
+        text = self.edit_skill_md("shared", "my way.", "my way, paused.")
+        self.assertEqual(self.run_sync().written, [])
+        self.assertEqual(self.skill_md("shared").read_text(encoding="utf-8"), text)
+        self.pause(False)
+        self.assertEqual(self.run_sync().imported, [PREFIX + "shared"])
+        [copy] = [i for i in items.live(self.conn) if i.forked_from == shared.id]
+        for found in (copy.body, self.skill_md("shared").read_text(encoding="utf-8")):
+            self.assertIn("my way, paused.", found)
+
+
+    def test_an_edit_read_during_a_pause_and_put_back_before_resume_is_not_stored(self):
+        cases = (("shared-global", {"shared_edits": "global"}, "_import"),
+                 ("own-propose", {"edits_confirm": "propose"}, "_propose"))
+        for name, policy, publish in cases:
+            with self.subTest(publish=publish):
+                self.policy(**policy)
+                if publish == "_import":
+                    self.shared(name)  # stored there, the edit would reach the other repository
+                else:
+                    self.valid(name)
+                self.run_sync()
+                original = self.skill_md(name).read_bytes()
+                real_edit, real_publish = edits._Detector.edit, getattr(edits._Detector, publish)
+
+                def edit(detector, fdir, folder, *args, name=name, **kw):
+                    if folder == PREFIX + name:
+                        self.pause()
+                        self.edit_skill_md(name, "1. Do %s." % name, "1. A passing thought.")
+                    return real_edit(detector, fdir, folder, *args, **kw)
+
+                def put_back(detector, *args, name=name, original=original,
+                             real_publish=real_publish, **kw):
+                    self.skill_md(name).write_bytes(original)
+                    self.pause(False)
+                    return real_publish(detector, *args, **kw)
+
+                with mock.patch.object(edits._Detector, "edit", edit), \
+                        mock.patch.object(edits._Detector, publish, put_back):
+                    self.run_sync()
+                self.run_sync()
+                self.assertNotIn("passing thought", self.store_text())
+                self.assertEqual(self.skill_md(name).read_bytes(), original)
 
 
 class ProposeTest(ChangesCase):
@@ -860,6 +985,23 @@ class ProposeTest(ChangesCase):
         self.assertNotIn(UNCONFIRMED_LINE, text)
         self.assertEqual((self.run_sync().written, self.proposed()), ([], []))
 
+    def test_a_busy_store_after_a_committed_accept_leaves_its_files_pending(self):
+        item = self.edited()
+        other = self.edited("y", "1. Do y my way.")
+        [first] = [p for p in self.proposed() if p.item_id == item.id]
+        [second] = [p for p in self.proposed() if p.item_id == other.id]
+        busy = sqlite3.OperationalError("database is locked")
+        with mock.patch.object(items, "_do_piece", side_effect=busy):
+            accepted = self.accept(first)
+        self.assertEqual((accepted, getattr(accepted, "files_pending")), (item.id, True))
+        self.assertIn("my way", self.get(item).body)
+        self.assertEqual([p.id for p in self.proposed()], [second.id])
+        accepted = self.accept(second)  # the next id goes on
+        self.assertEqual((accepted, getattr(accepted, "files_pending")), (other.id, False))
+        self.run_sync()  # the queued store files are written
+        mirror = self.env.paths.skills / item.id / "SKILL.md"
+        self.assertIn("my way", mirror.read_text(encoding="utf-8"))
+
     def test_an_edit_after_accepting_is_proposed_against_the_accepted_version(self):
         item = self.edited()
         [proposal] = self.proposed()
@@ -898,6 +1040,240 @@ class ProposeTest(ChangesCase):
         self.assertEqual(written, [PREFIX + "x"])  # the stored version, written back once
         self.assertNotIn("my way", self.skill_md("x").read_text(encoding="utf-8"))
         self.assertEqual((self.get(item).version, self.proposed()), (item.version, []))
+
+    def accepted_while_judged(self, judged: str, **policy: str) -> str:
+        """A shared skill whose edit here is held as a proposal, edited again, and the run that
+        judges the newer edit under `policy` reaching `judged` (a `_Detector` method) just as
+        the person accepts the proposal as a copy. That run leaves the folder as it is and
+        reports nothing; the copy's id is returned."""
+        self.shared()
+        self.run_sync()
+        self.edit_skill_md("shared", "1. Do shared.", "1. Do shared my way.")
+        self.run_sync()
+        [first] = self.proposed()
+        self.edit_skill_md("shared", "my way.", "my way, twice.")
+        self.policy(**policy)
+        before = snapshot(self.skills)
+        real = getattr(edits._Detector, judged)
+        forks = []  # type: List[str]
+
+        def accept_first(detector, *args, **kw):
+            forks.append(self.accept(first))
+            return real(detector, *args, **kw)
+
+        with mock.patch.object(edits._Detector, judged, accept_first):
+            self.assertEqual(self.run_sync().conflicts, [])
+        self.assertEqual(snapshot(self.skills), before)
+        self.assertEqual(self.run_sync().conflicts, [])
+        return forks[0]
+
+    def test_a_copy_accepted_during_the_sync_that_judges_a_newer_edit_leaves_the_folder(self):
+        fork = self.accepted_while_judged("_propose")
+        [second] = self.proposed()
+        self.assertEqual((second.item_id, "twice" in second.body), (fork, True))
+
+    def test_a_copy_accepted_during_the_sync_that_copies_a_newer_edit_leaves_the_folder(self):
+        fork = self.accepted_while_judged("_fork", edits_confirm="yes")
+        landed = items.get(self.conn, fork)
+        assert landed is not None
+        self.assertIn("twice", landed.body)
+        self.assertIn("twice", self.skill_md("shared").read_text(encoding="utf-8"))
+
+    def proposed_again(self, item: Item, setting: str) -> str:
+        """The folder of `item`, whose last proposal was decided and which was edited again
+        since, held as a proposal by a sync, then judged by another sync under `setting`: the
+        body that lands (the proposal, whose id stays, or the store's)."""
+        self.run_sync()
+        [second] = [p for p in self.proposed() if p.item_id == item.id]
+        self.policy(edits_confirm=setting)
+        self.run_sync()
+        if setting != "propose":
+            return self.get(item).body
+        [again] = [p for p in self.proposed() if p.item_id == item.id]
+        self.assertEqual(again.id, second.id)
+        return again.body
+
+    def test_an_edit_after_accepting_keeps_the_store_change_the_proposal_took_in(self):
+        for setting in ("propose", "yes"):
+            with self.subTest(edits_confirm=setting):
+                self.policy()
+                name = "x-" + setting
+                item = self.edited(name, "1. Do %s my way." % name)
+                moved = self.get(item)
+                moved.body = moved.body.replace("Check %s." % name, "Check %s twice." % name)
+                items.put(self.conn, moved)  # the store's own change, which the proposal takes in
+                self.run_sync()
+                [first] = [p for p in self.proposed() if p.item_id == item.id]
+                self.accept(first)
+                self.edit_skill_md(name, "my way.", "my way, again.")
+                body = self.proposed_again(item, setting)
+                self.assertEqual([t in body for t in ("Check %s twice." % name, "my way, again")],
+                                 [True, True])
+
+    def test_an_unrelated_edit_after_rejecting_does_not_bring_the_rejected_text_back(self):
+        for setting in ("propose", "yes"):
+            with self.subTest(edits_confirm=setting):
+                self.policy()
+                name = "x-" + setting
+                item = self.edited(name, "1. Do %s my way." % name)
+                [first] = [p for p in self.proposed() if p.item_id == item.id]
+                review.reject(self.conn, self.env.paths, first.id)
+                self.edit_skill_md(name, "Check %s." % name, "Check %s by hand." % name)
+                body = self.proposed_again(item, setting)
+                self.assertEqual(("my way" in body, "by hand" in body), (False, True))
+
+    def test_an_edit_after_rejecting_a_confirmation_does_not_confirm(self):
+        self.valid("x", status="unconfirmed")
+        self.run_sync()
+        self.edit_skill_md("x", UNCONFIRMED_LINE + "\n", "")
+        self.run_sync()
+        [first] = self.proposed()
+        review.reject(self.conn, self.env.paths, first.id)
+        self.edit_skill_md("x", "Check x.", "Check x by hand.")
+        self.run_sync()
+        [second] = self.proposed()
+        self.assertEqual((second.confirms, "by hand" in second.body), (False, True))
+
+    def test_a_rejected_edit_leaves_no_text_in_the_database_once_written_back(self):
+        self.edited()
+        [proposal] = self.proposed()
+        review.reject(self.conn, self.env.paths, proposal.id)
+        # Edited again before the write-back: a second proposal, also rejected.
+        self.edit_skill_md("x", "Check x.", "Check x by hand.")
+        for _ in range(2):
+            self.run_sync()
+        [second] = self.proposed()
+        review.reject(self.conn, self.env.paths, second.id)
+        for _ in range(2):
+            self.run_sync()
+        dump = "\n".join(self.conn.iterdump())
+        self.assertEqual(("my way" in dump, "by hand" in dump), (False, False))
+
+    def refused_again(self, item: Item, setting: str, old: str, new: str) -> None:
+        """Under `setting`, the folder of `item`, whose last proposal was decided, edited again
+        in a part where the store holds other text than the folder showed: nothing is proposed
+        or imported, and the folder is left as written."""
+        before = self.get(item)
+        self.policy(edits_confirm=setting)
+        text = self.edit_skill_md(item.name, old, new)
+        self.run_sync()
+        after = self.get(item)
+        self.assertEqual(([p for p in self.proposed() if p.item_id == item.id],
+                          (after.version, after.description, after.body),
+                          self.skill_md(item.name).read_text(encoding="utf-8")),
+                         ([], (before.version, before.description, before.body), text))
+
+    def test_a_part_the_store_changed_edited_again_after_accepting_is_refused(self):
+        for setting in ("propose", "yes"):
+            with self.subTest(edits_confirm=setting):
+                self.policy()
+                name = "x-" + setting
+                item = self.valid(name, status="unconfirmed")
+                self.run_sync()
+                self.edit_skill_md(name, "1. Do %s." % name, "1. Do %s my way." % name)
+                moved = self.get(item)
+                moved.body = moved.body.replace("Check %s." % name, "Check %s twice." % name)
+                items.put(self.conn, moved)  # the store's own change, which the proposal takes in
+                self.run_sync()
+                [first] = [p for p in self.proposed() if p.item_id == item.id]
+                self.accept(first)
+                # The folder still shows Verification as it was before the store changed it.
+                self.refused_again(item, setting, "Check %s." % name, "Check %s by hand." % name)
+                self.assertIn("Check %s twice." % name, self.get(item).body)
+
+    def test_a_part_edited_again_after_rejecting_it_is_refused(self):
+        for setting in ("propose", "yes"):
+            for part in ("description", "body"):
+                with self.subTest(edits_confirm=setting, part=part):
+                    self.policy()
+                    name = "x-%s-%s" % (setting, part)
+                    item = self.valid(name, status="unconfirmed")
+                    self.run_sync()
+                    old = item.description if part == "description" else "1. Do %s." % name
+                    self.edit_skill_md(name, old, old + " Rejected words.")
+                    self.run_sync()
+                    [first] = [p for p in self.proposed() if p.item_id == item.id]
+                    review.reject(self.conn, self.env.paths, first.id)
+                    self.refused_again(item, setting, "Rejected words.", "Rejected words. More.")
+
+    def edited_in_both_folders(self, prefix: str) -> None:
+        """A pending proposal carried over by a change of the prefix to `prefix`, and the
+        folder now desired edited as well: over several syncs the carried folder keeps the
+        proposal and its id and the new folder is left as written; once the proposal is
+        accepted, the old folder goes and the new folder's edit is proposed."""
+        self.edited()
+        [proposal] = self.proposed()
+        self.policy(prefix=prefix)
+        self.run_sync()
+        new = self.skills / (prefix + "x") / "SKILL.md"
+        text = new.read_text(encoding="utf-8").replace("Check x.", "Check x in the new folder.")
+        new.write_text(text, encoding="utf-8")
+        for _ in range(3):
+            self.assertEqual(self.run_sync().conflicts, [])
+            self.assertEqual([(p.id, p.folder) for p in self.proposed()],
+                             [(proposal.id, PREFIX + "x")])
+        self.assertEqual(new.read_text(encoding="utf-8"), text)
+        self.accept(proposal)
+        self.assertEqual(self.run_sync().conflicts, [])
+        [second] = self.proposed()
+        self.assertEqual((second.folder, "my way" in second.body, "new folder" in second.body),
+                         (prefix + "x", True, True))
+        self.assertFalse(self.folder("x").exists())
+
+    def test_an_edit_in_a_folder_judged_before_the_carried_one_waits_for_its_proposal(self):
+        self.edited_in_both_folders("a-")
+
+    def test_an_edit_in_a_folder_judged_after_the_carried_one_waits_for_its_proposal(self):
+        self.edited_in_both_folders("z-")
+
+    def confirmation_held(self) -> Item:
+        """An unconfirmed shared skill whose "not yet confirmed" line was removed here."""
+        shared = self.shared(status="unconfirmed")
+        self.run_sync()
+        self.edit_skill_md("shared", UNCONFIRMED_LINE + "\n", "")
+        return shared
+
+    def test_a_confirmation_made_while_the_run_judges_it_is_not_proposed(self):
+        shared = self.confirmation_held()
+        real = edits._Detector._propose
+
+        def confirm_first(detector, *args, **kw):
+            review.confirm(self.conn, [shared.id])
+            return real(detector, *args, **kw)
+
+        with mock.patch.object(edits._Detector, "_propose", confirm_first):
+            self.run_sync()
+        self.assertEqual(self.proposed(), [])
+        self.run_sync()
+        self.assertEqual((self.proposed(), [i for i in items.live(self.conn) if i.forked_from]),
+                         ([], []))
+
+    def test_accepting_a_confirmation_of_a_skill_confirmed_since_copies_nothing(self):
+        shared = self.confirmation_held()
+        self.run_sync()
+        [proposal] = self.proposed()
+        review.confirm(self.conn, [shared.id])
+        confirmed = self.get(shared)
+        self.assertEqual(self.accept(proposal), shared.id)
+        after = self.get(shared)
+        self.assertEqual((after.status, after.confirmations),
+                         ("confirmed", confirmed.confirmations))
+        self.assertEqual(([i for i in items.live(self.conn) if i.forked_from],
+                          self.tombstoned_here(), self.proposed()), ([], [], []))
+        self.assertEqual(self.run_sync().conflicts, [])
+
+    def test_a_prefix_change_carries_a_pending_proposal_and_its_folder(self):
+        self.edited()
+        [proposal] = self.proposed()
+        self.policy(prefix="my-")
+        for _ in range(2):
+            self.assertEqual(self.run_sync().conflicts, [])
+            self.assertEqual([p.id for p in self.proposed()], [proposal.id])
+        self.assertIn("my way", self.skill_md("x").read_text(encoding="utf-8"))
+        self.accept(proposal)
+        self.run_sync()
+        self.assertFalse(self.folder("x").exists())
+        self.assertIn("my way", (self.skills / "my-x" / "SKILL.md").read_text(encoding="utf-8"))
 
     def test_a_pause_completed_after_the_run_decided_to_learn_keeps_the_proposal_held(self):
         self.edited()

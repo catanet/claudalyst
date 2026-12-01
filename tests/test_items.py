@@ -841,17 +841,22 @@ class FileWorkTest(unittest.TestCase):
         self.assertNotIn(UNCONFIRMED_LINE, md.read_text(encoding="utf-8"))
         self.assertEqual(self.work(), [])
 
-    @unittest.skipIf(getattr(os, "geteuid", lambda: 1)() == 0, "root reads any folder")
     def test_an_unreadable_folder_in_the_store_copy_keeps_the_work(self):
         skill = self.published()
         extra = self.env.paths.skills / skill.id / "extra"
         extra.mkdir()
         (extra / "partial").write_text("half", encoding="utf-8")
-        extra.chmod(0)
-        self.addCleanup(extra.chmod, 0o700)
+        real = os.scandir
+
+        def refuse(path=".", *args, **kwargs):
+            if os.path.basename(str(path)) == "extra":
+                raise PermissionError(13, "Permission denied", str(path))
+            return real(path, *args, **kwargs)
+
         items.queue_files(self.conn, skill)
-        with self.assertRaises(OSError):
-            items.do_files(self.conn, self.env.paths)
+        with mock.patch.object(items.os, "scandir", refuse):
+            with self.assertRaises(OSError):
+                items.do_files(self.conn, self.env.paths)
         self.assertEqual(self.work(), [(skill.id, "mirror")])
 
     def test_file_work_is_never_done_inside_an_open_transaction(self):

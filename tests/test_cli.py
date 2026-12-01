@@ -408,7 +408,9 @@ class RemoveRestoreTest(CliCase):
         answer = {"merges": [{"keep": keep.id, "absorb": [i.id for i in absorbed], "old": None,
                               "new": None, "about": "repo"}]}
         job = Job(id="m", kind="merge", account="default", cwd="", repo_id="", env_tag="",
-                  payload={"key": "group:x", "ids": [keep.id] + [i.id for i in absorbed]})
+                  payload={"key": "group:x", "ids": [keep.id] + [i.id for i in absorbed],
+                           "revisions": {i.id: self.stored(i.id).revision
+                                         for i in [keep] + absorbed}})
         upkeep.process_merge(job, Deps(paths=self.env.paths, conn=self.conn, cfg=Config(),
                                        runner=ScriptedRunner([answer]), clock=lambda: 1.0,
                                        home=str(self.env.home)))

@@ -202,6 +202,7 @@ class _Collected:
         self.deps = set()  # type: Set[str]
         # Each fingerprinted file's path, to the sha256 digest of its bytes.
         self.hashed = {}  # type: Dict[str, bytes]
+        self.absent = set()  # type: Set[str]  # files seen missing, which must stay missing
         self.entries_left = MAX_LIST_ENTRIES
         self.partial = False
         self.toml_cache = {}  # type: Dict[str, Dict[str, Dict[str, str]]]
@@ -226,9 +227,15 @@ class _Collected:
             self.deps.add(str(name))
 
     def peek(self, rel: str) -> Optional[bytes]:
-        """A file's bytes; None if unreadable. One too big or failing marks the scan partial."""
+        """A file's bytes; None if unreadable. One too big or failing marks the scan partial,
+        and so does one read after it was seen missing: what was parsed before it appeared
+        left out what it holds."""
         data, outcome = _fetch(self.root, rel)
         if outcome in (TOO_BIG, FAILED):
+            self.partial = True
+        if data is None:
+            self.absent.add(rel)
+        elif rel in self.absent:
             self.partial = True
         return data
 
@@ -587,6 +594,55 @@ def _solc_tag(out: _Collected, major: str, minor: str) -> None:
 
 
 _REGEX_AFTER = frozenset("=(,:;[!&|?{+-*%<>~^\n")
+# A word that ends in a word character but still expects an expression, so a `/` after it
+# opens a regex. `yield` and `await` act as operators in generator and async bodies, which is
+# far likelier than a variable of that name being divided. `of` counts only in a `for (...)`
+# header (see `_FOR_OF`): elsewhere it is a plain name, and `of / 2 // it's` read as a regex
+# would swallow the setting after it. A word after a member access (`.`, `?.` or `.#`, with
+# whitespace or comments between) is a property name, not a keyword.
+_EXPRESSION_KEYWORDS = frozenset((
+    "return", "typeof", "instanceof", "in", "new", "delete", "void", "throw", "case", "do",
+    "else", "yield", "await"))
+_WORD_END = re.compile(r"(?<![\w$])([A-Za-z_$][\w$]*)\Z")
+_FOR_OF = re.compile(r"(?<![\w$#])for\s*(?:await\s*)?\(\s*(?:(?:const|let|var)\s+)?[\w$.\[\]{}:,\s]*\Z")
+
+
+def _after_member(text: str, start: int) -> bool:
+    """True when the word that starts at `start` follows a member access: a `.` (which also
+    ends `?.`), an optional `#` for a private name, and whitespace, newlines, `/* */`
+    comments or a `//` comment that ends the line before."""
+    pos = start - 1
+    if pos >= 0 and text[pos] == "#":
+        pos -= 1
+    while pos >= 0:
+        char = text[pos]
+        if char == "\n":
+            line_start = text.rfind("\n", 0, pos) + 1
+            comment = text.find("//", line_start, pos)
+            pos = (comment if comment >= 0 else pos) - 1
+        elif char.isspace():
+            pos -= 1
+        elif text.startswith("*/", pos - 1):
+            opener = text.rfind("/*", 0, pos - 1)
+            if opener < 0:
+                return False
+            pos = opener - 1
+        else:
+            return char == "."
+    return False
+
+
+def _keyword_before(text: str, back: int) -> bool:
+    """True when the word that ends at `back` is a keyword that expects an expression: not a
+    property name (see `_after_member`) and not a plain name."""
+    word = _WORD_END.search(text, max(back - 10, 0), back + 1)
+    if word is None or _after_member(text, word.start(1)):
+        return False
+    name = word.group(1)
+    if name == "of":
+        header = _FOR_OF.search(text, max(word.start(1) - 120, 0), word.start(1))
+        return header is not None and not _after_member(text, header.start())
+    return name in _EXPRESSION_KEYWORDS
 
 
 def _regex_end(text: str, index: int) -> int:
@@ -597,7 +653,10 @@ def _regex_end(text: str, index: int) -> int:
     while back >= 0 and text[back] in " \t":
         back -= 1
     if back >= 0 and text[back] not in _REGEX_AFTER:
-        return -1
+        if not _keyword_before(text, back):
+            return -1
+    if back >= 1 and text[back] in "+-" and text[back - 1] == text[back]:
+        return -1  # a postfix `++` or `--` ends an operand, so the `/` divides
     size, pos, in_class = len(text), index + 1, False
     while pos < size and text[pos] != "\n":
         char = text[pos]
@@ -949,14 +1008,15 @@ def scan(root: Path) -> Profile:
 
 def _readme_read(root: Path, limit: int = MAX_README_BYTES) -> Tuple[Optional[bytes], bool]:
     """(the first README file among the first MAX_LIST_ENTRIES entries of the root, whether
-    the folder or a README in it could not be read)."""
+    the folder, a README in it or the rest of a longer listing could not be read)."""
     try:
         real_root = Path(root).resolve()
         with Dir.root(str(real_root)) as folder, closing(folder.names()) as listing:
-            names = sorted(itertools.islice(listing, MAX_LIST_ENTRIES))
+            names = list(itertools.islice(listing, MAX_LIST_ENTRIES + 1))
     except (OSError, RuntimeError):
         return None, True
-    failed = False
+    failed = len(names) > MAX_LIST_ENTRIES
+    names = sorted(names[:MAX_LIST_ENTRIES])
     for name in names:
         if name.lower().split(".")[0] == "readme":
             data, outcome = _fetch(real_root, name, cap=limit, strict=False)

@@ -11,6 +11,14 @@ One row per repository, checkout, folder and state:
 - `done`: what was last written and is complete: the item id, version, and a map of relative
   file name to content hash. Edit and delete detection runs after `sync.settle` and reads only
   `done` rows (`done_rows`); a user's edit it imports is listed as read, so apply rewrites it.
+  `dirs` lists the folders inside the skill folder that this code made, the only ones it may
+  remove; a folder that was there before a file was written into it stays the user's. NULL
+  (None) means the row does not record them (a row an older store wrote): then every folder
+  a listed file lies in counts as made. `ident` is the skill folder's own identity (`st_dev`,
+  `st_ino`, as `[dev, ino]`) when this code wrote or last verified it; NULL when not recorded.
+  A row written without either (`dirs` or `ident` None) keeps what the folder's row already
+  records (`Rows.put`): a writer that does not know them (an edit taking a folder over for a
+  copy) never widens what counts as made, or forgets the folder's identity.
 - `pending`: the intent committed before a skill's files are written, with the names of the
   scratch folders and temporary files the write will create (`scratch`, relative to the
   skills folder). It is promoted to `done` or discarded by the next run.
@@ -43,6 +51,8 @@ class Row(NamedTuple):
     files: Dict[str, str]
     state: str
     scratch: Tuple[str, ...] = ()
+    dirs: Optional[Tuple[str, ...]] = None  # the folders made inside it; None: not recorded
+    ident: Optional[Tuple[int, int]] = None  # the folder's (st_dev, st_ino); None: not recorded
 
 
 def _files(raw: object) -> Dict[str, str]:
@@ -66,9 +76,33 @@ def _scratch(raw: object) -> Tuple[str, ...]:
     return tuple(x for x in listed if isinstance(x, str))
 
 
+def _dirs(raw: object) -> Optional[Tuple[str, ...]]:
+    try:
+        listed = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        listed = None
+    if not isinstance(listed, list):
+        return None
+    return tuple(sorted(x for x in listed if isinstance(x, str) and safe_relative_path(x)))
+
+
+def _ident(raw: object) -> Optional[Tuple[int, int]]:
+    try:
+        listed = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        listed = None
+    if not isinstance(listed, list) or len(listed) != 2 or not all(
+            isinstance(x, int) and not isinstance(x, bool) for x in listed):
+        return None
+    return listed[0], listed[1]
+
+
 def _row(r: sqlite3.Row) -> Row:
     return Row(r["item_id"], r["folder"], r["hash"], r["version"], _files(r["files"]),
-               r["state"], _scratch(r["scratch"]))
+               r["state"], _scratch(r["scratch"]), _dirs(r["dirs"]), _ident(r["ident"]))
+
+
+_COLUMNS = "item_id, folder, state, hash, version, files, scratch, dirs, ident"
 
 
 def checkout_root(root: str) -> str:
@@ -96,8 +130,8 @@ def root_from_value(value: object) -> Optional[str]:
 def done_rows(conn: sqlite3.Connection, repo_id: str, root: str) -> Dict[str, Row]:
     """folder -> the `done` row of the repository's checkout at `root`."""
     return {r["folder"]: _row(r) for r in conn.execute(
-        "SELECT item_id, folder, state, hash, version, files, scratch FROM materialized "
-        "WHERE repo_id = ? AND checkout = ? AND state = 'done'", (repo_id, checkout_id(root)))}
+        "SELECT %s FROM materialized WHERE repo_id = ? AND checkout = ? AND state = 'done'"
+        % _COLUMNS, (repo_id, checkout_id(root)))}
 
 
 def has_rows(conn: sqlite3.Connection, repo_id: str, root: str) -> bool:
@@ -126,9 +160,8 @@ class Rows:
         self.root = checkout_root(root)
         self.checkout = checkout_id(root)
         self.by_state = {s: {} for s in STATES}  # type: Dict[str, Dict[str, Row]]
-        for r in conn.execute("SELECT item_id, folder, state, hash, version, files, scratch "
-                              "FROM materialized WHERE repo_id = ? AND checkout = ?",
-                              (repo_id, self.checkout)):
+        for r in conn.execute("SELECT %s FROM materialized WHERE repo_id = ? AND checkout = ?"
+                              % _COLUMNS, (repo_id, self.checkout)):
             if r["state"] in self.by_state:
                 self.by_state[r["state"]][r["folder"]] = _row(r)
 
@@ -139,9 +172,8 @@ class Rows:
         """The folder's row as stored now, which another process may have changed since these
         rows were read; the rows held here take it too."""
         r = self.conn.execute(
-            "SELECT item_id, folder, state, hash, version, files, scratch FROM materialized "
-            "WHERE repo_id = ? AND checkout = ? AND folder = ? AND state = ?",
-            (self.repo_id, self.checkout, folder, state)).fetchone()
+            "SELECT %s FROM materialized WHERE repo_id = ? AND checkout = ? AND folder = ? "
+            "AND state = ?" % _COLUMNS, (self.repo_id, self.checkout, folder, state)).fetchone()
         if r is None:
             self.by_state[state].pop(folder, None)
             return None
@@ -149,14 +181,27 @@ class Rows:
         self.by_state[state][folder] = row
         return row
 
-    def _insert(self, row: Row) -> None:
+    def _insert(self, row: Row) -> Row:
+        """Store the row and return it as stored: one without `dirs` or `ident` takes them
+        from the row it replaces."""
+        if row.dirs is None or row.ident is None:
+            r = self.conn.execute(
+                "SELECT dirs, ident FROM materialized WHERE repo_id = ? AND checkout = ? "
+                "AND folder = ? AND state = ?",
+                (self.repo_id, self.checkout, row.folder, row.state)).fetchone()
+            if r is not None:
+                row = row._replace(dirs=_dirs(r["dirs"]) if row.dirs is None else row.dirs,
+                                   ident=_ident(r["ident"]) if row.ident is None else row.ident)
         self.conn.execute(
             "INSERT OR REPLACE INTO materialized "
             "(repo_id, checkout, checkout_root, folder, state, item_id, hash, version, files, "
-            "scratch) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "scratch, dirs, ident) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (self.repo_id, self.checkout, root_value(self.root), row.folder, row.state, row.item_id,
              row.hash, row.version, json.dumps(row.files, sort_keys=True),
-             json.dumps(list(row.scratch))))
+             json.dumps(list(row.scratch)),
+             None if row.dirs is None else json.dumps(sorted(row.dirs)),
+             None if row.ident is None else json.dumps(list(row.ident))))
+        return row
 
     def _delete(self, folder: str, states: Tuple[str, ...]) -> None:
         for state in states:
@@ -167,7 +212,7 @@ class Rows:
 
     def put(self, row: Row) -> None:
         with db.transaction(self.conn):
-            self._insert(row)
+            row = self._insert(row)
         self.by_state[row.state][row.folder] = row
 
     def drop(self, folder: str, *states: str,
@@ -184,13 +229,13 @@ class Rows:
         done = row._replace(state=DONE, scratch=())
         with db.transaction(self.conn):
             self._delete(row.folder, (PENDING, REMOVING))
-            self._insert(done)
+            done = self._insert(done)
         self.by_state[DONE][row.folder] = done
 
     def start_removal(self, row: Row) -> Row:
         moving = row._replace(state=REMOVING, scratch=())
         with db.transaction(self.conn):
             self._delete(row.folder, (DONE, PENDING))
-            self._insert(moving)
+            moving = self._insert(moving)
         self.by_state[REMOVING][row.folder] = moving
         return moving

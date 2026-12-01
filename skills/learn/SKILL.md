@@ -7,7 +7,7 @@ description: Use when the person wants to review, confirm, remove, restore or co
 
 ## When to use
 
-The person asks what was learned, wants to change it, save the current work as a skill, choose settings, or check status.
+The person asks what was learned, wants to change it, save the current work as a skill, choose settings or check status.
 
 ## Steps
 
@@ -18,8 +18,8 @@ Run every command as `sh "<base directory>/../../hooks/launch.sh" <command>`. `<
 - `remove ID...` or `forget ID...`: removes and remembers items. `--repo R` limits it to one repository.
 - `restore ID...`: brings a removed item back.
 - `proposal ID` shows a proposed edit; `accept ID...` or `reject ID...` keeps or drops it; `reject` restores the stored version.
-- `edit ID` then `save ID --file PATH`: applies a correction the person states. `edit` prints the fields as JSON. Change only what the correction touches, keep `revision`, write the JSON to a temporary file outside the repository, and run `save`.
-- `capture [--session ID] [--hint "TEXT"]`: queues the current session's recent part, with a note. Always pass `--session ${CLAUDE_SESSION_ID}`. If it does not show as an id, stop and tell the person.
+- `edit ID` then `save ID --file PATH`: applies a correction the person states. `edit` prints the fields as JSON. Change only what the correction touches, keep `revision`, write the JSON to a temporary file outside the repository, then `save`.
+- `capture [--session ID] [--hint "TEXT"]`: queues the current session's recent part. Always pass `--session ${CLAUDE_SESSION_ID}`. If it does not show as an id, stop and tell the person.
 - `status`: prints counts, runs, failures.
 - `pause` and `resume`: stop or restart learning for the current folder.
 - `backfill [--days N] [--session ID]`: queues older sessions of this repository. In a session, pass `--session ${CLAUDE_SESSION_ID}` so the account is known.
@@ -35,12 +35,12 @@ Use ids as printed.
 
 - A line `claudalyst: <code>` means the command was refused. Tell the person the code; stop, unless noted.
 - `session-unknown` means the session is not recorded for this repository under this shell's account, as when `CLAUDE_CONFIG_DIR` is unset but Claude Code keeps its folder elsewhere. The hook captures it anyway.
-- `save` refused as `conflict` or `stale` is recoverable: the item changed after `edit`: run `edit` again and redo the correction.
-- Never edit learned folders by hand; use `edit`.
+- `save` refused as `conflict` or `stale` is recoverable: the item changed after `edit`: rerun `edit` and redo the correction.
+- Never hand-edit learned folders; use `edit`.
 - Never run `purge` or any removal unless the person explicitly asks.
 - Confirm only what the person agreed to.
 
 ## Verification
 
-- Exit code 0 means done.
-- Run `review`, `status` or `config` to see the result.
+- Exit code 0 means the command succeeded. `capture` and `backfill` only queue sessions; learning finishes later, so an immediate `review` may not show it.
+- Run `review`, `status` or `config` for the result.

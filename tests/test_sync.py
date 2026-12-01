@@ -8,7 +8,7 @@ import sys
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from unittest import mock
 
 from claudalyst import db, deliver, items, materialized, safedir, sync
@@ -459,6 +459,20 @@ class OwnershipTest(SyncCase):
         self.assertEqual(report.kinds(PREFIX + "x"), [sync.FOREIGN_ID])
         self.assertNotIn(item.id, self.row_ids())
 
+    def test_a_folder_that_is_not_the_one_written_is_never_recorded_as_kept(self):
+        item = self.skill("x")
+        self.run_sync()
+        written = self.folder("x")
+        written.rename(self.skills / "aside")
+        written.mkdir()  # another folder at its path, carrying someone else's id
+        (written / "SKILL.md").write_text(
+            render_skill_md("x", "d", "b", "skill-someone-else", 1, False), encoding="utf-8")
+        db.meta_set(self.conn, sync.PURGE_STARTED, "1")  # a purge that has not finished
+        report = self.run_sync()
+        self.assertEqual(report.kinds(PREFIX + "x"), [sync.FOREIGN_ID])
+        self.assertEqual(sync.purge_kept(self.conn), [])
+        self.assertIn(item.id, self.row_ids())  # so the purge names its checkout as skipped
+
     def forget_notes(self):
         """Make the row stop listing notes.md, as if this code had not written it."""
         [row] = self.rows()
@@ -466,6 +480,30 @@ class OwnershipTest(SyncCase):
         del recorded["notes.md"]
         self.conn.execute("UPDATE materialized SET files = ?", (json.dumps(recorded),))
         self.conn.commit()
+
+    def test_a_folder_that_was_there_before_a_file_went_into_it_stays_the_users(self):
+        for change in ("a file there", "file dropped", "skill removed"):
+            with self.subTest(change=change):
+                name = change.split()[0]
+                item = self.skill(name, files={"other.md": "o"})
+                self.run_sync()
+                mine = self.folder(name) / "notes"
+                mine.mkdir()  # the user's own, before the skill puts a file in it
+                item.files = {"other.md": "o", "notes/guide.md": "g"}
+                items.put(self.conn, item)
+                self.assertEqual(self.run_sync().kinds(PREFIX + name), [])
+                item = items.get(self.conn, item.id)
+                assert item is not None
+                if change == "skill removed":
+                    self.archive(item)
+                else:
+                    item.files = ({"other.md": "o", "notes": "n"} if change == "a file there"
+                                  else {"other.md": "o"})
+                    items.put(self.conn, item)
+                report = self.run_sync()
+                self.assertTrue(mine.is_dir())
+                if change == "a file there":
+                    self.assertEqual(report.kinds(PREFIX + name), [sync.FOREIGN_FILE])
 
     def test_unrecorded_file_with_a_matching_name_survives_removal(self):
         item = self.skill("x")
@@ -1581,9 +1619,9 @@ class ExcludeTest(SyncCase):
 
 
 class RemoveAllTest(SyncCase):
-    def remove_all(self):
+    def remove_all(self, kept=None):
         return sync.remove_all_learned(self.conn, self.env.paths, self.repo, self.home,
-                                       self.user_skills)
+                                       self.user_skills, kept)
 
     def test_every_row_owned_folder_goes_and_nothing_else(self):
         a = self.skill("a")
@@ -1650,24 +1688,94 @@ class RemoveAllTest(SyncCase):
         self.assertFalse(self.folder("x").exists())
         self.assertEqual(self.all_rows(), [])
 
+    def test_a_recorded_folder_that_is_not_the_one_written_is_left_with_its_rows(self):
+        self.skill("x")
+        self.run_sync()
+        written, aside = self.folder("x"), self.skills / "aside"
+        written.rename(aside)
+        written.mkdir()  # empty, at its path: another folder (a reused checkout path)
+        recorded = []  # type: list
+        report = self.remove_all(lambda *kept: recorded.append(kept))
+        self.assertEqual((report.removed, report.kinds(PREFIX + "x")), ([], [sync.NO_ID]))
+        self.assertTrue(written.is_dir())
+        self.assertEqual(recorded, [])  # never named as a folder the purge kept
+        self.assertTrue(self.rows())  # the record of the folder, which is elsewhere now
+        written.rmdir()
+        aside.rename(written)  # back: it is the folder written again
+        self.assertEqual(self.remove_all().removed, [PREFIX + "x"])
+        self.assertEqual(self.all_rows(), [])
+
+    def test_a_row_written_without_its_folder_record_keeps_the_one_stored(self):
+        self.skill("x", files={"notes/a.md": "a"})
+        self.run_sync()
+        rows = materialized.Rows(self.conn, self.repo.id, self.repo.root)
+        before = rows.get(materialized.DONE, PREFIX + "x")
+        assert before is not None and before.ident is not None
+        # A writer that does not know them, as an edit taking the folder over for a copy.
+        rows.put(materialized.Row("s-000000000002", before.folder, before.hash, 2,
+                                  before.files, materialized.DONE))
+        [after] = materialized.done_rows(self.conn, self.repo.id, self.repo.root).values()
+        self.assertEqual((after.item_id, after.dirs, after.ident),
+                         ("s-000000000002", before.dirs, before.ident))
+
     def test_a_kept_folder_is_recorded_in_the_transaction_that_drops_its_row(self):
         self.skill("x")
         self.run_sync()
         (self.folder("x") / "mine.md").write_text("mine", encoding="utf-8")
+        skills = sync.skills_dir_for(self.repo, self.home, self.user_skills)
+        assert skills is not None
+        real = materialized.Rows._delete
+        for fails in ("record", "drop"):
+            with self.subTest(fails=fails):
+                def kept(record: sync.KeptFolder) -> None:
+                    if fails == "record":
+                        raise sqlite3.OperationalError("disk I/O error")
+                    sync.record_purge_kept(self.conn, record)
 
-        def failing(name: str) -> None:
-            raise sqlite3.OperationalError("disk I/O error")
+                def delete(rows: Any, folder: str, states: Any) -> None:
+                    if fails == "drop" and set(states) == set(materialized.STATES):
+                        raise sqlite3.OperationalError("disk I/O error")  # the row drop
+                    real(rows, folder, states)
 
-        with self.assertRaises(sqlite3.Error):
-            sync.remove_all_learned(self.conn, self.env.paths, self.repo, self.home,
-                                    self.user_skills, failing)
-        self.assertTrue(self.all_rows())  # the record failed, so the row stays
-        named = []  # type: list
+                with mock.patch.object(materialized.Rows, "_delete", delete):
+                    with self.assertRaises(sqlite3.Error):
+                        sync.remove_all_learned(self.conn, self.env.paths, self.repo, self.home,
+                                                self.user_skills, kept)
+                self.assertTrue(self.all_rows())  # the row stays
+                self.assertEqual(sync.purge_kept(self.conn), [])  # and no record outlives it
+        named = []  # type: List[sync.KeptFolder]
         report = sync.remove_all_learned(self.conn, self.env.paths, self.repo, self.home,
                                          self.user_skills, named.append)
-        self.assertEqual((report.kinds(PREFIX + "x"), named),
-                         ([sync.USER_FILES_KEPT], [PREFIX + "x"]))
+        folder, holder = os.lstat(str(self.folder("x"))), os.lstat(str(skills))
+        self.assertEqual((report.kinds(PREFIX + "x"), named), ([sync.USER_FILES_KEPT], [
+            sync.KeptFolder(skills / (PREFIX + "x"), (folder.st_dev, folder.st_ino),
+                            (holder.st_dev, holder.st_ino))]))
         self.assertEqual(self.all_rows(), [])
+
+    def test_a_folder_that_stays_is_recorded_whichever_lookup_of_its_skills_folder_fails(self):
+        # `skills_dir_for` answers None on an error; whichever call of a run meets one, the
+        # row of a folder that stays is never dropped without its record.
+        db.meta_set(self.conn, sync.PURGE_STARTED, "1")  # a purge that has not finished
+        real = sync.skills_dir_for
+        for failing in (1, 2):
+            with self.subTest(failing=failing):
+                name = "x%d" % failing
+                item = self.skill(name)
+                self.run_sync()
+                (self.folder(name) / "mine.md").write_text("mine", encoding="utf-8")
+                self.archive(item)
+                calls = []  # type: List[int]
+
+                def lookup(*args: Any, failing: int = failing) -> Optional[Path]:
+                    calls.append(1)
+                    return None if len(calls) == failing else real(*args)
+
+                with mock.patch.object(sync, "skills_dir_for", lookup):
+                    self.run_sync()
+                self.assertTrue(self.folder(name).is_dir())
+                self.assertTrue([r for r in self.all_rows() if r[2] == PREFIX + name]
+                                or self.folder(name) in [k.folder for k in
+                                                         sync.purge_kept(self.conn)])
 
     def test_a_removal_a_purge_left_is_recorded_when_a_sync_keeps_its_folder(self):
         skills = sync.skills_dir_for(self.repo, self.home, self.user_skills)
@@ -1684,10 +1792,31 @@ class RemoveAllTest(SyncCase):
                     db.meta_set(self.conn, sync.PURGE_STARTED, "1")
                 report = self.run_sync()
                 self.assertIn(sync.USER_FILES_KEPT, report.kinds(PREFIX + "x"))
-                self.assertEqual(sync.purge_kept(self.conn),
+                self.assertEqual([k.folder for k in sync.purge_kept(self.conn)],
                                  [skills / (PREFIX + "x")] if started else [])
                 (self.folder("x") / "mine.md").unlink()
                 self.folder("x").rmdir()
+
+    def test_a_sync_that_drops_the_row_of_a_folder_that_stays_records_it_for_a_purge(self):
+        skills = sync.skills_dir_for(self.repo, self.home, self.user_skills)
+        assert skills is not None
+        db.meta_set(self.conn, sync.PURGE_STARTED, "1")  # a purge that has not finished
+        kept_for_id = self.skill("x")
+        not_desired = self.skill("y")
+        self.run_sync()
+        skill_md = self.folder("x") / "SKILL.md"
+        skill_md.write_text(skill_md.read_text(encoding="utf-8").replace(kept_for_id.id, "mine"),
+                            encoding="utf-8")  # its id line is no longer the one recorded
+        self.archive(not_desired)
+        (self.folder("y") / "mine.md").write_text("mine", encoding="utf-8")
+        self.run_sync()
+        self.assertEqual(self.all_rows(), [])
+        recorded = {k.folder: (k.identity, k.skills) for k in sync.purge_kept(self.conn)}
+        holder = os.lstat(str(skills))
+        for name in ("x", "y"):
+            st = os.lstat(str(self.folder(name)))
+            self.assertEqual(recorded.get(skills / (PREFIX + name)),
+                             ((st.st_dev, st.st_ino), (holder.st_dev, holder.st_ino)))
 
     def test_a_repository_that_is_gone_is_nothing_to_do(self):
         self.skill("x")
@@ -1801,6 +1930,60 @@ class MigrationTest(SyncCase):
         self.assertEqual((report.written, report.kinds()), ([PREFIX + "x"], []))
         self.archive(item)
         self.assertEqual(self.run_sync().removed, [PREFIX + "x"])
+
+    def test_rows_from_before_the_made_folders_record_count_their_files_folders_as_made(self):
+        item = self.skill("x", files={"notes/a.md": "a"})
+        self.run_sync()
+        self.conn.executescript("""
+            BEGIN;
+            CREATE TABLE m6 (repo_id TEXT NOT NULL, checkout TEXT NOT NULL,
+              checkout_root TEXT NOT NULL, folder TEXT NOT NULL, state TEXT NOT NULL,
+              item_id TEXT NOT NULL, hash TEXT NOT NULL, version INTEGER NOT NULL,
+              files TEXT NOT NULL DEFAULT '{}', scratch TEXT NOT NULL DEFAULT '[]',
+              PRIMARY KEY (repo_id, checkout, folder, state));
+            INSERT INTO m6 SELECT repo_id, checkout, checkout_root, folder, state, item_id, hash,
+              version, files, scratch FROM materialized;
+            DROP TABLE materialized;
+            ALTER TABLE m6 RENAME TO materialized;
+            PRAGMA user_version = %d;
+            COMMIT;""" % (db.DIRS_SINCE - 1))
+        db.migrate(self.conn)
+        [row] = materialized.done_rows(self.conn, self.repo.id, self.repo.root).values()
+        self.assertIsNone(row.dirs)
+        item.files = {}
+        items.put(self.conn, item)
+        self.assertEqual(self.run_sync().kinds(), [])
+        self.assertFalse((self.folder("x") / "notes").exists())
+
+    def test_rows_from_before_the_identity_record_get_it_from_a_folder_carrying_their_id(self):
+        self.skill("x")
+        emptied = self.skill("y")
+        self.run_sync()
+        self.conn.executescript("""
+            BEGIN;
+            CREATE TABLE m8 (repo_id TEXT NOT NULL, checkout TEXT NOT NULL,
+              checkout_root TEXT NOT NULL, folder TEXT NOT NULL, state TEXT NOT NULL,
+              item_id TEXT NOT NULL, hash TEXT NOT NULL, version INTEGER NOT NULL,
+              files TEXT NOT NULL DEFAULT '{}', scratch TEXT NOT NULL DEFAULT '[]', dirs TEXT,
+              PRIMARY KEY (repo_id, checkout, folder, state));
+            INSERT INTO m8 SELECT repo_id, checkout, checkout_root, folder, state, item_id, hash,
+              version, files, scratch, dirs FROM materialized;
+            DROP TABLE materialized;
+            ALTER TABLE m8 RENAME TO materialized;
+            PRAGMA user_version = %d;
+            COMMIT;""" % (db.IDENT_SINCE - 1))
+        db.migrate(self.conn)
+        done = materialized.done_rows(self.conn, self.repo.id, self.repo.root)
+        self.assertEqual([r.ident for r in done.values()], [None, None])
+        for entry in self.folder("y").iterdir():
+            entry.unlink()  # emptied: nothing ties it to its row now
+        self.archive(emptied)
+        report = self.run_sync()
+        self.assertEqual(report.kinds(PREFIX + "y"), [sync.NO_ID])
+        self.assertTrue(self.folder("y").is_dir())
+        st = self.folder("x").stat()
+        done = materialized.done_rows(self.conn, self.repo.id, self.repo.root)
+        self.assertEqual(done[PREFIX + "x"].ident, (st.st_dev, st.st_ino))
 
 
 class NotLearningTest(SyncCase):

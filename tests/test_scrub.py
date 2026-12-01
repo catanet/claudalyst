@@ -3,13 +3,14 @@ import json
 import os
 import random
 import re
+import tempfile
 import uuid
 import unittest
 from pathlib import Path
 from typing import Any, Callable, List
 from unittest import mock
 
-from claudalyst import scrub as scrub_module
+from claudalyst import accounts, scrub as scrub_module
 from claudalyst.locks import Lock
 from claudalyst.log import log
 from claudalyst.paths import store_paths
@@ -85,6 +86,18 @@ class TestScrub(unittest.TestCase):
         homes = ["/tmp/h", "/tmp/h/me", "C:\\Users\\a"]
         self.assertEqual(scrub("/tmp/h/me/x /tmp/h/y c:/users/a/z", homes), "~/x ~/y ~/z")
         self.assertTrue(has_home_path("at /tmp/h/me/x", ["/nowhere/x", "/tmp/h/me"]))
+
+    def test_a_home_with_dot_segments_also_scrubs_the_folder_it_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / "alias").mkdir()
+            spelled = str(root / "alias" / "..")
+            text = "notes in %s/proj/a.md" % root
+            self.assertEqual(scrub(text, spelled), "notes in ~/proj/a.md")
+            self.assertTrue(has_home_path(text, spelled))
+
+    def test_a_home_that_leads_to_the_root_does_not_scrub_every_path(self):
+        self.assertEqual(scrub("see /srv/x", "/srv/.."), "see /srv/x")
 
     def test_uuid_is_kept(self):
         u = str(uuid.uuid4())
@@ -436,6 +449,54 @@ class TestLog(unittest.TestCase):
             text = (env.paths.logs / "claudalyst.log").read_text(encoding="utf-8")
             self.assertNotIn(str(env.home), text)
             self.assertNotIn(str(account), text)
+
+    def test_log_scrubs_a_home_set_with_dot_segments_from_a_normalized_account_key(self):
+        with temp_env() as env:
+            spelled = str(env.home / "alias" / "..")
+            named = env.home / "named"
+            with mock.patch.dict(os.environ, {"HOME": spelled, "USERPROFILE": spelled}):
+                account = accounts.resolve_account(
+                    {"CLAUDE_CONFIG_DIR": str(named)}, None, Path(spelled))
+                log(env.paths, "e", account=account.key)
+            text = (env.paths.logs / "claudalyst.log").read_text(encoding="utf-8")
+            self.assertNotIn(str(env.home), text)
+
+    def test_log_scrubs_an_account_named_through_a_link_to_the_home(self):
+        # `/home` a link to `/var/home`: the home is the real folder and the account is named
+        # through the link, a spelling no home form holds.
+        with temp_env() as env:
+            real = env.home.parent / "var" / "home"
+            (real / "u" / ".claude-a").mkdir(parents=True)
+            link = env.home.parent / "linked"
+            link.symlink_to(real, target_is_directory=True)
+            home = str(real / "u")
+            with mock.patch.dict(os.environ, {"HOME": home, "USERPROFILE": home}), \
+                    mock.patch("claudalyst.paths._account_home", return_value=home):
+                account = accounts.resolve_account(
+                    {"CLAUDE_CONFIG_DIR": str(link / "u" / ".claude-a")}, None, Path(home))
+                log(env.paths, "e", account=account.key)
+            text = (env.paths.logs / "claudalyst.log").read_text(encoding="utf-8")
+            self.assertNotIn(str(link / "u"), text)
+            self.assertNotIn(home, text)
+
+    def test_log_keeps_the_spelling_of_a_home_path_that_links_elsewhere_in_the_home(self):
+        # A dotfiles setup: ~/.claude links to ~/dotfiles/claude, and is logged as spelled.
+        with temp_env() as env:
+            (env.home / "dotfiles" / "claude").mkdir(parents=True)
+            (env.home / ".claude-dot").symlink_to(env.home / "dotfiles" / "claude",
+                                                  target_is_directory=True)
+            log(env.paths, "e", account=str(env.home / ".claude-dot"))
+            text = (env.paths.logs / "claudalyst.log").read_text(encoding="utf-8")
+            self.assertEqual(json.loads(text.splitlines()[-1])["account"],
+                             str(Path("~") / ".claude-dot"))
+
+    def test_log_keeps_a_path_outside_every_home(self):
+        with temp_env() as env:
+            outside = env.home.parent / "elsewhere"
+            outside.mkdir()
+            log(env.paths, "e", where=str(outside))
+            text = (env.paths.logs / "claudalyst.log").read_text(encoding="utf-8")
+            self.assertEqual(json.loads(text.splitlines()[-1])["where"], str(outside))
 
     def test_log_rotates_past_one_megabyte(self):
         with temp_env() as env:

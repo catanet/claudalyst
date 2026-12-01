@@ -16,16 +16,40 @@ MAX_BYTES = 1024 * 1024
 ROTATE_STALE_S = 10.0  # a rotation lock older than this was left by a process that stopped
 
 
+def _resolved(value: str, home: Sequence[str]) -> str:
+    """An absolute path spelled through a link to a home (`/home` a link to `/var/home`) in its
+    link-resolved form when that form lies under a home, so the scrub, which knows each home's
+    resolved spelling, replaces it; any other value as given, including a path the scrub
+    already covers as spelled (`~/.claude` stays so even when it links elsewhere)."""
+    if not value or "\n" in value or len(value) > 4096 or not os.path.isabs(value):
+        return value
+    if scrub(value, home) != value:
+        return value
+    try:
+        real = os.path.realpath(value)
+    except (OSError, ValueError):
+        return value
+    for spelled in home:
+        root = spelled.rstrip("/\\")
+        if len(root) >= 2 and (real == root or real.startswith(root + os.sep)):
+            return real
+    return value
+
+
+def _text(value: str, home: Sequence[str]) -> str:
+    return scrub(_resolved(value, home), home)
+
+
 def _clean(value: Any, home: Sequence[str]) -> Any:
     if isinstance(value, str):
-        return scrub(value, home)
+        return _text(value, home)
     if isinstance(value, dict):
-        return {scrub(str(k), home): _clean(v, home) for k, v in value.items()}
+        return {_text(str(k), home): _clean(v, home) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return [_clean(v, home) for v in value]
     if value is None or isinstance(value, (bool, int, float)):
         return value
-    return scrub(str(value), home)
+    return _text(str(value), home)
 
 
 def _oversized(target: Path) -> bool:

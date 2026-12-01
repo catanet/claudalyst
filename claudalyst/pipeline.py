@@ -47,7 +47,12 @@ repository, or `unshare` when the item does not apply here.
 
 The repository's paused flag is read again just before apply; a paused repository gets nothing
 from the segment, and the job ends there without committing the ledger. A pause stops only jobs
-created at or after its recorded time (`paused_for`): the work `pause` queued runs. The README
+created at or after its recorded time (`paused_for`): the work `pause` queued runs. Those are
+the offsets' defenses; the guarantee is the pause gate: before a segment is read for anything,
+every record timed inside a pause, open or closed, of the job's repository, of any repository
+its session was recorded under, or that its session took part in (`pause_windows`) is dropped,
+and while there is any such pause on record, every record without a readable time too
+(`unpaused`). The README
 opening is scrubbed before it enters the screen prompt, a purpose is taken only from a screen
 that was shown it and only when at least 80% of its content words (four or more letters) are
 words of that opening, and the stored purpose is cleared once the README is gone, by any segment
@@ -76,7 +81,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
-from . import db, items, materialized, sharing
+from . import db, items, jobs, materialized, sharing
 from .accounts import config_root_for
 from .apply import Applied, ApplyContext, apply_operations
 from .condense import Condensed, condense
@@ -115,6 +120,52 @@ def paused_for(conn: Any, repo_id: str, paused: bool, job: Job) -> bool:
     except ValueError:
         return True
     return job.created >= at
+
+
+# A record timed this close to a pause's start or end counts as inside it. Transcript times
+# and pause times come from the same machine clock, but a transcript keeps milliseconds, a
+# writer may stamp a record a moment before it reaches the file, and a clock correction may
+# slew the clock a little. A few seconds of text at each edge is at most a missed lesson. The
+# gate assumes the wall clock is not stepped back during a pause; `db.pause_end` widens a
+# closed pause for some such steps.
+PAUSE_SLACK_S = 5.0
+
+
+def pause_windows(conn: Any, job: Job) -> List[Tuple[float, float]]:
+    """The times during which the job's records count as paused: every pause
+    (`db.pause_intervals`) of the job's repository, of every repository its session was ever
+    recorded under (another identity of the same folder, or a folder it started or went on
+    in), and every pause the session took part in (`db.pause_note`), each widened by
+    `PAUSE_SLACK_S` at both ends. A pause still open has no end. What the session is recorded
+    under when the job runs never narrows it: a later session start elsewhere only adds."""
+    recorded = db.session_repo(conn, job.session_id) if job.session_id else None
+    repos = sorted({r for r in (job.repo_id, recorded) if r})
+    return [(start - PAUSE_SLACK_S, float("inf") if end is None else end + PAUSE_SLACK_S)
+            for start, end in db.pause_intervals(conn, repos, job.session_id)]
+
+
+def unpaused(events: Sequence[Event], windows: Sequence[Tuple[float, float]]) -> List[Event]:
+    """The events outside every window (`pause_windows`), by the time each record carries
+    (`_epoch`). While there is any window, an event without a readable time is dropped too:
+    it may have been written at any time before the job ran, so during any pause."""
+    if not windows:
+        return list(events)
+    out = []  # type: List[Event]
+    for e in events:
+        when = _epoch(e.ts)
+        if when is not None and not any(lo <= when <= hi for lo, hi in windows):
+            out.append(e)
+    return out
+
+
+def stale_generation(conn: Any, job: Job) -> bool:
+    """True for a job queued before its session's last ledger reset: its id is the one a
+    capture gave its range in an earlier generation (`jobs.segment_job_id`). Its range was
+    measured on a transcript since replaced, so it says nothing about the ledger now."""
+    session_id = job.session_id or ""
+    return any(job.id == jobs.segment_job_id(session_id, job.start_offset, generation)
+               for generation in range(db.ledger_generation(conn, session_id)))
+
 
 # `QUOTED_TYPES` (from `validate`): the candidate types whose quote the provenance check
 # verifies. Only these may yield a rule operation or confirm an item through a covered skip.
@@ -269,7 +320,10 @@ class _Segment:
     """The state of one segment while it runs."""
 
     def __init__(self, events: List[Event], repo: Repo, job: Job, ref: str, deps: Deps) -> None:
-        self.events = events
+        # The pause gate: no record timed in a pause goes any further, to a prompt or a count.
+        self.events = unpaused(events, pause_windows(deps.conn, job))
+        self.withheld = len(events) - len(self.events)
+        events = self.events
         self.repo = repo
         self.job = job
         self.ref = ref
@@ -651,6 +705,8 @@ class _Segment:
     def run(self) -> SegmentResult:
         """The segment's result; its loads of learned skills are counted first, whatever the
         gate decides, whether the model steps fail and on a replay, but not while paused."""
+        if self.withheld:
+            self._log("records-withheld", reason="paused", count=self.withheld)
         if not self._paused():
             self._record_loads()
         return self._run()
@@ -770,6 +826,15 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     the session until this one is done or dropped, so the ledger never moves past a range that
     was not read. A job without a transcript path is skipped.
 
+    A job queued before its session's last ledger reset (`stale_generation`) is skipped as
+    `stale-generation` and never moves the ledger, which now counts the bytes of the
+    transcript that replaced its range: neither at its start nor at its commit, checked again
+    under the write lock that commit or a reset is written in.
+
+    Every segment's records pass the pause gate before anything else reads them (`_Segment`):
+    a record timed inside a pause of the job's repository (`pause_windows`, `unpaused`) never
+    reaches a prompt, a count or the store, whatever the offsets queued.
+
     A job whose working folder is gone runs against another recorded checkout of the same
     repository (its `repos` root, or one with learned-folder rows or proposals) that exists now
     and still resolves to it; with none, it raises `FileNotFoundError` like a missing
@@ -784,7 +849,9 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     others, typed while paused, as for a job queued before a pause during which a shorter file
     replaced the transcript. The ledger is reset to 0, or past the bytes skipped while paused
     or excluded that the shorter file still holds (`db.ledger_skipped_within`), and the job is
-    skipped. A range that ends before its start over a file that did not shrink holds nothing
+    skipped. The offset and the size are read and measured again under the write lock the
+    reset is written in, so a stretch a resume or a capture skipped meanwhile is never reset
+    below. A range that ends before its start over a file that did not shrink holds nothing
     new and is skipped, the ledger untouched.
 
     A job that is skipped because of the repository (it is paused since before the job was
@@ -813,6 +880,8 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
         return skipped("session-unknown")
     if not job.transcript_path:
         return skipped("transcript-missing")
+    if stale_generation(conn, job):
+        return skipped("stale-generation")
     path = Path(job.transcript_path)
     if not path.is_file():
         raise FileNotFoundError("transcript missing")
@@ -824,9 +893,21 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     # queued, the file shrank.
     bound = job.start_offset if job.end_offset is None else max(job.start_offset, job.end_offset)
     if size < max(bound, enqueued):
-        # The next capture queues the replacement from its start, never a skipped stretch.
-        db.ledger_reset(conn, session_id, db.ledger_skipped_within(conn, session_id, size))
-        return skipped("transcript-shrank")
+        with db.transaction(conn):
+            # Read and measured again under the write lock the reset is written in: a stretch
+            # a resume or a capture skipped meanwhile is kept, never reset below.
+            enqueued = db.ledger_get(conn, session_id).enqueued_offset
+            size = complete_size(path)
+            stale = stale_generation(conn, job)
+            if size < max(bound, enqueued) and not stale:
+                # The next capture queues the replacement from its start, never a skipped
+                # stretch.
+                db.ledger_reset(conn, session_id,
+                                db.ledger_skipped_within(conn, session_id, size))
+        if stale:
+            return skipped("stale-generation")
+        if size < max(bound, enqueued):
+            return skipped("transcript-shrank")
     if job.end_offset is not None and job.end_offset < job.start_offset:
         return skipped("no-new-data")  # an inverted range over a file that did not shrink
     end = size if job.end_offset is None else min(job.end_offset, size)
@@ -835,7 +916,8 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
 
     def commit(offset: int, record_id: Optional[str]) -> None:
         with db.transaction(conn):
-            db.ledger_commit(conn, session_id, offset, record_id)
+            if not stale_generation(conn, job):  # a reset since leaves the new ledger alone
+                db.ledger_commit(conn, session_id, offset, record_id)
             db.mark_job_applied(conn, job.id)
 
     def skipped_and_committed(reason: str) -> List[SegmentResult]:

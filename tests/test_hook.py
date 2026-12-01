@@ -642,7 +642,7 @@ class TestCatchUp(HookCase):
                 with closing(self.te.conn()) as conn:
                     self.assertIsNone(db.meta_get(conn, hook.UNMEASURED + name))
 
-    def test_a_marked_session_whose_transcript_is_gone_loses_its_mark_at_catch_up(self) -> None:
+    def test_a_marked_session_that_cannot_be_measured_keeps_its_mark_at_catch_up(self) -> None:
         repo, _ = self.repo("a")
         for gone in (True, False):
             with self.subTest(gone=gone):
@@ -650,14 +650,14 @@ class TestCatchUp(HookCase):
                 path = self.earlier(repo, name, 3, 100.0)
                 with closing(self.te.conn()) as conn:
                     db.meta_set(conn, hook.UNMEASURED + name, "1")
-                if gone:
+                if gone:  # it may come back: its paused bytes stay unread then
                     path.unlink()
                     self.start(repo, "new")
                 else:  # unreadable for now: measured at a later capture
                     with mock.patch.object(hook, "_size_of", return_value=None):
                         self.start(repo, "new")
                 with closing(self.te.conn()) as conn:
-                    self.assertEqual(db.meta_get(conn, hook.UNMEASURED + name) is None, gone)
+                    self.assertIsNotNone(db.meta_get(conn, hook.UNMEASURED + name))
 
     def test_only_the_latest_few_sessions_are_visited_and_not_the_current_one(self) -> None:
         repo, _ = self.repo("a")

@@ -31,7 +31,7 @@ import os
 import stat
 import uuid
 from contextlib import ExitStack
-from typing import Dict, Generator, List, Optional, Tuple
+from typing import AbstractSet, Dict, Generator, List, Optional, Tuple
 
 SKILL_FILE = "SKILL.md"
 MAX_READ = 1 << 20
@@ -112,6 +112,11 @@ class Dir:
             return os.lstat(self._join(name))
         except FileNotFoundError:
             return None
+
+    def identity(self) -> Tuple[int, int]:
+        """The open folder's own (`st_dev`, `st_ino`)."""
+        st = os.fstat(self._dfd()) if self._by_fd else os.lstat(self.path)
+        return st.st_dev, st.st_ino
 
     def child(self, name: str) -> Optional["Dir"]:
         """The folder `name`, None when absent; Unsafe when it is a link or not a folder."""
@@ -333,13 +338,16 @@ def unlink_if(folder: Dir, rel: str, expected: str) -> bool:
         return True
 
 
-def prune_dirs(folder: Dir, rels: List[str]) -> None:
-    """rmdir the subfolders that held the given files, deepest first; a non-empty one stays."""
+def prune_dirs(folder: Dir, rels: List[str], only: Optional[AbstractSet[str]] = None) -> None:
+    """rmdir the subfolders that held the given files, deepest first; a non-empty one stays,
+    and so does one not in `only` (the folders the caller made) when it is given."""
     dirs = set()  # type: set
     for rel in rels:
         parts, _ = split(rel)
         for depth in range(1, len(parts) + 1):
             dirs.add("/".join(parts[:depth]))
+    if only is not None:
+        dirs &= set(only)
     for rel_dir in sorted(dirs, key=lambda d: -d.count("/")):
         parts, leaf = split(rel_dir)
         with ExitStack() as stack:
@@ -357,12 +365,14 @@ def prune_dirs(folder: Dir, rels: List[str]) -> None:
                     raise
 
 
-def remove_recorded(folder: Dir, files: Dict[str, str]) -> List[str]:
+def remove_recorded(folder: Dir, files: Dict[str, str],
+                    only: Optional[AbstractSet[str]] = None) -> List[str]:
     """Delete the recorded files whose content still matches (SKILL.md last), prune emptied
-    subfolders, and return the names left in place because they changed."""
+    subfolders (only those in `only`, when given), and return the names left in place
+    because they changed."""
     names = sorted((r for r in files if r != SKILL_FILE), key=lambda r: -r.count("/"))
     if SKILL_FILE in files:
         names.append(SKILL_FILE)
     kept = [rel for rel in names if not unlink_if(folder, rel, files[rel])]
-    prune_dirs(folder, list(files))
+    prune_dirs(folder, list(files), only)
     return kept

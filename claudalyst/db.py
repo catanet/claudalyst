@@ -8,19 +8,25 @@ parameterized.
 """
 
 import json
+import math
 import os
 import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Set, Tuple, Union
+from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
 BUSY_TIMEOUT_S = 10.0
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 10
 MATERIALIZED_SINCE = 3  # the version that gave `materialized` its checkout columns
 ITEM_COLUMNS_SINCE = 4  # the version that gave `items` `forked_from` and `user_pending`
 SEGMENTS_SINCE = 5  # the version that added `applied_segments` and `proposals`
+PAUSES_SINCE = 6  # the version that added `pauses` and `pause_sessions`
+DIRS_SINCE = 7  # the version that gave `materialized` its `dirs` column
+SESSION_REPOS_SINCE = 8  # the version that added `session_repos`
+IDENT_SINCE = 9  # the version that gave `materialized` its `ident` column
+PAUSE_CLOCK_SINCE = 10  # the version that gave `pauses` `boot_id` and `boot_at`
 MIN_SQLITE = (3, 24, 0)  # upsert syntax
 
 
@@ -157,6 +163,8 @@ _SCHEMA = (
         version INTEGER NOT NULL,
         files TEXT NOT NULL DEFAULT '{}',
         scratch TEXT NOT NULL DEFAULT '[]',
+        dirs TEXT,
+        ident TEXT,
         PRIMARY KEY (repo_id, checkout, folder, state)
     )""",
     """CREATE TABLE IF NOT EXISTS changes (
@@ -215,6 +223,35 @@ _SCHEMA = (
         confirms INTEGER NOT NULL DEFAULT 0,
         created REAL NOT NULL DEFAULT 0,
         UNIQUE (item_id, repo_id, checkout)
+    )""",
+    # Every pause of a repository, kept for good: `resumed_at` is NULL while it lasts. A
+    # resume only closes the open one. The worker drops the transcript records timed inside
+    # them (`pipeline.pause_windows`). `boot_id` and `boot_at` read the boot clock when it
+    # began (`boot_clock`), NULL when it could not be read; its resume uses them
+    # (`pause_end`).
+    """CREATE TABLE IF NOT EXISTS pauses (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        repo_id TEXT NOT NULL,
+        paused_at REAL NOT NULL,
+        resumed_at REAL,
+        boot_id TEXT,
+        boot_at REAL
+    )""",
+    "CREATE INDEX IF NOT EXISTS pauses_repo ON pauses (repo_id, resumed_at)",
+    # The sessions that take part in a pause (`pause_note`), one row per session and pause,
+    # kept with it.
+    """CREATE TABLE IF NOT EXISTS pause_sessions (
+        pause_id INTEGER NOT NULL REFERENCES pauses (id),
+        session_id TEXT NOT NULL,
+        PRIMARY KEY (pause_id, session_id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS pause_sessions_session ON pause_sessions (session_id)",
+    # Every repository a session was ever recorded under (`session_seen`), kept for good:
+    # `sessions` holds only the latest, and the pause gate reads them all (`pause_intervals`).
+    """CREATE TABLE IF NOT EXISTS session_repos (
+        session_id TEXT NOT NULL,
+        repo_id TEXT NOT NULL,
+        PRIMARY KEY (session_id, repo_id)
     )""",
 )
 
@@ -391,13 +428,47 @@ def _add_item_columns(conn: sqlite3.Connection) -> None:
             conn.execute("ALTER TABLE items ADD COLUMN %s %s" % (name, kind))
 
 
+_PAUSED_AT = "paused-at:"  # meta key prefix: when a repository was paused (`hook.PAUSED_AT`)
+_PAUSED_IN = "paused-in:"  # meta key prefix of a session's pause note before PAUSES_SINCE
+
+
+def _pauses_from_meta(conn: sqlite3.Connection) -> None:
+    """Open a pause (`pauses`) for each repository a store older than PAUSES_SINCE holds
+    paused, at its recorded pause time, or at 0 when that time is missing or not a past
+    time (so every record counts as paused), and move each session's note (`paused-in:` in
+    `meta`, which holds the pause time it was made for) to `pause_sessions` when it names an
+    open pause. The old notes go."""
+    for row in conn.execute("SELECT id FROM repos WHERE paused != 0").fetchall():
+        try:
+            at = float(meta_get(conn, _PAUSED_AT + row["id"]) or "")
+        except ValueError:
+            at = 0.0
+        start = at if math.isfinite(at) and 0 <= at <= time.time() else 0.0
+        pause_begin(conn, row["id"], lambda: (start, None))  # no boot clock was read then
+    notes = conn.execute("SELECT key, value FROM meta WHERE substr(key, 1, ?) = ?",
+                         (len(_PAUSED_IN), _PAUSED_IN)).fetchall()
+    for note in notes:
+        for paused in conn.execute(
+                "SELECT substr(key, ?) AS repo_id FROM meta WHERE substr(key, 1, ?) = ? "
+                "AND value = ?", (len(_PAUSED_AT) + 1, len(_PAUSED_AT), _PAUSED_AT,
+                                  note["value"])).fetchall():
+            pause_note(conn, paused["repo_id"], note["key"][len(_PAUSED_IN):])
+    conn.execute("DELETE FROM meta WHERE substr(key, 1, ?) = ?", (len(_PAUSED_IN), _PAUSED_IN))
+
+
 def migrate(conn: sqlite3.Connection) -> None:
     """Create or upgrade the schema; safe to call repeatedly and from several processes.
 
     A store older than MATERIALIZED_SINCE has its `materialized` table rebuilt in the
     per-checkout shape (`_materialized_per_checkout`): each row moves to the checkout at its
     repository's recorded root, so the folders written there stay owned. A store older than
-    SEGMENTS_SINCE records every segment its evidence names as applied.
+    SEGMENTS_SINCE records every segment its evidence names as applied. A store older than
+    PAUSES_SINCE gets an open pause for each paused repository (`_pauses_from_meta`). A store
+    older than DIRS_SINCE gets the `materialized.dirs` column, NULL in its rows. A store older
+    than SESSION_REPOS_SINCE records each session under the repository its row names, the
+    only one it kept. A store older than IDENT_SINCE gets the `materialized.ident` column,
+    NULL in its rows. A store older than PAUSE_CLOCK_SINCE gets the `pauses.boot_id` and
+    `pauses.boot_at` columns, NULL in its rows.
     """
     def current() -> int:
         version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -423,6 +494,25 @@ def migrate(conn: sqlite3.Connection) -> None:
             # A segment with evidence was applied before the table existed.
             conn.execute("INSERT OR IGNORE INTO applied_segments (segment_ref, at) "
                          "SELECT segment_ref, MIN(at) FROM evidence GROUP BY segment_ref")
+        if 0 < found < PAUSE_CLOCK_SINCE:
+            have = {r[1] for r in conn.execute("PRAGMA table_info(pauses)")}
+            for name, kind in (("boot_id", "TEXT"), ("boot_at", "REAL")):
+                if name not in have:
+                    # NULL: the boot clock was not read when the pause began (`pause_end`).
+                    conn.execute("ALTER TABLE pauses ADD COLUMN %s %s" % (name, kind))
+        if 0 < found < PAUSES_SINCE:
+            _pauses_from_meta(conn)
+        if 0 < found < DIRS_SINCE and "dirs" not in {
+                r[1] for r in conn.execute("PRAGMA table_info(materialized)")}:
+            # NULL: the rows do not record which folders were made (`materialized.Row.dirs`).
+            conn.execute("ALTER TABLE materialized ADD COLUMN dirs TEXT")
+        if 0 < found < IDENT_SINCE and "ident" not in {
+                r[1] for r in conn.execute("PRAGMA table_info(materialized)")}:
+            # NULL: the rows do not record their folder's identity (`materialized.Row.ident`).
+            conn.execute("ALTER TABLE materialized ADD COLUMN ident TEXT")
+        if 0 < found < SESSION_REPOS_SINCE:
+            conn.execute("INSERT OR IGNORE INTO session_repos (session_id, repo_id) "
+                         "SELECT session_id, repo_id FROM sessions")
         conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
 
 
@@ -801,10 +891,136 @@ def repo_insert_if_absent(conn: sqlite3.Connection, row: RepoRow) -> None:
              row.readme_hash, 1 if row.paused else 0))
 
 
+PAUSE_GENERATION_PREFIX = "pause-generation:"  # meta key prefix: a repository's pause changes
+
+
+def pause_generation(conn: sqlite3.Connection, repo_id: str) -> int:
+    """How many times the repository's pause was set (`set_paused`): a pause and resume
+    completed between two reads changes it even though `paused` reads the same."""
+    raw = meta_get(conn, PAUSE_GENERATION_PREFIX + repo_id)
+    try:
+        return int(raw) if raw is not None else 0
+    except ValueError:
+        return -1
+
+
 def set_paused(conn: sqlite3.Connection, repo_id: str, paused: bool) -> None:
+    """Pause or resume the repository, counting the change in its pause generation."""
     with transaction(conn):
         conn.execute("UPDATE repos SET paused = ? WHERE id = ?",
                      (1 if paused else 0, repo_id))
+        meta_set(conn, PAUSE_GENERATION_PREFIX + repo_id,
+                 str(max(pause_generation(conn, repo_id), 0) + 1))
+
+
+# pause history
+
+BootClock = Tuple[str, float]  # a boot's id and the seconds since it began (`boot_clock`)
+Reading = Tuple[float, Optional[BootClock]]  # a wall time and the boot clock read with it
+BOOT_ID = "/proc/sys/kernel/random/boot_id"
+
+
+def boot_clock() -> Optional[BootClock]:
+    """This boot's id and the seconds since it began, suspend included (`CLOCK_BOOTTIME`): a
+    clock that no step of the wall clock moves. None when either cannot be read."""
+    which = getattr(time, "CLOCK_BOOTTIME", None)
+    try:
+        with open(BOOT_ID, encoding="ascii") as handle:
+            boot = handle.read().strip()
+        since = time.clock_gettime(which) if which is not None else math.nan
+    except (OSError, ValueError):
+        return None
+    return (boot, since) if boot and math.isfinite(since) else None
+
+
+def clock_reading() -> Reading:
+    """The wall time now, with the boot clock read at the same moment (`boot_clock`)."""
+    return time.time(), boot_clock()
+
+
+def pause_begin(conn: sqlite3.Connection, repo_id: str,
+                read: Optional[Callable[[], Reading]] = None) -> None:
+    """Open a pause of the repository (`pauses`) unless one is open. It starts at the wall
+    time `read` gives (`clock_reading` when None), read once the write lock is held, and
+    keeps the boot clock read with it for `pause_end`."""
+    with transaction(conn):
+        if conn.execute("SELECT 1 FROM pauses WHERE repo_id = ? AND resumed_at IS NULL",
+                        (repo_id,)).fetchone() is None:
+            at, clock = (read or clock_reading)()
+            conn.execute("INSERT INTO pauses (repo_id, paused_at, boot_id, boot_at) "
+                         "VALUES (?, ?, ?, ?)", (repo_id, at, clock[0] if clock else None,
+                                                 clock[1] if clock else None))
+
+
+def pause_end(conn: sqlite3.Connection, repo_id: str,
+              read: Optional[Callable[[], Reading]] = None) -> None:
+    """Close the repository's open pause at `at`, the wall time `read` gives (`clock_reading`
+    when None), read once the write lock is held: a resume that waited for the lock closes a
+    pause no earlier than any resume that committed before it got the lock. A repository that
+    reads paused keeps its pause open: it was paused again after the resume's own commit
+    (`cli._pause`).
+
+    The stored stretch never narrows below the span of its start and `at`. The boot clock read
+    with each end can only widen it, for a wall clock stepped back meanwhile, which those two
+    times alone cannot show. On the boot the pause began on, with `elapsed` the time the boot
+    clock counted meanwhile, it runs from the earlier of its start and `at - elapsed` to the
+    later of `at` and its start plus `elapsed`, which holds for any number of steps as long as
+    they all go one way. On another boot it reaches back to when that boot began as `at`
+    places it, which holds for steps back on that boot. Without a reading at either end it is
+    that span alone."""
+    with transaction(conn):
+        if conn.execute("SELECT 1 FROM repos WHERE id = ? AND paused != 0",
+                        (repo_id,)).fetchone() is not None:
+            return
+        rows = conn.execute("SELECT id, paused_at, boot_id, boot_at FROM pauses "
+                            "WHERE repo_id = ? AND resumed_at IS NULL", (repo_id,)).fetchall()
+        if not rows:
+            return
+        at, clock = (read or clock_reading)()
+        for row in rows:
+            start = row["paused_at"]
+            low, high = min(start, at), max(start, at)
+            if clock is not None and row["boot_id"] is not None and row["boot_at"] is not None:
+                if clock[0] == row["boot_id"]:
+                    elapsed = clock[1] - row["boot_at"]
+                    low, high = min(low, at - elapsed), max(high, start + elapsed)
+                else:
+                    low = min(low, at - clock[1])
+            conn.execute("UPDATE pauses SET paused_at = ?, resumed_at = ? WHERE id = ?",
+                         (low, high, row["id"]))
+
+
+def pause_note(conn: sqlite3.Connection, repo_id: str, session_id: str) -> None:
+    """Record that the session takes part in the repository's open pause; nothing without
+    one. The note stays with the pause, whichever other pauses note the session."""
+    with transaction(conn):
+        conn.execute("INSERT OR IGNORE INTO pause_sessions (pause_id, session_id) "
+                     "SELECT id, ? FROM pauses WHERE repo_id = ? AND resumed_at IS NULL",
+                     (session_id, repo_id))
+
+
+# The sessions noted in the open pause of the repository bound to its one parameter.
+NOTED_SESSIONS = ("SELECT s.session_id FROM pause_sessions s JOIN pauses p "
+                  "ON p.id = s.pause_id WHERE p.repo_id = ? AND p.resumed_at IS NULL")
+
+
+def pause_noted(conn: sqlite3.Connection, repo_id: str) -> Set[str]:
+    """The sessions noted as taking part in the repository's open pause (`pause_note`)."""
+    return {row["session_id"] for row in conn.execute(NOTED_SESSIONS, (repo_id,))}
+
+
+def pause_intervals(conn: sqlite3.Connection, repo_ids: List[str],
+                    session_id: Optional[str]) -> List[Tuple[float, Optional[float]]]:
+    """`(paused_at, resumed_at)` of every pause of those repositories, of every repository the
+    session was ever recorded under (`session_repos`), and of every pause the session took
+    part in (`pause_note`), oldest first; `resumed_at` is None while it lasts."""
+    marks = ", ".join("?" * len(repo_ids)) or "NULL"
+    rows = conn.execute(
+        "SELECT paused_at, resumed_at FROM pauses WHERE repo_id IN (%s) OR repo_id IN "
+        "(SELECT repo_id FROM session_repos WHERE session_id = ?) OR id IN "
+        "(SELECT pause_id FROM pause_sessions WHERE session_id = ?) ORDER BY id" % marks,
+        tuple(repo_ids) + (session_id, session_id)).fetchall()
+    return [(row["paused_at"], row["resumed_at"]) for row in rows]
 
 
 # sessions
@@ -842,8 +1058,10 @@ def account_key(value: object) -> str:
 def session_seen(conn: sqlite3.Connection, session_id: str, transcript_path: str,
                  repo_id: str, account: str, at: float) -> None:
     """Record a session; a transcript path or an account key that is not valid UTF-8 is kept
-    as its bytes."""
+    as its bytes. The row keeps the latest repository, and `session_repos` every one."""
     with transaction(conn):
+        conn.execute("INSERT OR IGNORE INTO session_repos (session_id, repo_id) VALUES (?, ?)",
+                     (session_id, repo_id))
         conn.execute(
             "INSERT INTO sessions (session_id, transcript_path, repo_id, account, "
             "first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?) "

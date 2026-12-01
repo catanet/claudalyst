@@ -537,7 +537,7 @@ def _files(conn: sqlite3.Connection, paths: StorePaths, item_ids: List[str]) -> 
     stays queued for the next sync."""
     try:
         items.do_files(conn, paths, item_ids)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, sqlite3.Error) as exc:  # a busy store too: the change committed
         log(paths, "files-failed", error=type(exc).__name__)
 
 
@@ -735,8 +735,11 @@ def restore(conn: sqlite3.Connection, paths: StorePaths, item_id: str,
 
 
 def accept(conn: sqlite3.Connection, paths: StorePaths, proposal_id: str, cfg: Config,
-           home: str) -> str:
-    """Accept a held edit (`edits.accept_proposal`); the id of the item it went to."""
+           home: str) -> edits.Accepted:
+    """Accept a held edit (`edits.accept_proposal`); the id of the item it went to. Once the
+    accept is committed it has succeeded: when writing the store's files then fails, the result
+    is `files_pending` (`FILES_PENDING` for the person) and the work stays queued for the next
+    sync."""
     if not valid_proposal_id(proposal_id):
         raise Refused("unknown-id")
     try:
@@ -965,8 +968,9 @@ def _write_files(conn: sqlite3.Connection, paths: StorePaths, item_id: str) -> V
     """After a committed save: write the store files it queued, or report them pending."""
     try:
         items.do_files(conn, paths, [item_id])
-    except (OSError, ValueError) as exc:
-        # The save is committed; its store files stay queued for the next sync.
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        # The save is committed; its store files stay queued for the next sync (a busy store
+        # included: the piece's own transaction rolled back, so its work is still recorded).
         log(paths, "save-files-failed", item=item_id, error=type(exc).__name__)
         return Verdict(True, FILES_PENDING)
     return Verdict(True)

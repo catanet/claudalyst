@@ -13,6 +13,15 @@ Ownership
   their own) and the id in the folder's SKILL.md equals the row's item id. Only files listed in the row are deleted,
   and only while their content still matches the recorded hash; nothing is deleted
   recursively. Anything else is reported as a conflict and left alone.
+- Inside a learned folder, only a folder this code made is ever removed (`_made`, the row's
+  `dirs`). A folder that was there before a file was written into it stays the user's: when
+  it is in the way of a wanted file, the skill is reported `foreign-file`.
+- A row records its folder's identity (`ident`: `st_dev`, `st_ino`) when this code writes or
+  updates the folder. Where the SKILL.md no longer carries the row's id, only that identity
+  ties the folder to the row: a folder at the path with another identity is not the one
+  written (a moved checkout whose path another holds now). It is left alone and never
+  recorded as kept; while a purge is under way its rows stay, so that purge names the
+  checkout as skipped (`_remove_folder`).
 - Only true absence or a content mismatch means "not ours". Any other read error is an
   `io-error` for that folder and leaves its rows unchanged; the next run retries.
 
@@ -58,7 +67,7 @@ import uuid
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Set, Tuple
 
 from . import db, items
 from .config import Config, valid_prefix
@@ -97,6 +106,20 @@ _REPO_ID = re.compile(r"[0-9a-f]{16}\Z")
 _SCRATCH_PART = re.compile(r"\.?[A-Za-z0-9_][A-Za-z0-9._-]*\Z")
 _TEMP_NAME = re.compile(r"\.(.+)\.[0-9a-f]{32}\.tmp\Z")
 _PERMISSION = (errno.EACCES, errno.EPERM, errno.EROFS)
+
+class KeptFolder(NamedTuple):
+    """A learned folder a purge left in place, at `folder` (`<checkout>/.claude/skills/<name>`,
+    so its checkout is three levels up), with its identity (`st_dev`, `st_ino`) and that of
+    the skills folder that held it (`skills`) when it was kept; None where not recorded."""
+    folder: Path
+    identity: Optional[Tuple[int, int]]
+    skills: Optional[Tuple[int, int]] = None
+
+
+# Called with a recorded folder left in place, in the transaction that drops its rows. The
+# record is built where the rows are dropped, from the skills folder that code holds open, so
+# no second lookup of that folder can fail and leave the drop unrecorded.
+Keep = Callable[[KeptFolder], None]
 
 
 @dataclass(frozen=True)
@@ -411,8 +434,10 @@ def _settle_pending(skills: Dir, rows: Rows, folder: str, pending: Row,
     new file not yet written, are unlisted. A file that matches neither is reported
     `foreign-file` and keeps a hash it does not match (the pending one when promoted, else the
     done one, if any), so it reads as a user edit and is never deleted. The folders such a
-    removed file lay in, where the pending write puts a file, are removed while empty: a run
-    interrupted while clearing them (`_update`) left them, and unlisted they own nothing.
+    removed file lay in, where the pending write puts a file, are removed while empty and made
+    by this code (`_made`): a run interrupted while clearing them (`_update`) left them, and
+    unlisted they own nothing. A `done` row that stays also records the folders the
+    interrupted write made. Either row records the folder's identity: it carries the id.
     """
     _clean_scratch(skills, pending, report)
     try:
@@ -430,8 +455,13 @@ def _settle_pending(skills: Dir, rows: Rows, folder: str, pending: Row,
             rows.drop(folder, PENDING)
             return
         on_disk = {rel: digest_rel(staged, rel) for rel in set(pending.files) | set(old)}
+        made = _made(pending) | (_made(done) if done is not None else set())
         prune_dirs(staged, [rel for rel in old if rel not in pending.files and on_disk[rel] is None
-                            and any(rel.startswith(p + "/") for p in pending.files)])
+                            and any(rel.startswith(p + "/") for p in pending.files)], made)
+        # Folders the interrupted write made, which a `done` row that stays must not forget.
+        also_made = sorted(d for d in set(pending.dirs or ()) - _recorded_dirs(done)
+                           if _is_folder(staged, d))
+        ident = staged.identity()
     written = done is None or (
         SKILL_FILE in pending.files and on_disk[SKILL_FILE] == pending.files[SKILL_FILE])
     files = {}  # type: Dict[str, str]
@@ -447,14 +477,20 @@ def _settle_pending(skills: Dir, rows: Rows, folder: str, pending: Row,
             if kept is not None:
                 files[rel] = kept
     if written:
-        rows.finish(pending._replace(files=files))
+        rows.finish(pending._replace(files=files, ident=ident))
     else:
         assert done is not None
-        rows.finish(done._replace(files=files))
+        dirs = None if done.dirs is None else tuple(sorted(set(done.dirs) | set(also_made)))
+        rows.finish(done._replace(files=files, dirs=dirs, ident=ident))
+
+
+def _recorded_dirs(row: Optional[Row]) -> Set[str]:
+    """The folders a row records as made (none when it records none, or for no row)."""
+    return set(row.dirs) if row is not None and row.dirs is not None else set()
 
 
 def _settle(skills: Dir, rows: Rows, report: SyncReport,
-            kept: Optional[Callable[[str], None]] = None) -> Set[str]:
+            kept: Optional[Keep] = None) -> Set[str]:
     """Settle `pending` and `removing` rows, each folder on its own (`kept` as in
     `_remove_folder`).
 
@@ -522,9 +558,12 @@ def _update(fdir: Dir, rows: Rows, owned: Row, new: Row, wanted: Dict[str, bytes
     holds only dropped files with their recorded content (`_under_the_way`) and every folder in
     it, itself included, holds a file the row lists (`_owned_folders`); a run interrupted after
     that removal leaves the emptied folders to settle (`_settle_pending`). A folder holding
-    anything else, or one no recorded file lies in (an empty one the user made), is the user's
-    and the skill is reported `foreign-file`.
+    anything else, or one this code did not make (`_made`: an empty one the user made, or one
+    that was there before a file was written into it), is the user's and the skill is reported
+    `foreign-file`. The new row records the folders the wanted files lie in that this code
+    made or makes now; a stale file's folder is removed only when this code made it.
     """
+    made = _made(owned)
     stale = sorted(set(owned.files) - set(wanted))
     in_the_way = _in_the_way(fdir, owned, stale, wanted)
     under = _under_the_way(fdir, owned, stale, wanted)
@@ -543,7 +582,7 @@ def _update(fdir: Dir, rows: Rows, owned: Row, new: Row, wanted: Dict[str, bytes
                 continue
             if stat.S_ISDIR(st.st_mode):
                 present, folders = _tree(fdir, rel)
-                ours = _owned_folders(owned, rel)
+                ours = _owned_folders(owned, rel) & made
                 if present - under or not ours.issuperset(folders + [rel]):
                     raise _Skip(FOREIGN_FILE)  # it holds what this code did not write
                 clear |= ours
@@ -560,6 +599,8 @@ def _update(fdir: Dir, rows: Rows, owned: Row, new: Row, wanted: Dict[str, bytes
                 todo.append(rel)
                 continue
             raise _Skip(FOREIGN_FILE)
+    new = new._replace(dirs=tuple(sorted(d for d in _listed_folders(wanted)
+                                         if d in made or not _is_folder(fdir, d))))
     if not todo and not stale:
         if owned != new:
             rows.put(new)
@@ -582,7 +623,7 @@ def _update(fdir: Dir, rows: Rows, owned: Row, new: Row, wanted: Dict[str, bytes
                 walk_create(fdir, parts, stack).write(leaf, wanted[rel], temps[rel])
     kept = [rel for rel in stale if rel not in in_the_way and rel not in under
             and not unlink_if(fdir, rel, owned.files[rel])]
-    prune_dirs(fdir, stale)
+    prune_dirs(fdir, stale, made)
     if kept:
         report.add(new.folder, FOREIGN_FILE)
     if SKILL_FILE in todo:
@@ -669,9 +710,43 @@ def _tree(fdir: Dir, rel: str) -> Tuple[Set[str], List[str]]:
     return files, folders
 
 
+def _listed_folders(files: Iterable[str]) -> Set[str]:
+    """Every folder one of the files lies in, relative to the skill folder."""
+    found = set()  # type: Set[str]
+    for rel in files:
+        parts, _ = split(rel)
+        found.update("/".join(parts[:n]) for n in range(1, len(parts) + 1))
+    return found
+
+
+def _made(row: Row) -> Set[str]:
+    """The folders inside the row's folder this code made, the only ones it may remove: the
+    row's `dirs`, or, for a row that does not record them, every folder a listed file lies
+    in."""
+    return set(row.dirs) if row.dirs is not None else _listed_folders(row.files)
+
+
+def _is_folder(fdir: Dir, rel: str) -> bool:
+    """True when fdir/rel is a folder reached through folders only: anything else on the way
+    (nothing, a file, a link) is False."""
+    parts, leaf = split(rel)
+    with ExitStack() as stack:
+        current = fdir
+        for part in parts:
+            st = current.stat(part)
+            if st is None or not stat.S_ISDIR(st.st_mode):
+                return False
+            inner = current.child(part)
+            if inner is None:
+                return False
+            current = stack.enter_context(inner)
+        st = current.stat(leaf)
+    return st is not None and stat.S_ISDIR(st.st_mode)
+
+
 def _owned_folders(owned: Row, rel: str) -> Set[str]:
-    """rel and the folders below it that hold a file the row lists: the folders there this code
-    made, the only ones it may remove."""
+    """rel and the folders below it that hold a file the row lists (the caller keeps those it
+    made, `_made`)."""
     depth = rel.count("/") + 1
     found = set()  # type: Set[str]
     for path in owned.files:
@@ -699,7 +774,9 @@ def _materialize(skills: Dir, rows: Rows, folder: str, item: Item, text: str,
     wanted = dict(files)
     wanted[SKILL_FILE] = text.encode("utf-8")
     hashes = {rel: sha(data) for rel, data in wanted.items()}
-    new = Row(item.id, folder, hashes[SKILL_FILE], item.version, hashes, DONE)
+    # A new folder is made whole in a staging folder: every folder in it is this code's.
+    new = Row(item.id, folder, hashes[SKILL_FILE], item.version, hashes, DONE, (),
+              tuple(sorted(_listed_folders(hashes))))
     done = rows.get(DONE, folder)
     owned = done if done is not None and done.item_id == item.id else None
     fdir = None  # type: Optional[Dir]
@@ -721,7 +798,8 @@ def _materialize(skills: Dir, rows: Rows, folder: str, item: Item, text: str,
             elif found != item.id or owned is None:
                 raise _Skip(FOREIGN_ID)
             else:
-                return _update(fdir, rows, owned, new, wanted, report)
+                return _update(fdir, rows, owned, new._replace(ident=fdir.identity()), wanted,
+                               report)
         skills.rmdir(folder)
     staging = "%s.%s.tmp" % (folder, uuid.uuid4().hex)
     rows.put(new._replace(state=PENDING, scratch=(staging,)))
@@ -736,12 +814,23 @@ def _materialize(skills: Dir, rows: Rows, folder: str, item: Item, text: str,
             except Exception:
                 pass
         raise
-    rows.finish(new)
+    created = skills.stat(folder)
+    rows.finish(new._replace(ident=None if created is None else _identity(created)))
     return True
 
 
+def _identity(st: os.stat_result) -> Tuple[int, int]:
+    return st.st_dev, st.st_ino
+
+
+def _replaced(row: Row, st: os.stat_result) -> bool:
+    """True when the folder `st` describes is positively not the one the row recorded (its
+    identity is recorded, and is another)."""
+    return row.ident is not None and row.ident != _identity(st)
+
+
 def _remove_folder(skills: Dir, rows: Rows, name: str, row: Optional[Row],
-                   report: SyncReport, kept: Optional[Callable[[str], None]] = None) -> bool:
+                   report: SyncReport, kept: Optional[Keep] = None) -> bool:
     """Remove an undesired folder this code recorded writing; True when the folder is gone.
 
     Only the recorded files whose content still matches are deleted. The row becomes
@@ -750,8 +839,17 @@ def _remove_folder(skills: Dir, rows: Rows, name: str, row: Optional[Row],
     recorded for is reported `foreign-id`, and a recorded folder that carries no id (its id
     line was removed) `no-id`; either is left alone (False). A recorded folder the user
     emptied completely is this code's own, as `_materialize` treats it, and is removed. A
-    folder already gone is True. `kept` is called with the name of a recorded folder left in
-    place (`user-files-kept`, `no-id`, `foreign-id`) in the transaction that drops its row.
+    folder already gone is True. `kept` is called with a recorded folder left in place
+    (`user-files-kept`, `no-id`, `foreign-id`) in the transaction that drops its row
+    (`_drop_kept`).
+
+    Where the SKILL.md does not carry the row's id, only the folder's identity ties it to the
+    row. A folder whose identity is not the recorded one (`_replaced`: a moved checkout whose
+    path another holds), and an emptied folder whose row records none (one an older store
+    wrote, which a removal had not started on), is not known to be this code's: it is left
+    alone (`no-id` or `foreign-id`) and nothing is recorded through `kept` (False). While a
+    purge is under way (`kept` given) its rows stay, so the purge names its checkout as
+    skipped; otherwise they are dropped.
     """
     st = skills.stat(name)
     if st is None:
@@ -772,6 +870,12 @@ def _remove_folder(skills: Dir, rows: Rows, name: str, row: Optional[Row],
     with fdir:
         found = _folder_id(fdir)
         emptied = found is None and row is not None and not fdir.listdir()
+        if row is not None and found != row.item_id and (_replaced(row, st) or (
+                emptied and row.ident is None and row.state != REMOVING)):
+            report.add(name, NO_ID if found is None else FOREIGN_ID)
+            if kept is None:
+                rows.drop(name)
+            return False
         if row is None or not (found == row.item_id or emptied
                                or (row.state == REMOVING and found is None)):
             if found is not None:
@@ -779,10 +883,10 @@ def _remove_folder(skills: Dir, rows: Rows, name: str, row: Optional[Row],
             elif row is not None:
                 report.add(name, NO_ID)
             if row is not None:
-                _drop_kept(rows, name, kept)
+                _drop_kept(skills, rows, name, kept, st)
             return False
         working = row if row.state == REMOVING else rows.start_removal(row)
-        changed = remove_recorded(fdir, working.files)
+        changed = remove_recorded(fdir, working.files, _made(working))
     try:
         skills.rmdir(name)
     except OSError as exc:
@@ -796,24 +900,33 @@ def _remove_folder(skills: Dir, rows: Rows, name: str, row: Optional[Row],
         rows.drop(name)
     else:
         report.add(name, USER_FILES_KEPT)
-        _drop_kept(rows, name, kept)
+        _drop_kept(skills, rows, name, kept, st)
     return gone
 
 
-def _drop_kept(rows: Rows, name: str, kept: Optional[Callable[[str], None]]) -> None:
-    """Drop the rows of a recorded folder left in place, recording it through `kept` in the
-    same transaction: a crash between the two never loses the folder's record."""
-    rows.drop(name, also=None if kept is None else (lambda: kept(name)))
+def _drop_kept(skills: Dir, rows: Rows, name: str, kept: Optional[Keep],
+               st: Optional[os.stat_result], *states: str) -> None:
+    """Drop the rows (in `states`, or all) of a recorded folder left in place in `skills`,
+    whose `lstat` is `st` (None once it is gone), recording it through `kept` in the same
+    transaction: a crash between the two never loses the folder's record. The record names
+    the folder by the open skills folder's path and carries both identities; when the skills
+    folder's own cannot be read, OSError is raised and no row is dropped."""
+    if kept is None or st is None:
+        rows.drop(name, *states)
+        return
+    record = KeptFolder(Path(skills.path) / name, _identity(st), skills.identity())
+    rows.drop(name, *states, also=lambda: kept(record))
 
 
 def _apply(skills: Dir, rows: Rows, cfg: Config,
            desired: Dict[str, Tuple[Item, str, Dict[str, bytes]]], blocked: Set[str],
-           report: SyncReport) -> None:
+           report: SyncReport, kept: Optional[Keep] = None) -> None:
     """Remove folders that are no longer desired, then write the desired skills.
 
     A folder whose removal did not finish is skipped for the rest of the run: nothing new is
     written into it and no row is dropped; the next run retries. A failure to list the skills
-    folder propagates: the caller fails the whole run.
+    folder propagates: the caller fails the whole run. `kept` is called, as in
+    `_remove_folder`, for every recorded folder whose rows are dropped while it stays.
     """
     listed = skills.listdir()
     # A listed folder is considered only under the current prefix; a recorded one whatever
@@ -832,7 +945,7 @@ def _apply(skills: Dir, rows: Rows, cfg: Config,
                 done is None or done.item_id == wanted[0].id):
             continue
         try:
-            gone = _remove_folder(skills, rows, name, removing or done, report)
+            gone = _remove_folder(skills, rows, name, removing or done, report, kept)
         except OSError as exc:
             _record_failure(report, name, exc)
             blocked.add(name)
@@ -851,7 +964,17 @@ def _apply(skills: Dir, rows: Rows, cfg: Config,
             if skip.kind in (NO_ID, FOREIGN_ID):
                 # The folder no longer carries this item. A row naming another item was
                 # removed above, or the folder was blocked, so the rows left are this item's.
-                rows.drop(folder, DONE, PENDING)
+                # One that is not the folder written is never recorded as kept, and its rows
+                # stay while a purge is under way, as `_remove_folder` does.
+                try:
+                    done = rows.get(DONE, folder)
+                    st = skills.stat(folder) if done is not None else None
+                    if done is None or st is None or not _replaced(done, st):
+                        _drop_kept(skills, rows, folder, kept, st, DONE, PENDING)
+                    elif kept is None:
+                        rows.drop(folder, DONE, PENDING)
+                except OSError as exc:
+                    _record_failure(report, folder, exc)
         except Unsafe:
             report.add(folder, UNSAFE_PATH)
         except OSError as exc:
@@ -954,9 +1077,10 @@ def _sync_locked(conn, paths: StorePaths, repo: Repo, cfg: Config, home: Path,
             usable, skills = _skills_folder(repo, stack, bool(desired), report)
             if not usable:
                 return
-            blocked = (_settle(skills, rows, report, _purge_recorder(conn, repo, home,
-                                                                     user_skills_dir))
-                       if skills is not None else set())
+            # While a purge that started has not finished, every row dropped for a folder that
+            # stays records it, so the purge that finishes still names it.
+            kept = _purge_recorder(conn)
+            blocked = _settle(skills, rows, report, kept) if skills is not None else set()
             if learning:
                 _detect(conn, paths, repo, skills, desired, blocked, home, report, cfg)
             else:
@@ -979,7 +1103,7 @@ def _sync_locked(conn, paths: StorePaths, repo: Repo, cfg: Config, home: Path,
             if between is not None and desired and not _exclude_ok(repo, cfg, report):
                 return
             if skills is not None:
-                _apply(skills, rows, cfg, desired, blocked, report)
+                _apply(skills, rows, cfg, desired, blocked, report, kept)
     except OSError as exc:
         # A failure that stops the whole run changes no row: every previous row stands.
         report.failed = True
@@ -1003,8 +1127,7 @@ def settle(conn, repo: Repo, cfg: Config, home: Path, user_skills_dir: Path) -> 
         with ExitStack() as stack:
             _, skills = _skills_folder(repo, stack, False, report)
             if skills is not None:
-                _settle(skills, Rows(conn, repo.id, repo.root), report,
-                        _purge_recorder(conn, repo, home, user_skills_dir))
+                _settle(skills, Rows(conn, repo.id, repo.root), report, _purge_recorder(conn))
     except OSError as exc:
         _record_failure(report, ".claude/skills", exc)
     return report
@@ -1081,48 +1204,79 @@ PURGE_STARTED = "purge-started"  # `meta`: a purge started; it goes with the sto
 PURGE_KEPT = "purge-kept"  # `meta`: the folders a purge kept, named again by its retry
 
 
-def purge_kept(conn) -> List[Path]:
+def _pair(entry: Dict[str, object], first: str, second: str) -> Optional[Tuple[int, int]]:
+    a, b = entry.get(first), entry.get(second)
+    if isinstance(a, int) and isinstance(b, int) and not isinstance(a, bool) \
+            and not isinstance(b, bool):
+        return a, b
+    return None
+
+
+def kept_entry(entry: object) -> Optional[KeptFolder]:
+    """The kept folder a stored entry describes (`kept_value`); None for one of another form.
+    A bare path (an older record) has neither identity."""
+    if isinstance(entry, str):
+        return KeptFolder(Path(entry), None)
+    if not isinstance(entry, dict) or not isinstance(entry.get("folder"), str):
+        return None
+    return KeptFolder(Path(entry["folder"]), _pair(entry, "dev", "ino"),
+                      _pair(entry, "skills_dev", "skills_ino"))
+
+
+def kept_value(kept: KeptFolder) -> Dict[str, object]:
+    """The stored form of a kept folder, which `kept_entry` reads back."""
+    value = {"folder": str(kept.folder)}  # type: Dict[str, object]
+    if kept.identity is not None:
+        value.update(dev=kept.identity[0], ino=kept.identity[1])
+    if kept.skills is not None:
+        value.update(skills_dev=kept.skills[0], skills_ino=kept.skills[1])
+    return value
+
+
+def purge_kept(conn) -> List[KeptFolder]:
     """The folders recorded in `purge-kept` by a purge, this one or an earlier one that did not
     finish (their rows are gone)."""
     try:
         listed = json.loads(db.meta_get(conn, PURGE_KEPT) or "[]")
     except ValueError:
         listed = []
-    return [Path(p) for p in listed if isinstance(p, str)] if isinstance(listed, list) else []
+    found = [kept_entry(e) for e in listed] if isinstance(listed, list) else []
+    return [k for k in found if k is not None]
 
 
-def record_purge_kept(conn, folder: Path) -> None:
-    """Add a kept folder to `purge-kept` (joining the caller's transaction)."""
-    listed = purge_kept(conn)
-    if folder not in listed:
-        db.meta_set(conn, PURGE_KEPT, json.dumps([str(f) for f in listed + [folder]]))
+def record_purge_kept(conn, kept: KeptFolder) -> None:
+    """Record a kept folder in `purge-kept`, with its identities, replacing an earlier record of
+    the same path (joining the caller's transaction)."""
+    listed = [k for k in purge_kept(conn) if k.folder != kept.folder] + [kept]
+    db.meta_set(conn, PURGE_KEPT, json.dumps([kept_value(k) for k in listed]))
 
 
-def _purge_recorder(conn, repo: Repo, home: Path,
-                    user_skills_dir: Path) -> Optional[Callable[[str], None]]:
-    """The `kept` recorder a settle passes `_remove_folder` while a purge that started has not
-    finished (`purge-started` is set until its store is gone): a `removing` row that purge
-    left, settled by an ordinary run before the purge is retried, records its folder when the
-    folder is kept, so the retry still names it. None otherwise."""
-    skills = skills_dir_for(repo, home, user_skills_dir)
-    if skills is None or db.meta_get(conn, PURGE_STARTED) is None:
+def _purge_recorder(conn) -> Optional[Keep]:
+    """The `kept` recorder an ordinary run passes settle and apply while a purge that started
+    has not finished (`purge-started` is set until its store is gone): a recorded folder whose
+    rows that run drops while the folder stays (a `removing` row the purge left, a folder
+    whose id line the user removed) is recorded, so the retry still names it. None otherwise.
+    It needs no lookup of the skills folder: `_drop_kept` names the folder it drops."""
+    if db.meta_get(conn, PURGE_STARTED) is None:
         return None
-    return lambda name: record_purge_kept(conn, skills / name)
+    return lambda kept: record_purge_kept(conn, kept)
 
 
 def remove_all_learned(conn, paths: StorePaths, repo: Repo, home: Path, user_skills_dir: Path,
-                       kept: Optional[Callable[[str], None]] = None) -> SyncReport:
+                       kept: Optional[Keep] = None) -> SyncReport:
     """Remove every learned folder this code owns in the repository, under its lock.
 
     Settles first, then removes each folder with a `done` row whose id its SKILL.md carries,
     deleting only the files the row lists that still match their hashes (`removed`; a folder
     kept for the user's files is `user-files-kept`, and one whose SKILL.md no longer carries
-    the recorded id `foreign-id` or `no-id`; `kept` is called with each such folder's name
-    in the transaction that drops its row). `busy` is set, and nothing touched, when
-    the lock is held. A failed removal is an `io-error` and keeps its row for a later call.
+    the recorded id `foreign-id` or `no-id`; `kept` is called with each such folder, as a
+    `KeptFolder`, in the transaction that drops its row). `busy` is set, and nothing touched,
+    when the lock is held. A failed removal is an `io-error` and keeps its row for a later call.
     A repository whose root is gone, or that has no skills folder, has nothing to remove and
     keeps every row, so a caller can tell it was skipped (a missing or unmounted checkout
-    whose folders come back with it): a finished call drops every row it reaches.
+    whose folders come back with it): a finished call drops every row it reaches, but, when
+    `kept` is given, those of a recorded folder not known to be the one written
+    (`_remove_folder`).
     `sqlite3.Error` escapes after the lock is released, as in `sync_repo`.
     """
     report = SyncReport()

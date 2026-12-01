@@ -3,12 +3,18 @@ import os
 import sqlite3
 import stat
 import threading
+from typing import Callable, List, Optional
 from unittest import mock
 import unittest
 
 from claudalyst import db
 from claudalyst.paths import ensure_dirs
 from tests.helpers import temp_env
+
+
+def at(wall: float, clock: Optional[db.BootClock] = None) -> Callable[[], db.Reading]:
+    """A clock read that gives `wall`, with `clock` as the boot clock."""
+    return lambda: (wall, clock)
 
 
 def _child(db_path, tag, barrier):
@@ -126,6 +132,129 @@ class DbTests(unittest.TestCase):
         self.assertEqual([r[0] for r in self.conn.execute("SELECT segment_ref FROM "
                                                           "applied_segments")], ["seg-old"])
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM proposals").fetchone()[0], 0)
+
+    def test_an_older_store_opens_a_pause_for_each_paused_repository_and_moves_its_notes(self):
+        self.conn.execute("DROP TABLE pause_sessions")
+        self.conn.execute("DROP TABLE pauses")
+        for repo_id, paused, at in (("on", True, "100.5"), ("garbled", True, "soon"),
+                                    ("future", True, "1e300"), ("off", False, "50.0")):
+            db.repo_put(self.conn, db.RepoRow(repo_id, "path", repo_id, "/" + repo_id, None))
+            self.conn.execute("UPDATE repos SET paused = ? WHERE id = ?", (int(paused), repo_id))
+            self.conn.execute("INSERT INTO meta VALUES (?, ?)", ("paused-at:" + repo_id, at))
+        self.conn.execute("INSERT INTO meta VALUES ('paused-in:s1', '100.5')")  # "on"'s pause
+        self.conn.execute("INSERT INTO meta VALUES ('paused-in:s2', '7.0')")  # no open pause
+        self.conn.execute("PRAGMA user_version = %d" % (db.PAUSES_SINCE - 1))
+        db.migrate(self.conn)
+        self.assertEqual(db.pause_intervals(self.conn, ["on"], None), [(100.5, None)])
+        for repo_id in ("garbled", "future"):  # an unusable time: every record counts as paused
+            self.assertEqual(db.pause_intervals(self.conn, [repo_id], None), [(0.0, None)])
+        self.assertEqual(db.pause_intervals(self.conn, ["off"], None), [])
+        self.assertEqual(db.pause_noted(self.conn, "on"), {"s1"})
+        self.assertEqual(db.pause_intervals(self.conn, [], "s1"), [(100.5, None)])
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM meta WHERE key LIKE "
+                                           "'paused-in:%'").fetchone()[0], 0)
+
+    def test_a_session_keeps_the_pauses_of_every_repository_it_was_recorded_under(self):
+        self.conn.execute("DROP TABLE session_repos")
+        self.conn.execute("INSERT INTO sessions (session_id, transcript_path, repo_id, account, "
+                          "first_seen, last_seen) VALUES ('s1', '/t/1', 'r1', 'a', 10.0, 10.0)")
+        self.conn.execute("PRAGMA user_version = %d" % (db.SESSION_REPOS_SINCE - 1))
+        db.migrate(self.conn)
+        db.session_seen(self.conn, "s1", "/t/1", "r2", "a", 20.0)  # a later start elsewhere
+        self.assertEqual(db.session_repo(self.conn, "s1"), "r2")
+        db.pause_begin(self.conn, "r1", at(30.0))
+        db.pause_begin(self.conn, "r2", at(40.0))
+        db.pause_begin(self.conn, "r3", at(50.0))
+        self.assertEqual(db.pause_intervals(self.conn, [], "s1"), [(30.0, None), (40.0, None)])
+
+    def test_the_pause_history_only_grows(self):
+        db.pause_begin(self.conn, "r", at(10.0))
+        db.pause_begin(self.conn, "r", at(20.0))  # one is open: kept as it is
+        db.pause_note(self.conn, "r", "s")
+        db.pause_end(self.conn, "r", at(30.0))
+        db.pause_end(self.conn, "r", at(40.0))  # none is open: nothing changes
+        db.pause_note(self.conn, "r", "late")  # none is open: nothing is noted
+        db.pause_begin(self.conn, "r", at(50.0))
+        db.pause_end(self.conn, "r", at(45.0))  # a clock set back widens the pause
+        self.assertEqual(db.pause_intervals(self.conn, ["r"], None),
+                         [(10.0, 30.0), (45.0, 50.0)])
+        self.assertEqual(db.pause_noted(self.conn, "r"), set())
+        db.pause_begin(self.conn, "other", at(60.0))
+        db.pause_note(self.conn, "other", "s")  # one note per pause: the first stays
+        self.assertEqual(db.pause_noted(self.conn, "other"), {"s"})
+        self.assertEqual(db.pause_intervals(self.conn, [], "s"), [(10.0, 30.0), (60.0, None)])
+        self.assertEqual(db.pause_intervals(self.conn, [], "late"), [])
+
+    def test_a_pause_holds_the_wall_times_of_its_records_through_clock_steps_one_way(self):
+        # Paused at wall time 1000 with the boot clock at 50 and resumed at boot clock 250,
+        # the wall clock stepped at the given boot clock times by the given sizes meanwhile.
+        for repo_id, steps in (("still", ()), ("back", ((100, -300),)),
+                               ("forward", ((100, 500),)),
+                               ("back twice", ((80, -50), (150, -400)))):
+            walls = [1000.0 + (boot - 50) + sum(size for when, size in steps if when <= boot)
+                     for boot in range(50, 251)]
+            db.pause_begin(self.conn, repo_id, at(walls[0], ("boot", 50.0)))
+            db.pause_end(self.conn, repo_id, at(walls[-1], ("boot", 250.0)))
+            [(low, high)] = db.pause_intervals(self.conn, [repo_id], None)
+            self.assertTrue(all(low <= wall <= (high or 0.0) for wall in walls), repo_id)
+        # Rebooted during the pause, the clock stepped back 400 s at 10 s into the new boot,
+        # resumed at 60 s: what was written on the new boot after the step is held.
+        db.pause_begin(self.conn, "rebooted", at(1000.0, ("boot", 50.0)))
+        db.pause_end(self.conn, "rebooted", at(1100.0 + 60 - 400, ("next", 60.0)))
+        [(low, high)] = db.pause_intervals(self.conn, ["rebooted"], None)
+        self.assertTrue(low <= 1100.0 + 10 - 400 and (high or 0.0) >= 1000.0)
+
+    def test_a_closed_pause_holds_its_start_and_end_whatever_the_boot_clock_reads(self):
+        # A missing reading at either end, another boot, or a boot clock behind the one the
+        # pause began with: the boot clock may widen a pause, never narrow it.
+        readings = (None, ("boot", 10.0), ("boot", 500.0), ("next", 5.0))
+        n = 0
+        for begun in readings:
+            for ended in readings:
+                for start, end in ((100.0, 200.0), (200.0, 100.0)):
+                    n += 1
+                    repo_id = "r%d" % n
+                    db.pause_begin(self.conn, repo_id, at(start, begun))
+                    db.pause_end(self.conn, repo_id, at(end, ended))
+                    [(low, high)] = db.pause_intervals(self.conn, [repo_id], None)
+                    self.assertLessEqual(low, min(start, end), (begun, ended))
+                    self.assertGreaterEqual(high or 0.0, max(start, end), (begun, ended))
+
+    def test_a_pause_reads_its_times_under_the_write_lock(self):
+        db.repo_put(self.conn, db.RepoRow("r", "path", "r", "/r", None))
+        locked = []  # type: List[bool]
+
+        def read() -> db.Reading:
+            locked.append(self.conn.in_transaction)
+            return 10.0 * len(locked), None
+
+        db.pause_begin(self.conn, "r", read)
+        db.pause_end(self.conn, "r", read)
+        self.assertEqual(locked, [True, True])
+        self.assertEqual(db.pause_intervals(self.conn, ["r"], None), [(10.0, 20.0)])
+
+    def test_a_pause_stays_open_while_its_repository_reads_paused(self):
+        db.repo_put(self.conn, db.RepoRow("r", "path", "r", "/r", None))
+        db.pause_begin(self.conn, "r", at(10.0))
+        db.set_paused(self.conn, "r", True)  # paused again before the resume closed it
+        db.pause_end(self.conn, "r", at(20.0))
+        self.assertEqual(db.pause_intervals(self.conn, ["r"], None), [(10.0, None)])
+        db.set_paused(self.conn, "r", False)
+        db.pause_end(self.conn, "r", at(30.0))
+        self.assertEqual(db.pause_intervals(self.conn, ["r"], None), [(10.0, 30.0)])
+
+    def test_an_older_store_gains_the_pause_clock_columns_and_keeps_its_pauses(self):
+        self.conn.execute("DROP TABLE pauses")
+        self.conn.execute("CREATE TABLE pauses (id INTEGER PRIMARY KEY AUTOINCREMENT, repo_id "
+                          "TEXT NOT NULL, paused_at REAL NOT NULL, resumed_at REAL)")
+        self.conn.execute("INSERT INTO pauses (repo_id, paused_at) VALUES ('r', 100.0)")
+        self.conn.execute("PRAGMA user_version = %d" % (db.PAUSE_CLOCK_SINCE - 1))
+        db.migrate(self.conn)
+        db.pause_end(self.conn, "r", at(90.0, ("boot", 5.0)))  # its start was read on no clock
+        db.pause_begin(self.conn, "r", at(200.0, ("boot", 10.0)))
+        db.pause_end(self.conn, "r", at(150.0, ("boot", 110.0)))  # stepped back 150 s meanwhile
+        self.assertEqual(db.pause_intervals(self.conn, ["r"], None),
+                         [(90.0, 100.0), (50.0, 300.0)])
 
     def test_transaction_rolls_back(self):
         with self.assertRaises(RuntimeError):

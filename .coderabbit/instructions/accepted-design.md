@@ -34,7 +34,24 @@ billed, or a removed lesson coming back without the person acting.
 - **Same-user processes.** A process already running as the user is out of scope. The
   check-then-act windows documented in `safedir.py` and `locks.py` are known.
 - **Purge.** Purge removes the store's own subfolders recursively and keeps unknown top-level
-  entries. Store permission repair is best effort.
+  entries. Store permission repair is best effort. Known limits:
+  - On a filesystem whose `flock` fails with anything but `EOPNOTSUPP`, purge always refuses
+    as `store-busy` and the store is deleted by hand. Operations keep working there: an OS
+    lock that cannot be checked counts as held only while a purge's exclusive lock file is
+    present and its process is not known to be gone.
+  - A learned folder whose `SKILL.md` no longer carries its id is tied to its row only by
+    the folder's recorded identity (`st_dev`, `st_ino`). One with another identity (a copied
+    checkout, a path another repository holds now, a filesystem remounted with another
+    device number) is left with its rows, and purge names its checkout as skipped. An emptied
+    folder whose row predates that record is left the same way.
+  - Notices err toward naming too much. A checkout whose skills folder cannot be worked out
+    at purge time (a transient error) is named as skipped, with its learned folders left for
+    the user, rather than retried. A kept folder that is gone while its `.claude/skills`
+    folder is another one now (moved, recloned, or deleted and made again) names its checkout
+    as skipped.
+  - A purge killed after the root of a linked store and its link went, but before it printed
+    its lines, loses them: the record beside the real folder is not found through the gone
+    link, and the retry answers `not-a-store`.
 
 **Queue and retries**
 
@@ -47,20 +64,40 @@ billed, or a removed lesson coming back without the person acting.
   modification time. Bare `capture` picks the latest session of the repository on the shell's
   account, while the learn skill always passes `--session`.
 - **Pause.** While paused, session work is skipped, but folder edits are imported at resume.
-  Privacy comes first: a missed lesson is accepted, learning paused text is not. Known limits:
-  - A session whose start was never recorded, or recorded another identity of its folder (before
-    a remote was added, or while git was slow), is found at resume only in the account folders
-    the store recorded and the shell's own. One that changed during the pause loses its text
-    from before the pause.
+  Privacy comes first: a missed lesson is accepted, learning paused text is not. The guarantee
+  is the worker's pause gate. Each repository keeps a durable history of its pauses, and before
+  a segment is read for anything, the worker drops every record timed inside a pause, open or
+  closed, of the job's repository, of any repository its session was ever recorded under, or
+  of a pause the session was seen taking part in: it started there or was captured there while
+  paused, the pause looked at it, or the resume found it by the folder its transcript names
+  first. Each pause is widened by a few seconds at both edges, and once one is on record,
+  records without a readable time are dropped too. Pause and resume read their times under the
+  store's write lock, and a pause ends only once the resume's commit is visible. The gate's
+  limits: a resume stopped before it ends its pause leaves the pause open, so nothing is
+  learned there until a later resume ends it (`status` shows the repository paused meanwhile);
+  and the gate assumes the wall clock is not stepped back during a pause. The boot clock widens
+  a closed pause for some such steps; otherwise only the offsets keep the records typed after
+  one from a model. The offsets that pause and resume keep are a first defense; their limits
+  cost lessons only:
+  - A session whose start was never recorded, or recorded another identity of its folder
+    (before a remote was added, or while git was slow), and that changed during the pause
+    loses its text from before the pause.
   - A transcript replaced by a shorter file is not learned again below the paused stretch it
     reaches.
-  - A transcript replaced during the pause is detected only by its size: a range queued before
-    the replacement is read from the new file if the worker finds that file at least as long as
-    what was queued.
   - A session whose transcript a resume cannot find or `stat` ends its paused period at its next
     measurement: what it writes between the resume and then is not learned. A transcript the
     pause could not measure loses its text from before the pause too, unless the resume finds it
     unchanged since the pause.
+  - A session tied to a pause in any of these ways loses what it wrote during the pause, in
+    whichever repository it wrote it. One the resume finds by its first folder while it now
+    runs in a checkout of the repository it is recorded under (a reused path) keeps its offsets
+    there, so it loses only that.
+
+  A session belongs to the repositories it was recorded under or seen in. The gate does not
+  resolve the folder each record names: a session of another repository whose working folder
+  moves into the paused one and back, with no session start or capture there, is tied to the
+  pause only once the resume finds it by its first folder, and never when that folder is
+  elsewhere. A job of it that runs untied learns what it typed there as its own repository's.
 - **Delivery and versions.** A failed delivery after a successful apply is retried at the next
   session start; it is not a job failure. Superseded versions live in the version history.
 

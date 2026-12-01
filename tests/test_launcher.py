@@ -168,6 +168,14 @@ class TestLauncher(unittest.TestCase):
             cwd=str(ROOT / "hooks"), timeout=60)
         self.assertEqual(done.returncode, 0, done.stdout)
 
+    def test_a_cdpath_does_not_change_the_resolved_root(self):
+        _shim(self.bin, "python3", self.record)
+        done = subprocess.run(
+            ["/bin/sh", "hooks/launch.sh", "status"], input=b"",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=self.env(CDPATH=str(ROOT)), cwd=str(ROOT), timeout=60)
+        self.assertEqual(done.returncode, 0, done.stdout)
+
     def test_worker_run_prints_nothing(self):
         _shim(self.bin, "python3", self.record)
         done = self.run_hook("session-start", CLAUDALYST_WORKER="1")

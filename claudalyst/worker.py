@@ -28,9 +28,10 @@ group to ask the model about; otherwise it is finished at once (`nothing-to-merg
 A job waits (outcome `waiting-earlier`, no attempt counted) while an earlier range of the same
 session is pending or running, so a later job never commits the ledger past it. A job dropped
 after its retries commits the ledger to its end when the ledger already reaches its start, and
-otherwise leaves its range as a skip the ledger crosses once the work before it commits; that
-and the run's outcome are recorded before the job's last queue file is removed, and the next
-worker's recovery finishes a drop that was interrupted.
+otherwise leaves its range as a skip the ledger crosses once the work before it commits (a
+range queued before a ledger reset changes neither); that and the run's outcome are recorded
+before the job's last queue file is removed, and the next worker's recovery finishes a drop
+that was interrupted.
 
 Recovery keeps the outcome of work a job applied. The apply marks the job in its own transaction
 (`db.mark_job_applied`: a segment's apply, the pipeline's ledger commit, a merge's apply and
@@ -251,26 +252,27 @@ def _delay(exc: Exception, retries: int) -> float:
 
 
 def _current_generation(conn: sqlite3.Connection, job: jobs.Job) -> bool:
-    """True when the job was queued since the session's last ledger reset: its id is the one a
-    capture gives its range now (`jobs.segment_job_id`). A job queued before a reset, or one
-    whose id was replaced, is not."""
+    """True when the job was queued since the session's last ledger reset: every job of a
+    session whose ledger was never reset is, and after a reset its id is the one a capture
+    gives its range now (`jobs.segment_job_id`). A job queued before a reset is not."""
     session_id = job.session_id or ""
-    return job.id == jobs.segment_job_id(session_id, job.start_offset,
-                                         db.ledger_generation(conn, session_id))
+    generation = db.ledger_generation(conn, session_id)
+    return generation == 0 or job.id == jobs.segment_job_id(session_id, job.start_offset,
+                                                            generation)
 
 
 def _commit_dropped(conn: sqlite3.Connection, job: jobs.Job) -> None:
     """Take a dropped job's range out of the way of the session's later jobs, as it will never
-    be processed: the ledger moves to its end when it already reaches its start, across the
-    skips it reaches too (`db.ledger_reach`). Otherwise a range of the session's current
-    generation (`_current_generation`) is recorded as a skip (`db.ledger_skip_range`), crossed
-    once the work before it commits; a range queued before a reset is left alone, as it says
-    nothing about the transcript's new bytes."""
-    if not job.session_id or job.end_offset is None:
+    be processed. A range of the session's current generation (`_current_generation`) moves
+    the ledger to its end when the ledger already reaches its start, across the skips it
+    reaches too (`db.ledger_reach`), and is otherwise recorded as a skip
+    (`db.ledger_skip_range`), crossed once the work before it commits. A range queued before a
+    reset is left alone either way, as it says nothing about the transcript's new bytes."""
+    if not job.session_id or job.end_offset is None or not _current_generation(conn, job):
         return
     if db.ledger_reach(conn, job.session_id) >= job.start_offset:
         db.ledger_commit(conn, job.session_id, job.end_offset, None)
-    elif _current_generation(conn, job):
+    else:
         db.ledger_skip_range(conn, job.session_id, job.start_offset, job.end_offset)
 
 
@@ -418,9 +420,11 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
             return "dropped"
         log(paths, "job-lost", job=job.id, step="drop")
         return "lost"
-    if job.kind == "merge" and _close_applied_run(conn, job, clock()):
-        # An earlier attempt applied the merge and stopped, or failed, before its done write:
-        # asked again, the model would judge what is left of the group.
+    if job.kind == "merge" and (_close_applied_run(conn, job, clock())
+                                or _run_outcome(conn, job.id) == "done"):
+        # An earlier attempt applied the merge and stopped, or failed, before its done write,
+        # or recorded it done and stopped before its queue file went: asked again, the model
+        # would judge what is left of the group.
         if jobs.finish(paths, c):
             outcome = "done"
         else:

@@ -1,4 +1,5 @@
 import errno
+import sqlite3
 import unittest
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List
@@ -558,6 +559,11 @@ class RestoreFitTest(ReviewCase):
         self.assertIn(got(self.conn, old.id).status, items.LIVE)
 
 
+def queued_revisions(conn: sqlite3.Connection, grouped: List[items.Item]) -> Dict[str, int]:
+    """The revisions a merge job records for its items when it is queued."""
+    return {i.id: got(conn, i.id).revision for i in grouped}
+
+
 class RestoreMergeTest(ReviewCase):
     def merged(self):
         """A kept rule with two absorbed rules, merged through the merge job."""
@@ -572,7 +578,8 @@ class RestoreMergeTest(ReviewCase):
         answer = {"merges": [{"keep": keep.id, "absorb": [one.id, two.id], "old": None,
                               "new": None, "about": "repo"}]}
         job = Job(id="m", kind="merge", account="default", cwd="", repo_id="", env_tag="",
-                  payload={"key": "group:x", "ids": [keep.id, one.id, two.id]})
+                  payload={"key": "group:x", "ids": [keep.id, one.id, two.id],
+                           "revisions": queued_revisions(self.conn, [keep, one, two])})
         upkeep.process_merge(job, Deps(paths=self.env.paths, conn=self.conn, cfg=Config(),
                                        runner=ScriptedRunner([answer]), clock=lambda: 1.0,
                                        home=str(self.env.home)))
@@ -611,7 +618,8 @@ class UndoFitTest(ReviewCase):
         answer = {"merges": [{"keep": keep.id, "absorb": [i.id for i in absorbed], "old": None,
                               "new": None, "about": "repo"}]}
         job = Job(id="m", kind="merge", account="default", cwd="", repo_id="", env_tag="",
-                  payload={"key": "group:x", "ids": [keep.id] + [i.id for i in absorbed]})
+                  payload={"key": "group:x", "ids": [keep.id] + [i.id for i in absorbed],
+                           "revisions": queued_revisions(self.conn, [keep] + absorbed)})
         upkeep.process_merge(job, Deps(paths=self.env.paths, conn=self.conn, cfg=Config(),
                                        runner=ScriptedRunner([answer]), clock=lambda: 1.0,
                                        home=str(self.env.home)))
@@ -908,6 +916,19 @@ class SaveSkillTest(ReviewCase):
         items.set_status(self.conn, s.id, "unconfirmed")
         v = review.save(self.conn, self.env.paths, s.id, dict(fields), self.ctx(s))
         self.assertEqual((v.ok, v.reason), (False, "stale"))  # the item changed since
+
+    def test_a_busy_store_after_a_committed_change_leaves_its_files_pending(self):
+        s = self.skill()
+        fields = review.edit_fields(s)
+        fields["description"] = "Use when publishing a library"
+        busy = sqlite3.OperationalError("database is locked")
+        with mock.patch.object(items, "do_files", side_effect=busy):
+            v = review.save(self.conn, self.env.paths, s.id, dict(fields), self.ctx(s))
+            self.assertEqual((v.ok, v.reason), (True, review.FILES_PENDING))
+            other = self.skill(name="other-skill")
+            self.assertEqual(review.confirm(self.conn, [other.id], paths=self.env.paths),
+                             [other.id])
+        self.assertEqual(got(self.conn, other.id).status, "confirmed")
 
     def test_a_retry_is_checked_like_a_fresh_request(self):
         s = self.skill()

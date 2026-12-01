@@ -2,15 +2,17 @@ import dataclasses
 import errno
 import json
 import unittest
+from contextlib import closing
 from pathlib import Path
 from typing import Any, List
 from unittest import mock
 
 from claudalyst import db, deliver, items, safedir, sync
-from claudalyst.config import Config, load_config
+from claudalyst.config import INITIALIZED, Config, load_config
 from claudalyst.identity import resolve_repo
 from claudalyst.locks import Lock
 from tests.helpers import fake_repo, fake_worktree, temp_env
+from tests.test_hook import HookCase
 
 CFG = Config()
 
@@ -394,6 +396,103 @@ class MirrorTest(DeliverCase):
         folder = self.env.paths.skills / item.id
         self.assertTrue((folder / "new.md").exists())
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM file_work").fetchone()[0], 1)
+
+
+class SessionStartSettingsTest(HookCase):
+    """A session start shows and learns under the settings its delivery read, not under the
+    hook's own copy (defaults after a failed read, or a choice changed since)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.root, self.repo_id = self.repo("a")
+        self.x = items.Item(id=items.new_id("skill"), kind="skill", status="confirmed",
+                            user_scope=False, repos=[self.repo_id], requirements=[],
+                            origin_repo=self.repo_id, name="build-check",
+                            description="Use when building",
+                            body=("## When to use\nWhen building.\n\n## Steps\n1. Build.\n\n"
+                                  "## Pitfalls\n- Avoid a, because b.\n\n## Verification\n"
+                                  "Check it."))
+        with closing(self.te.conn()) as conn:
+            items.put(conn, self.x)
+
+    def start(self, cfg: Config) -> str:
+        return self.capture(self.payload(self.root, "s1", self.transcript("s1", 1)),
+                            "session-start", self.ctx(cfg=cfg))
+
+    def tie_a_rule(self) -> None:
+        rule = items.Item(id=items.new_id("rule"), kind="rule", status="confirmed",
+                          user_scope=False, repos=[self.repo_id], requirements=[],
+                          origin_repo=self.repo_id, text="Check the lockfile first.",
+                          tied_to=self.x.name)
+        with closing(self.te.conn()) as conn:
+            items.put(conn, rule)
+
+    def assert_names_the_folder_on_disk(self, out: str) -> None:
+        [folder] = [p.name for p in (self.root / ".claude" / "skills").iterdir()]
+        self.assertIn("When using `%s`" % folder, out)
+
+    def test_a_tied_rule_names_the_folder_delivery_wrote(self) -> None:
+        self.tie_a_rule()
+        self.te.paths.config.write_text(json.dumps({"prefix": "my-", INITIALIZED: True}),
+                                        encoding="utf-8")
+        out = self.start(Config())  # the hook's own read fell back to the defaults
+        [folder] = [p.name for p in (self.root / ".claude" / "skills").iterdir()]
+        self.assertIn("`%s`" % folder, out)
+        self.assertNotIn("`%s`" % (Config().prefix + self.x.name), out)
+
+    def test_a_busy_lock_names_the_folder_an_earlier_delivery_wrote(self) -> None:
+        self.tie_a_rule()
+        self.start(Config())
+        self.te.paths.config.write_text(json.dumps({"prefix": "my-", INITIALIZED: True}),
+                                        encoding="utf-8")
+        lock = Lock(sync.lock_path(self.te.paths, self.repo_id), 600.0)
+        self.assertTrue(lock.acquire())
+        self.addCleanup(lock.release)
+        for cfg in (Config(prefix="my-"), Config()):  # the hook's read succeeded, or failed
+            self.assert_names_the_folder_on_disk(self.start(cfg))
+
+    def test_a_busy_lock_never_names_a_recorded_folder_that_is_gone(self) -> None:
+        self.tie_a_rule()
+        keep = dataclasses.replace(self.x, id=items.new_id("skill"), name="zz-keep")
+        with closing(self.te.conn()) as conn:
+            items.put(conn, keep)
+        self.te.paths.config.write_text(json.dumps({"prefix": "a-", INITIALIZED: True}),
+                                        encoding="utf-8")
+        self.start(Config())
+        with closing(self.te.conn()) as conn:  # paused: the deleted folder's row is kept
+            db.set_paused(conn, self.repo_id, True)
+        skills_dir = self.root / ".claude" / "skills"
+        md = skills_dir / ("a-" + self.x.name) / "SKILL.md"
+        md.unlink()
+        md.parent.rmdir()
+        self.te.paths.config.write_text(json.dumps({"prefix": "my-", INITIALIZED: True}),
+                                        encoding="utf-8")
+        self.start(Config())
+        lock = Lock(sync.lock_path(self.te.paths, self.repo_id), 600.0)
+        self.assertTrue(lock.acquire())
+        self.addCleanup(lock.release)
+        out = self.start(Config(prefix="my-"))
+        [line] = [line for line in out.splitlines() if "When using" in line]
+        named = line.split("`")[1]
+        self.assertTrue((skills_dir / named / "SKILL.md").is_file(), line)
+
+    def test_an_unreadable_config_names_the_folder_an_earlier_delivery_wrote(self) -> None:
+        self.tie_a_rule()
+        self.te.paths.config.write_text(json.dumps({"prefix": "my-", INITIALIZED: True}),
+                                        encoding="utf-8")
+        self.start(Config())
+        with mock.patch.object(deliver, "current_choices", return_value=None):
+            self.assert_names_the_folder_on_disk(self.start(Config()))
+
+    def test_an_exclusion_cleared_before_delivery_read_it_does_not_skip_an_edit(self) -> None:
+        self.start(Config())
+        md = self.root / ".claude" / "skills" / (Config().prefix + self.x.name) / "SKILL.md"
+        md.write_text(md.read_text(encoding="utf-8").replace("1. Build.", "1. Build twice."),
+                      encoding="utf-8")
+        self.start(Config(exclude_globs=("example.com/org/*",)))  # cleared since the hook read
+        with closing(self.te.conn()) as conn:
+            stored = items.get(conn, self.x.id)
+        self.assertIn("Build twice", stored.body if stored else "")
 
 
 if __name__ == "__main__":

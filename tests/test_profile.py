@@ -823,11 +823,65 @@ class TestConsistentReads(ProfileCase):
                       "const quote = %s;\nexport default {solidity: \"0.8.24\"};\n" % regex)
                 self.assertIn("solc:0.8", profile.scan(self.root).tags)
 
+    def test_a_regex_literal_after_an_expression_keyword_is_recognized(self):
+        for keyword in ("return", "typeof", "case", "throw", "else", "in", "yield", "await"):
+            with self.subTest(keyword=keyword):
+                write(self.root, "hardhat.config.js",
+                      "function f(text) { %s /'/.test(text); }\n"
+                      "module.exports = {solidity: \"0.8.24\"};\n" % keyword)
+                self.assertIn("solc:0.8", profile.scan(self.root).tags)
+
+    def test_a_regex_after_of_in_a_for_header_is_recognized(self):
+        for header in ("for (const m of /'/.exec(s) || []) {}",
+                       "for (const [a, b] of /'/g[Symbol.matchAll](s)) {}",
+                       "for await (x of /'/.exec(s)) {}"):
+            with self.subTest(header=header):
+                write(self.root, "hardhat.config.js",
+                      "%s\nmodule.exports = {solidity: \"0.8.24\"};\n" % header)
+                self.assertIn("solc:0.8", profile.scan(self.root).tags)
+
+    def test_a_division_by_a_variable_named_of_is_not_a_regex(self):
+        write(self.root, "hardhat.config.js",
+              "const of = 4;\nconst half = 10 / of / 2; // it's half\n"
+              "module.exports = {solidity: \"0.8.24\"};\n")
+        self.assertIn("solc:0.8", profile.scan(self.root).tags)
+
+    def test_a_division_after_a_property_named_like_a_keyword_is_not_a_regex(self):
+        write(self.root, "hardhat.config.js",
+              "const n = box.return / 2; const s = 'a/b';\n"
+              "const config = {solidity: \"0.8.24\"}; const m = box.return / 3;\n")
+        self.assertIn("solc:0.8", profile.scan(self.root).tags)
+
+    def test_a_division_after_a_property_name_split_from_its_dot_is_not_a_regex(self):
+        for chain in ("o.\n  in / 2 // it's", "o. delete / 2 // it's", "o?.\n return / 2 // it's",
+                      "this.#in / 2 // it's", "this.#new / 2 // it's", "o./* c */in / 2 // it's",
+                      "o. // x\n in / 2 // it's"):
+            with self.subTest(chain=chain):
+                write(self.root, "hardhat.config.js",
+                      "const r = %s\nmodule.exports = {solidity: \"0.8.24\"};\n" % chain)
+                self.assertIn("solc:0.8", profile.scan(self.root).tags)
+
+    def test_a_division_by_of_inside_a_method_named_for_is_not_a_regex(self):
+        for call in ("o.for(of / 2) // it's", "Symbol.for(of / 2) // it's",
+                     "o?. for(of / 2) // it's"):
+            with self.subTest(call=call):
+                write(self.root, "hardhat.config.js",
+                      "const of = 4; const z = %s\nmodule.exports = {solidity: \"0.8.24\"};\n" % call)
+                self.assertIn("solc:0.8", profile.scan(self.root).tags)
+
     def test_a_division_is_not_taken_for_a_regex_literal(self):
         write(self.root, "hardhat.config.js",
               "const half = (1 + 1) / 2, third = half / 3; const s = 'a';\n"
               "export default {solidity: \"0.8.24\"};\n")
         self.assertIn("solc:0.8", profile.scan(self.root).tags)
+
+    def test_a_division_after_a_postfix_increment_is_not_a_regex_literal(self):
+        for step in ("++", "--"):
+            with self.subTest(step=step):
+                write(self.root, "hardhat.config.js",
+                      "let n = 4; const x = n%s / 2;\n"
+                      "const config = {solidity: \"0.8.24\"}; const y = n / 2;\n" % step)
+                self.assertIn("solc:0.8", profile.scan(self.root).tags)
 
 
 class TestManifestDisappears(ProfileCase):
@@ -847,6 +901,24 @@ class TestManifestDisappears(ProfileCase):
         self.assertGreater(len(seen), 1)
         self.assertTrue(result.partial)
 
+    def test_a_manifest_missing_at_first_and_back_at_the_second_read_is_partial(self):
+        write(self.root, "package.json", json.dumps({"workspaces": ["pkg/*"]}))
+        write(self.root, "pkg/svc/go.mod", "module x\n\ngo 1.21\n")
+        real, seen = profile._fetch, []
+
+        def late(root, rel, *args, **kwargs):
+            if rel == "package.json":
+                seen.append(rel)
+                if len(seen) == 1:
+                    return None, profile.ABSENT
+            return real(root, rel, *args, **kwargs)
+
+        with mock.patch.object(profile, "_fetch", late):
+            result = profile.scan(self.root)
+        self.assertGreater(len(seen), 1)
+        self.assertTrue(result.partial)
+        self.assertFalse(profile.scan(self.root).partial)
+
 
 class TestReadmeAbsent(ProfileCase):
     def test_absent_only_when_nothing_failed_to_read(self):
@@ -855,6 +927,19 @@ class TestReadmeAbsent(ProfileCase):
         self.assertFalse(profile.readme_absent(self.root))
         with mock.patch.object(profile, "_fetch", return_value=(None, profile.FAILED)):
             self.assertFalse(profile.readme_absent(self.root))
+
+    def test_a_listing_cut_short_does_not_confirm_absence(self):
+        names = ("a", "b", "c", "README.md")  # the README is past the cut
+        for name in names:
+            write(self.root, name, "# Title\n")
+        with mock.patch.object(profile.Dir, "names", lambda _self: (n for n in names if (self.root / n).exists())):
+            with mock.patch.object(profile, "MAX_LIST_ENTRIES", 2):
+                self.assertFalse(profile.readme_absent(self.root))
+            with mock.patch.object(profile, "MAX_LIST_ENTRIES", 4):
+                self.assertFalse(profile.readme_absent(self.root))
+            (self.root / "README.md").unlink()
+            with mock.patch.object(profile, "MAX_LIST_ENTRIES", 3):
+                self.assertTrue(profile.readme_absent(self.root))
 
 
 if __name__ == "__main__":

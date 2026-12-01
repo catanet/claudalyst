@@ -53,6 +53,35 @@ class StoreRootTests(unittest.TestCase):
             with mock.patch.object(paths, "_account_home", return_value=fallback):
                 self.assertIsNone(home_from_env({"HOME": "rel"}))
 
+    def test_known_homes_hold_the_normalized_and_the_resolved_spelling(self):
+        with tempfile.TemporaryDirectory() as d:
+            real = Path(d).resolve() / "real"
+            (real / "alias").mkdir(parents=True)
+            link = Path(d).resolve() / "link"
+            try:
+                link.symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest("no symbolic links")
+            spelled = str(link / "alias" / "..")
+            with mock.patch.object(paths, "_account_home", return_value=None):
+                homes = paths.known_homes({"HOME": spelled})
+            for form in (spelled, str(link), str(real)):
+                self.assertIn(form, homes)
+
+    def test_known_homes_hold_the_folder_a_dot_dot_after_a_link_reaches(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            (root / "sub").mkdir()
+            try:
+                (root / "alias").symlink_to(root / "sub")
+            except (OSError, NotImplementedError):
+                self.skipTest("no symbolic links")
+            spelled = str(root / "alias" / "..")
+            with mock.patch.object(paths, "_account_home", return_value=None):
+                homes = paths.known_homes({"HOME": spelled})
+            self.assertEqual(os.path.realpath(spelled), str(root))
+            self.assertIn(str(root), homes)
+
     def test_store_root_ignores_config_dir(self):
         self.assertEqual(
             store_root({"CLAUDE_CONFIG_DIR": "/c"}, "linux", Path("/h")),
@@ -202,6 +231,12 @@ class WindowsHomeTests(unittest.TestCase):
                 mock.patch.object(paths, "Path", PureWindowsPath), \
                 mock.patch.object(paths.os.path, "isabs", lambda v: v[:1] in ("\\", "C")):
             self.assertEqual(str(home_from_env(env)), "C:\\Users\\demo")
+
+    def test_an_account_fallback_home_without_a_drive_is_not_used(self):
+        with mock.patch.object(paths.os, "name", "nt"), \
+                mock.patch.object(paths.os.path, "isabs", lambda v: v[:1] in ("\\", "C")), \
+                mock.patch.object(paths, "_account_home", return_value="\\devhome"):
+            self.assertIsNone(home_from_env({"USERPROFILE": "\\devhome"}))
 
 
 if __name__ == "__main__":

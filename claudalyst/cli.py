@@ -28,6 +28,7 @@ from typing import (Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Se
 from . import db, deliver, hook, items, lifetime, review, settings, sync
 from .accounts import Account, config_root_for, resolve_account, shell_account
 from .config import disabled, load_config
+from .fsutil import atomic_write_text
 from .gate import skip_reason
 from .identity import Repo, inside, resolve_repo
 from .locks import Lock
@@ -37,6 +38,7 @@ from .paths import (MARKER_TEXT, StorePaths, current_platform, ensure_dirs, home
                     purge_in_progress, store_paths, store_root)
 from .profile import environment_tag
 from .rules import tilde
+from .safedir import Dir
 from .scrub import scrub
 from .spawn import spawn_detached
 from .transcript import complete_size
@@ -607,20 +609,18 @@ def _skip_paused_period(conn: sqlite3.Connection, repo_id: str,
     or a capture found the repository paused) is marked
     (`hook.mark_unmeasured`), since it may have written meanwhile; any other keeps its offset
     and is never marked, and a mark an earlier resume left on it loses the size that resume
-    saw (`hook.forget_resume_size`). The notes of the pause go. A session a capture noted as
-    taking part in this pause counts as one of the repository's sessions although its start
-    recorded another identity of its folder (one with no remote yet, or known by its path
-    while git was slow)."""
-    at = db.meta_get(conn, PAUSED_AT + repo_id)
+    saw (`hook.forget_resume_size`). The notes are kept per session and pause, so a session
+    noted in another repository's pause stays noted for that resume. A session a capture
+    noted as taking part in this pause counts as one of the repository's sessions although
+    its start recorded another identity of its folder (one with no remote yet, or known by
+    its path while git was slow)."""
+    noted = db.pause_noted(conn, repo_id)
     for row in conn.execute("SELECT session_id, transcript_path, last_seen FROM sessions "
-                            "WHERE repo_id = ? OR session_id IN (SELECT substr(key, ?) "
-                            "FROM meta WHERE substr(key, 1, ?) = ? AND value = ?)",
-                            (repo_id, len(hook.PAUSED_IN) + 1, len(hook.PAUSED_IN),
-                             hook.PAUSED_IN, at)).fetchall():
+                            "WHERE repo_id = ? OR session_id IN (%s)" % db.NOTED_SESSIONS,
+                            (repo_id, repo_id)).fetchall():
         session_id = row["session_id"]
         path = Path(db.session_path(row["transcript_path"]))
-        took_part = at is not None and db.meta_get(conn, hook.PAUSED_IN + session_id) == at
-        conn.execute("DELETE FROM meta WHERE key = ?", (hook.PAUSED_IN + session_id,))
+        took_part = session_id in noted
         if paused_at is not None and row["last_seen"] < paused_at:
             try:
                 if os.stat(str(path)).st_mtime < paused_at - MTIME_SLACK_S:
@@ -658,28 +658,41 @@ def _end_paused_period(conn: sqlite3.Connection, session_id: str, path: Path) ->
     hook.mark_unfinished(conn, session_id, seen, end)
 
 
+class _Found(NamedTuple):
+    """A session `_unrecorded_sessions` found by the folder its transcript names first."""
+    session_id: str
+    path: Path
+    mtime: float
+    elsewhere: bool  # it runs in a checkout of the repository it is recorded under (`_runs_in`)
+
+
 def _unrecorded_sessions(ctx: _Context, conn: sqlite3.Connection, repo: Repo, since: float,
-                         here: Dict[str, bool]) -> List[Tuple[str, Path, float]]:
+                         here: Dict[str, bool]) -> List[_Found]:
     """The transcripts of the repository's sessions that no session start recorded under it
     (one may have found the store busy while the repository was paused, or recorded another
     identity of the same folder: one with no remote yet, or known by its path while git was
-    slow), changed at or after `since`, as `(session id, path, modification time)`. They are
-    found as `backfill` finds them, in the projects folders of every account the store
-    recorded a session for and of this shell's, by the folder each transcript names. `here`
-    keeps, for each such folder, whether it resolves to this repository, so a later scan with
-    it seldom runs git."""
+    slow), changed at or after `since`. They are found as `backfill` finds them, in the
+    projects folders of every account the store recorded a session for and of this shell's,
+    by the folder each transcript names. `here` keeps, for each such folder, whether it
+    resolves to this repository, so a later scan with it seldom runs git. A session recorded
+    under another repository whose newest records name a checkout of that repository,
+    verified now under a remote or root-commit identity (`_runs_in`), is found `elsewhere`:
+    its first folder may since hold this repository (a reused path), so its offsets are that
+    repository's, but it may have typed here during the pause all the same."""
     keys = {db.account_key(r["account"])
             for r in conn.execute("SELECT DISTINCT account FROM sessions")}
     shell = shell_account(ctx.env, ctx.home)
     if shell is not None and shell.skip_reason is None:
         keys.add(shell.key)
-    found = []  # type: List[Tuple[str, Path, float]]
+    found = []  # type: List[_Found]
     for key in sorted(keys):
         projects = config_root_for(key, ctx.home) / "projects"
         for mtime, name, path in _transcripts(projects, since):
             session_id = name[:-len(".jsonl")]
-            if (not _SESSION_ID.match(session_id)
-                    or db.session_repo(conn, session_id) == repo.id):
+            if not _SESSION_ID.match(session_id):
+                continue
+            recorded = db.session_repo(conn, session_id)
+            if recorded == repo.id:
                 continue
             cwd = _recorded_cwd(path, session_id)
             if cwd is None:
@@ -687,14 +700,26 @@ def _unrecorded_sessions(ctx: _Context, conn: sqlite3.Connection, repo: Repo, si
             if cwd not in here:
                 here[cwd] = os.path.isdir(cwd) and _belongs(cwd, repo.id)
             if here[cwd]:
-                found.append((session_id, path, mtime))
+                found.append(_Found(session_id, path, mtime, recorded is not None
+                                    and _runs_in(recorded, path, session_id)))
     return found
+
+
+def _runs_in(repo_id: str, path: Path, session_id: str) -> bool:
+    """True when the newest records of the session's transcript (`_latest_cwd`) name a folder
+    that resolves now to that repository under a remote or root-commit identity, inside its
+    top folder."""
+    latest = _latest_cwd(path, session_id)
+    if latest is None or not os.path.isdir(latest):
+        return False
+    current = resolve_repo(latest, timeout=GIT_TIMEOUT_S)
+    return current.id == repo_id and current.kind != "path" and inside(current.root, latest)
 
 
 class _Scan(NamedTuple):
     paused_at: Optional[float]  # the pause it was made for; None: not paused, nothing found
     begun: float  # when it began
-    found: List[Tuple[str, Path, float]]
+    found: List[_Found]
     here: Dict[str, bool]  # recorded folder -> resolves to this repository
 
 
@@ -720,18 +745,20 @@ def _end_unrecorded(ctx: _Context, conn: sqlite3.Connection, repo: Repo, scan: _
     before it found, and those changed since that scan began, found again here with its
     folders so git seldom runs under the lock. A scan made for another pause counts for
     nothing: all changed since this pause began are found here. A session recorded under this
-    repository since is left to `_skip_paused_period`. A note that a session takes part in
-    this pause goes; one for another repository's pause stays for that resume."""
+    repository since is left to `_skip_paused_period`, and one found `elsewhere` keeps its
+    offsets. Every session found takes part in this pause (`hook.note_paused`), so the pause
+    gate drops its records timed in the pause whichever repository its jobs name
+    (`pipeline.pause_windows`): what one found `elsewhere` typed here while paused is never
+    learned, while what it wrote before and after the pause still is."""
     same = scan.paused_at == paused_at
     since = max(scan.begun, paused_at) if same else paused_at
     late = _unrecorded_sessions(ctx, conn, repo, since - MTIME_SLACK_S, scan.here)
-    paths = {session_id: path for session_id, path, _ in (scan.found if same else []) + late}
-    at = db.meta_get(conn, PAUSED_AT + repo.id)
-    for session_id, path in paths.items():
-        if db.meta_get(conn, hook.PAUSED_IN + session_id) == at:
-            conn.execute("DELETE FROM meta WHERE key = ?", (hook.PAUSED_IN + session_id,))
-        if db.session_repo(conn, session_id) != repo.id:
-            _end_paused_period(conn, session_id, path)
+    # The latest finding of a session counts: the scan under the lock comes last.
+    found = {f.session_id: f for f in (scan.found if same else []) + late}
+    for session_id, f in found.items():
+        hook.note_paused(conn, session_id, repo.id)
+        if not f.elsewhere and db.session_repo(conn, session_id) != repo.id:
+            _end_paused_period(conn, session_id, f.path)
 
 
 def _pause(args: Sequence[str], ctx: _Context, stdout: TextIO, paused: bool) -> int:
@@ -745,35 +772,50 @@ def _pause(args: Sequence[str], ctx: _Context, stdout: TextIO, paused: bool) -> 
     `_end_unrecorded`), and clears the pause time. Pausing queues only the sessions recorded
     under it: one recorded under another identity of its folder loses its text from before
     the pause when it writes during it. The state check, the queueing and the change are one write
-    transaction, so overlapping pauses and resumes run one after another."""
+    transaction, so overlapping pauses and resumes run one after another.
+
+    Each pause is also kept in the repository's pause history (`db.pause_begin`,
+    `db.pause_end`), which the worker's pause gate reads (`pipeline.pause_windows`). Both read
+    their time once they hold the write lock. A pause starts before it queues anything or
+    commits, and ends only once the resume's commit is visible, in a transaction of its own,
+    so a record written while the pause takes effect, or while the resume's commit waits,
+    counts as paused, and a resume that waits for the lock never ends a later pause early. A
+    resume stopped between the two leaves the pause open: nothing is learned from the
+    repository's sessions until a later resume closes it, and `status` shows the repository
+    paused meanwhile."""
     if _parse(args)[0]:
         raise _Usage()
     cwd = _cwd()
     repo = resolve_repo(cwd, timeout=GIT_TIMEOUT_S)
     scan = None if paused else _scan_before_resume(ctx, repo)
-    with closing(ctx.connect()) as conn, db.transaction(conn):
-        # One write transaction from the check to the change: a second pause or resume waits
-        # for this one and then sees its result.
-        row = _ensure_repo(conn, repo)
-        was_paused = row is not None and row.paused
-        if paused and not was_paused:
-            now = time.time()
-            taking_part = []  # type: List[str]
-            if inside(repo.root, cwd):  # never queue for a folder outside its root
-                now, taking_part = _queue_before_pause(ctx, conn, repo, cwd)
-            db.meta_set(conn, PAUSED_AT + repo.id, repr(now))
-            for session_id in taking_part:
-                hook.note_paused(conn, session_id, repo.id)
-            db.set_paused(conn, repo.id, True)
-        elif not paused and was_paused:
-            paused_at = _paused_at(conn, repo.id)
-            _skip_paused_period(conn, repo.id, paused_at)
-            if paused_at is not None and scan is not None:
-                _end_unrecorded(ctx, conn, repo, scan, paused_at)
-            db.set_paused(conn, repo.id, False)
-            conn.execute("DELETE FROM meta WHERE key = ?", (PAUSED_AT + repo.id,))
-        else:
-            db.set_paused(conn, repo.id, paused)
+    with closing(ctx.connect()) as conn:
+        with db.transaction(conn):
+            # One write transaction from the check to the change: a second pause or resume
+            # waits for this one and then sees its result.
+            row = _ensure_repo(conn, repo)
+            was_paused = row is not None and row.paused
+            if paused:  # a pause already open is kept as it is
+                db.pause_begin(conn, repo.id)
+            if paused and not was_paused:
+                now = time.time()
+                taking_part = []  # type: List[str]
+                if inside(repo.root, cwd):  # never queue for a folder outside its root
+                    now, taking_part = _queue_before_pause(ctx, conn, repo, cwd)
+                db.meta_set(conn, PAUSED_AT + repo.id, repr(now))
+                for session_id in taking_part:
+                    hook.note_paused(conn, session_id, repo.id)
+                db.set_paused(conn, repo.id, True)
+            elif not paused and was_paused:
+                paused_at = _paused_at(conn, repo.id)
+                _skip_paused_period(conn, repo.id, paused_at)
+                if paused_at is not None and scan is not None:
+                    _end_unrecorded(ctx, conn, repo, scan, paused_at)
+                db.set_paused(conn, repo.id, False)
+                conn.execute("DELETE FROM meta WHERE key = ?", (PAUSED_AT + repo.id,))
+            else:
+                db.set_paused(conn, repo.id, paused)
+        if not paused:
+            db.pause_end(conn, repo.id)
     _say(stdout, ("paused " if paused else "resumed ") + repo.id)
     return 0
 
@@ -832,8 +874,11 @@ def _status(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
                 row = db.repo_get(conn, repo_id)
                 if row is None:
                     continue
+                # A pause still open counts: a resume stopped before closing it (`_pause`).
+                paused = row.paused or any(end is None for _start, end in
+                                           db.pause_intervals(conn, [row.id], None))
                 repositories.append({
-                    "id": row.id, "root": tilde(row.root, ctx.home), "paused": row.paused,
+                    "id": row.id, "root": tilde(row.root, ctx.home), "paused": paused,
                     "items": _counts(conn, "user_scope = 0 AND id IN "
                                            "(SELECT item_id FROM item_repos WHERE repo_id = ?)",
                                      (row.id,)),
@@ -924,6 +969,33 @@ def _recorded_cwd(path: Path, session_id: str) -> Optional[str]:
                     return cwd if record.get("sessionId") in (None, session_id) else None
     except OSError:
         return None
+    return None
+
+
+def _latest_cwd(path: Path, session_id: str) -> Optional[str]:
+    """The absolute folder the newest complete records of a transcript name, or None, read
+    from at most its last `HEAD_BYTES` and `HEAD_RECORDS` records as `_recorded_cwd` reads its
+    first: the newest record with a folder decides."""
+    try:
+        with open(str(path), "rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            start = max(0, size - HEAD_BYTES)
+            handle.seek(start)
+            lines = handle.read(size - start).split(b"\n")[:-1]  # the last one is unfinished
+    except OSError:
+        return None
+    for line in reversed(lines[1 if start else 0:][-HEAD_RECORDS:]):  # the first may be cut
+        try:
+            record = json.loads(line.decode("utf-8")) if len(line) < LINE_MAX else None
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        cwd = record.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            if "\x00" in cwd or not os.path.isabs(cwd):
+                return None
+            return cwd if record.get("sessionId") in (None, session_id) else None
     return None
 
 
@@ -1032,22 +1104,33 @@ def _is_terminal(stream: TextIO) -> bool:
 def _is_store(paths: StorePaths) -> bool:
     """True when the root is a store: the marker file is there, and `state.db` is either absent
     (a store that only `init` or `config set` has touched) or opens with the expected schema
-    version. Nothing is created or written. A newer schema raises `db.SchemaTooNew`."""
+    version. A root whose marker is gone is a store only while its `state.db` records a purge
+    that started (`sync.PURGE_STARTED`): a purge removes the marker before the database, so
+    one that stopped in between is still finished by a retry. Nothing is created or written.
+    A newer schema raises `db.SchemaTooNew`."""
     try:
-        if not stat.S_ISREG(os.lstat(str(paths.marker)).st_mode):
-            return False
-        with open(str(paths.marker), encoding="utf-8") as handle:
-            if handle.read(len(MARKER_TEXT) + 1) != MARKER_TEXT:
+        try:
+            marked = stat.S_ISREG(os.lstat(str(paths.marker)).st_mode)
+        except FileNotFoundError:
+            marked = False
+        else:
+            if not marked:
                 return False
+            with open(str(paths.marker), encoding="utf-8") as handle:
+                if handle.read(len(MARKER_TEXT) + 1) != MARKER_TEXT:
+                    return False
         try:
             mode = os.lstat(str(paths.db)).st_mode
         except FileNotFoundError:
-            return True
+            return marked
         if not stat.S_ISREG(mode):
             return False
         conn = sqlite3.connect(paths.db.resolve().as_uri() + "?mode=ro", uri=True)
         try:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if not marked and conn.execute("SELECT 1 FROM meta WHERE key = ?",
+                                           (sync.PURGE_STARTED,)).fetchone() is None:
+                return False
         finally:
             conn.close()
     except (OSError, sqlite3.Error):
@@ -1067,49 +1150,102 @@ def _purge_checkout(ctx: _Context, conn: sqlite3.Connection, repo_id: str, root:
     """Remove the learned folders of one checkout of a repository (`sync.remove_all_learned`);
     True when that finished. A folder left in place holds files the user changed or added
     (`user-files-kept`), or its SKILL.md no longer carries the id it recorded (`no-id`,
-    `foreign-id`): it is added to `purge-kept` in the transaction that drops its row
-    (`sync.record_purge_kept`), so a purge stopped at any point still names it once it
-    finishes (an ordinary run that settles a removal the purge left records it too). Not
-    finished when the lock was busy or a removal failed or met a link: the rows are then still
-    the record of which folders are ours."""
-    repo = _checkout_repo(conn, repo_id, root)
-    user_skills = ctx.home / ".claude" / "skills"
-    skills = sync.skills_dir_for(repo, ctx.home, user_skills)
-
-    def kept(folder: str) -> None:
-        if skills is not None:
-            sync.record_purge_kept(conn, skills / folder)
-
-    report = sync.remove_all_learned(conn, ctx.paths, repo, ctx.home, user_skills, kept)
+    `foreign-id`): it is added to `purge-kept`, with its identity and that of its skills
+    folder, in the transaction that drops its row (`sync.record_purge_kept`; the record is
+    built where the row is dropped), so a purge stopped at any point still names it once it
+    finishes (an ordinary run that drops the row of a folder that stays records it too). A
+    missing checkout, and a recorded folder that is not known to be the one written (its
+    identity is another: a moved checkout whose path another repository holds now), keep
+    their rows and are not touched, so the checkout is named as skipped. Not finished when the
+    lock was busy or a removal failed or met a link: the rows are then still the record of
+    which folders are ours."""
+    report = sync.remove_all_learned(
+        conn, ctx.paths, _checkout_repo(conn, repo_id, root), ctx.home,
+        ctx.home / ".claude" / "skills", lambda kept: sync.record_purge_kept(conn, kept))
     return not report.busy and not any(
         c.kind in (sync.UNSAFE_PATH, sync.IO_ERROR) for c in report.conflicts)
 
 
-def _still_kept(conn: sqlite3.Connection, ctx: _Context) -> List[Path]:
-    """The recorded kept folders a finished purge names: those still there, not empty, and
-    that no row records (a record that outlived a refused purge can name a folder the user
-    deleted since, or one a later sync wrote again). One the user emptied since it was kept
-    is removed here (`_removed_if_empty`), as a removal removes a recorded folder found empty."""
+def _still_kept(conn: sqlite3.Connection, also: Sequence[sync.KeptFolder] = ()
+                ) -> Tuple[List[sync.KeptFolder], List[Path]]:
+    """The recorded kept folders a finished purge names, with `also` (those a purge that
+    stopped after its database went left beside the store, `_left_beside`), and the
+    checkouts it names as skipped because a kept folder is no longer found where it was
+    kept (`_judge_kept`). A kept folder recorded by a row again is not named: its checkout's
+    purge handles it."""
     recorded = set()  # type: Set[Path]
-    user_skills = ctx.home / ".claude" / "skills"
     for repo_id, root in checkouts(conn):
-        skills = sync.skills_dir_for(_checkout_repo(conn, repo_id, root), ctx.home, user_skills)
-        if skills is not None:
-            rows = Rows(conn, repo_id, root)
-            recorded.update(skills / f for state in rows.by_state.values() for f in state)
-    return [f for f in sync.purge_kept(conn)
-            if os.path.lexists(str(f)) and f not in recorded and not _removed_if_empty(f)]
+        skills = Path(root) / ".claude" / "skills"
+        rows = Rows(conn, repo_id, root)
+        recorded.update(skills / f for state in rows.by_state.values() for f in state)
+    records = sync.purge_kept(conn)
+    seen = {k.folder for k in records}
+    return _judge_kept([k for k in records + [k for k in also if k.folder not in seen]
+                        if k.folder not in recorded])
 
 
-def _removed_if_empty(folder: Path) -> bool:
-    """Remove a recorded kept folder that is now empty; True when it went. Only a folder
-    reached without a link (its real path is the recorded one) is removed: anything else, and
-    a folder that is not empty, stays and is named."""
-    path = str(folder)
+def _judge_kept(records: Sequence[sync.KeptFolder]
+                ) -> Tuple[List[sync.KeptFolder], List[Path]]:
+    """The kept folders to name, and the checkouts to name as skipped, of `records`.
+
+    A kept folder is named while it is there and not empty (a record that outlived a refused
+    purge can name a folder the user deleted since). One the user emptied since it was kept is
+    removed here (`_removed_if_empty`), as a removal removes a recorded folder found empty. A
+    record without an identity is named while a folder is there, and never removed.
+    When the folder there is not the one kept (gone, or another identity), what decides is
+    the skills folder that held it (`_skills_moved`): the same one means the user deleted or
+    replaced the folder, which is not named; a missing or different one (the checkout moved,
+    unmounted, or replaced by another repository or clone) names the checkout as skipped,
+    since the user's files are wherever the checkout went. Nothing at such a path is touched.
+    """
+    named = []  # type: List[sync.KeptFolder]
+    missing = []  # type: List[Path]
+    for kept in records:
+        try:
+            st = os.lstat(str(kept.folder))  # type: Optional[os.stat_result]
+        except FileNotFoundError:
+            st = None
+        except OSError:
+            named.append(kept)  # it cannot be checked: named, never removed
+            continue
+        identity = kept.identity
+        if st is not None and (identity is None or (st.st_dev, st.st_ino) == identity):
+            if identity is None or not _removed_if_empty(kept.folder, identity):
+                named.append(kept)
+        elif _skills_moved(kept):
+            checkout = kept.folder.parent.parent.parent  # <checkout>/.claude/skills/<name>
+            if checkout not in missing:
+                missing.append(checkout)
+    return named, missing
+
+
+def _skills_moved(kept: sync.KeptFolder) -> bool:
+    """True when the skills folder that held a kept folder is not at its path now: it is
+    missing, it cannot be checked, or it is another folder (its identity is not the recorded
+    one). False for the same folder, and for a record without that identity (an older
+    record), whose missing folder the user is taken to have deleted."""
     try:
-        if os.path.realpath(path) != path or not stat.S_ISDIR(os.lstat(path).st_mode):
+        st = os.lstat(str(kept.folder.parent))
+    except OSError:
+        return True
+    return kept.skills is not None and (st.st_dev, st.st_ino) != kept.skills
+
+
+def _removed_if_empty(folder: Path, identity: Tuple[int, int]) -> bool:
+    """Remove a recorded kept folder that is now empty; True when it went. Only the folder that
+    was kept (its `identity`, `st_dev` and `st_ino`), reached without a link (its real path is
+    the recorded one), is removed: anything else, and a folder that is not empty, stays. The
+    removal is relative to the open parent folder (`safedir.Dir`), as every other write into a
+    checkout is."""
+    parent = str(folder.parent)
+    try:
+        if os.path.realpath(parent) != parent:
             return False
-        os.rmdir(path)
+        with Dir.root(parent) as skills:
+            st = skills.stat(folder.name)
+            if st is None or not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != identity:
+                return False
+            skills.rmdir(folder.name)
     except OSError:
         return False
     return True
@@ -1117,9 +1253,10 @@ def _removed_if_empty(folder: Path) -> bool:
 
 def _skipped_missing(conn: sqlite3.Connection, repo_id: str, root: str) -> bool:
     """True when rows of the checkout are left after its purge finished. That purge drops every
-    row it reaches, so the checkout or its skills folder was not there: moved, renamed, or
-    unmounted (an unmounted mount point can leave an empty folder). Its learned folders come
-    back with it, and the user deletes them by hand."""
+    row it reaches, so the checkout or its skills folder was not there (moved, renamed, or
+    unmounted: an unmounted mount point can leave an empty folder), or a learned folder there
+    was not the one written (another repository holds the path now). Its learned folders are
+    elsewhere or come back with it, and the user deletes them by hand."""
     return has_rows(conn, repo_id, root)
 
 
@@ -1151,13 +1288,25 @@ def _remove_folder(folder: Path) -> bool:
     return True
 
 
-def _remove_store(paths: StorePaths, release: Callable[[], None]) -> bool:
+class _Left(NamedTuple):
+    """What a purge leaves for the user: the kept folders and the skipped checkouts it names."""
+    kept: List[sync.KeptFolder]
+    missing: List[Path]
+
+
+def _remove_store(paths: StorePaths, release: Callable[[], None],
+                  database_gone: Callable[[], None], left: _Left) -> bool:
     """Remove the store's own known entries; True when none is left.
 
     `release` gives up the locks the caller holds; it is called before the `locks` folder is
-    removed, which goes last among the folders. The database and its sidecars go after all of
-    them, and the marker after those, so a store that could not be emptied is still recognized
-    by a later purge. The root itself goes only when nothing else is in it.
+    removed, which goes last among the folders. Then `left` is written beside the store
+    (`_write_left`; nothing more is removed when that fails), and the purging mark, the
+    marker, the database's sidecars and the database go, in that order, each only once the one
+    before it went: until the database goes, it holds the notices `left` describes and the
+    purge's start (`sync.PURGE_STARTED`), by which a retry recognizes the store even without
+    its marker (`_is_store`); from then on the record beside the store does, until the purge
+    that finishes has named them. `database_gone` is called once the database is removed.
+    Then the root goes (`_remove_root`).
     """
     failed = False
     for folder in (paths.skills, paths.archive, paths.logs, paths.worker_cwd,
@@ -1169,40 +1318,96 @@ def _remove_store(paths: StorePaths, release: Callable[[], None]) -> bool:
         _unlink(paths.config)
     except OSError:
         failed = True
-    if failed or _store_entries_left(paths):
+    if failed or _store_entries_left(paths) or not _write_left(paths, left):
         return False
-    # The sidecars before the database (the caller closed it, checkpointed): a sidecar that
-    # cannot go keeps the database, with the notices a retry prints.
-    for last in [Path(str(paths.db) + s) for s in ("-journal", "-wal", "-shm", "")]:
+    # The database last, its sidecars just before it (the caller closed it, checkpointed): any
+    # of these that cannot go keeps the database, with the notices a retry prints.
+    for last in [paths.purging, paths.marker] + [
+            Path(str(paths.db) + s) for s in ("-journal", "-wal", "-shm", "")]:
         try:
             _unlink(last)
         except OSError:
-            failed = True
-            break
-    if failed:
-        return False  # the marker stays while the database does, so a retry still finds a store
-    try:
-        _unlink(paths.marker)
-    except OSError:
-        failed = True
-    try:
-        _unlink(paths.purging)
-    except OSError:
-        failed = True
+            return False  # the database stays, so a retry still finds a store and its notices
+    database_gone()
+    return _remove_root(paths, left)
+
+
+def _remove_root(paths: StorePaths, left: _Left) -> bool:
+    """Remove the store root, which goes only when nothing is in it (a linked store: the real
+    folder first, then the link); True when it is gone, or when only entries that are not the
+    store's keep it. When the store's own entries came back meanwhile (a writer that does not
+    hold the store lock), it is marked as a store again, with `left` recorded, so a later
+    purge finishes and still names them (False)."""
     root = paths.root
     try:
-        if root.is_symlink():  # a linked store: the real folder first, then the link
-            root.resolve().rmdir()
+        if root.is_symlink():
+            try:
+                root.resolve().rmdir()
+            except FileNotFoundError:
+                pass  # gone already: a purge stopped between the two
             root.unlink()
         else:
             root.rmdir()
+    except FileNotFoundError:
+        pass
     except OSError:
-        # Something is left in it. When it is the store's own (a writer that does not hold
-        # the store lock), the folder is marked as a store again, so a later purge finishes.
         if _store_entries_left(paths):
-            _mark_store_again(paths)
+            _mark_store_again(paths, left)
             return False
-    return not failed
+    return True
+
+
+_LEFT_NAME = "purge-left.json"  # beside the store, in the store-lifetime lock's folder
+
+
+def _left_path(paths: StorePaths) -> Path:
+    return lifetime.lock_dir(paths) / _LEFT_NAME
+
+
+def _write_left(paths: StorePaths, left: _Left) -> bool:
+    """Record what a purge leaves (`left`) beside the store, outside its root, replacing an
+    earlier record; False when that failed."""
+    record = {"kept": [sync.kept_value(k) for k in left.kept],
+              "missing": [str(r) for r in left.missing]}
+    try:
+        atomic_write_text(_left_path(paths), json.dumps(record))
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _left_beside(paths: StorePaths) -> Optional[_Left]:
+    """What a purge recorded beside the store before it removed the store's database
+    (`_write_left`): a purge that stopped after that point left it, and the purge that
+    finishes names it and then removes it. None when no record is there. One that is there but
+    cannot be read, or is not of the form `_write_left` writes, refuses the purge as
+    `purge-incomplete` and is kept: the notices it holds are never dropped unread."""
+    path = _left_path(paths)
+    try:
+        with open(str(path), encoding="utf-8") as handle:
+            record = json.load(handle)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except (OSError, ValueError):
+        raise review.Refused("purge-incomplete")
+    kept = record.get("kept") if isinstance(record, dict) else None
+    missing = record.get("missing") if isinstance(record, dict) else None
+    if not isinstance(kept, list) or not isinstance(missing, list):
+        raise review.Refused("purge-incomplete")
+    entries = [sync.kept_entry(e) for e in kept]
+    folders = [k for k in entries if k is not None]
+    if len(folders) != len(kept) or not all(isinstance(r, str) for r in missing):
+        raise review.Refused("purge-incomplete")
+    return _Left(folders, [Path(r) for r in missing])
+
+
+def _drop_left_beside(paths: StorePaths) -> None:
+    """Remove the record beside the store once the purge that finished named it. One that
+    cannot be removed is named again by the next purge, which finds nothing else to do."""
+    try:
+        _unlink(_left_path(paths))
+    except OSError:
+        pass
 
 
 def _store_entries_left(paths: StorePaths) -> bool:
@@ -1212,18 +1417,36 @@ def _store_entries_left(paths: StorePaths) -> bool:
         paths.locks, paths.config))
 
 
-def _mark_store_again(paths: StorePaths) -> None:
-    """Write the marker and an empty database, which `_is_store` recognizes."""
+_PURGE_SKIPPED = "purge-skipped"  # `meta`: checkouts a purge named as skipped, for its retry
+
+
+def _mark_store_again(paths: StorePaths, left: _Left) -> None:
+    """Write the marker and a database recording the purge's start and what it leaves (`left`),
+    which `_is_store` recognizes and a retry names again."""
     try:
-        with open(str(paths.marker), "x", encoding="utf-8") as handle:
-            handle.write(MARKER_TEXT)
-        conn = db.connect(paths.db, BUSY_TIMEOUT_S)
         try:
+            with open(str(paths.marker), "x", encoding="utf-8") as handle:
+                handle.write(MARKER_TEXT)
+        except FileExistsError:
+            pass
+        with closing(db.connect(paths.db, BUSY_TIMEOUT_S)) as conn:
             db.migrate(conn)
-        finally:
-            conn.close()
+            with db.transaction(conn):
+                db.meta_set(conn, sync.PURGE_STARTED, "1")
+                for kept in left.kept:
+                    sync.record_purge_kept(conn, kept)
+                db.meta_set(conn, _PURGE_SKIPPED, json.dumps([str(r) for r in left.missing]))
     except (OSError, sqlite3.Error):
         pass
+
+
+def _skipped_before(conn: sqlite3.Connection) -> List[Path]:
+    """The checkouts an earlier purge named as skipped and recorded (`_mark_store_again`)."""
+    try:
+        listed = json.loads(db.meta_get(conn, _PURGE_SKIPPED) or "[]")
+    except ValueError:
+        return []
+    return [Path(r) for r in listed if isinstance(r, str)] if isinstance(listed, list) else []
 
 
 def _take_store_locks(ctx: _Context) -> Optional[List[Lock]]:
@@ -1259,36 +1482,125 @@ def _purge(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
         raise _Usage()
     if not options.get("--yes"):
         raise review.Refused("needs-yes")
-    if not _is_store(ctx.paths):
+    if not _is_store(ctx.paths) and _left_beside(ctx.paths) is None:
         raise review.Refused("not-a-store")
     # Held exclusively through the final step: no operation starts until the root is gone.
     hold = lifetime.acquire_exclusive(ctx.paths)
     if hold is None:
         raise review.Refused("store-busy")
     try:
-        kept, missing = _purge_held(ctx, hold)
+        before = _left_beside(ctx.paths)
+        if _is_store(ctx.paths):
+            left = _purge_held(ctx, hold, stdout, before)
+        elif before is not None:
+            left = _finish_purge(ctx, before, stdout)
+        else:
+            raise review.Refused("not-a-store")
+        _say(stdout, "purged")
+        _say_left(stdout, ctx, left)
+        _drop_left_beside(ctx.paths)  # named now: nothing is left to finish
     finally:
         hold()
-    _say(stdout, "purged")
-    for folder in kept:
-        _say(stdout, "kept %s: it holds files changed or added since Claudalyst wrote it; "
-                     "delete it by hand" % _shown_path(folder, ctx.home))
-    for root in missing:
-        _say(stdout, "skipped %s: the checkout or its .claude/skills folder was not found; "
-                     "delete its learned folders by hand if they come back"
-             % _shown_path(root, ctx.home))
     return 0
 
 
-def _purge_held(ctx: _Context, hold: lifetime.ExclusiveHold) -> Tuple[List[Path], List[Path]]:
+def _finish_purge(ctx: _Context, before: _Left, stdout: TextIO) -> _Left:
+    """Finish a purge that stopped after the store's database went: only the root was left to
+    remove (`_remove_left_root`; nothing that is not known to be the purge's own leftover is
+    removed, and no marker or database is written there). What it left (`before`) is judged
+    again as a finished purge judges its records (`_judge_kept`), and returned to be named."""
+    kept, went = _judge_kept(before.kept)
+    left = _Left(kept, before.missing + [r for r in went if r not in before.missing])
+    if not _remove_left_root(ctx.paths):
+        _say_left(stdout, ctx, left)
+        raise review.Refused("purge-incomplete")
+    return left
+
+
+def _remove_left_root(paths: StorePaths) -> bool:
+    """Remove the root a purge left once its database went, when the root is not a store
+    (`_is_store`); True when it is gone, or when only entries that are not the store's keep it
+    (as `_remove_root` judges a purge that did not stop). The record beside the store alone
+    never makes a folder a store: the store's own folders are removed only when each of them
+    holds nothing but empty folders (`_empty_tree`; removed with `os.rmdir`, which removes
+    nothing else), and the root only when it is then empty (a linked store: the real folder
+    first, then the link). Any other store entry (a folder that holds a file or a link, a link,
+    the configuration) is in the way, and nothing is removed (False): it may be the user's, in
+    a folder made at the root's path since."""
+    entries = [str(e) for e in (paths.skills, paths.archive, paths.logs, paths.worker_cwd,
+                                paths.jobs_pending.parent, paths.locks)]
+    try:
+        if os.path.lexists(str(paths.config)):
+            return False
+        trees = [_empty_tree(e) for e in entries if os.path.lexists(e)]
+        if any(t is None for t in trees):
+            return False
+        for tree in trees:
+            for folder in tree or ():
+                os.rmdir(folder)
+    except OSError:
+        return False
+    root = paths.root
+    try:
+        if root.is_symlink():
+            try:
+                root.resolve().rmdir()
+            except FileNotFoundError:
+                pass  # gone already: a purge stopped between the two
+            root.unlink()
+        else:
+            root.rmdir()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return not _store_entries_left(paths)
+    return True
+
+
+def _empty_tree(top: str) -> Optional[List[str]]:
+    """The folders of the tree at `top`, deepest first, when it holds folders only (no file, no
+    link, `top` itself not a link); None otherwise. An error listing it raises OSError."""
+    if os.path.islink(top) or not os.path.isdir(top):
+        return None
+    folders = []  # type: List[str]
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    for folder, subfolders, files in os.walk(top, topdown=False, onerror=fail):
+        if files or any(os.path.islink(os.path.join(folder, d)) for d in subfolders):
+            return None
+        folders.append(folder)
+    return folders
+
+
+def _say_left(stdout: TextIO, ctx: _Context, left: _Left) -> None:
+    """The lines naming what a purge left for the user to delete by hand."""
+    for kept in left.kept:
+        _say(stdout, "kept %s: it holds files changed or added since Claudalyst wrote it; "
+                     "delete it by hand" % _shown_path(kept.folder, ctx.home))
+    for root in left.missing:
+        _say(stdout, "skipped %s: Claudalyst did not find the learned folders it wrote there "
+                     "(the checkout was moved or unmounted, or another repository holds its "
+                     "path now); delete them by hand where you find them"
+             % _shown_path(root, ctx.home))
+
+
+def _purge_held(ctx: _Context, hold: lifetime.ExclusiveHold, stdout: TextIO,
+                before: Optional[_Left] = None) -> _Left:
     """The purge itself, under the exclusive store-lifetime hold, which it refreshes before
     each checkout; the learned folders kept for the user's files, with those an earlier purge
-    that did not finish kept (`_still_kept`), and the checkouts skipped because they were
-    missing while learned folders were recorded there (`_skipped_missing`).
+    that did not finish kept (`_still_kept`, and `before`, what one recorded beside the store
+    before its database went), and the checkouts skipped because they were missing or
+    replaced while learned folders were recorded there (`_skipped_missing`, and `_still_kept`
+    for a kept folder no longer found where it was kept).
     A hold found lost at a refresh (another purge took it over) stops the purge there, and
     right before the store is removed, a shared holder that got in meanwhile (`hold.confirm`)
     stops it too: both refuse it as `store-busy`, with the store and its marker kept for a
-    retry."""
+    retry. A removal that fails after the database is gone prints the kept and skipped lines
+    on `stdout` before refusing as `purge-incomplete`; the record beside the store, and the
+    store marked again when its entries came back, keep them for the retry (`_remove_store`).
+    """
     locks = _take_store_locks(ctx)
     if locks is None:
         raise review.Refused("store-busy")
@@ -1300,11 +1612,13 @@ def _purge_held(ctx: _Context, hold: lifetime.ExclusiveHold) -> Tuple[List[Path]
     try:
         _mark_purging(ctx.paths)
         complete = True
-        missing = []  # type: List[Path]
         with closing(ctx.connect()) as conn:
-            # Until the store is gone, an ordinary run that settles a removal this purge left
-            # records a folder it keeps (`sync._purge_recorder`), so a retry still names it.
+            # Until the store is gone, an ordinary run that drops the row of a folder that stays
+            # records it (`sync._purge_recorder`), so a retry still names it.
             db.meta_set(conn, sync.PURGE_STARTED, "1")
+            missing = _skipped_before(conn)
+            if before is not None:
+                missing.extend(r for r in before.missing if r not in missing)
             for repo_id, root in checkouts(conn):  # a main checkout, its work trees, clones
                 if not hold.refresh():
                     raise review.Refused("store-busy")
@@ -1312,14 +1626,20 @@ def _purge_held(ctx: _Context, hold: lifetime.ExclusiveHold) -> Tuple[List[Path]
                 complete = done and complete
                 if done and Path(root) not in missing and _skipped_missing(conn, repo_id, root):
                     missing.append(Path(root))
-            kept = _still_kept(conn, ctx)
+            kept, went = _still_kept(conn, before.kept if before is not None else ())
+            missing.extend(r for r in went if r not in missing)
             # Everything into the database file, so its sidecars can go first.
             complete = _checkpointed(conn) and complete
+        left = _Left(kept, missing)
         if not hold.confirm():
             raise review.Refused("store-busy")
-        if not complete or not _remove_store(ctx.paths, release):
+        gone = []  # type: List[bool]
+        if not complete or not _remove_store(ctx.paths, release, lambda: gone.append(True),
+                                             left):
+            if gone:  # the database went: named here too, in case the store was not marked
+                _say_left(stdout, ctx, left)
             raise review.Refused("purge-incomplete")
-        return kept, missing
+        return left
     finally:
         release()
         try:

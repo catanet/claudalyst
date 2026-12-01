@@ -451,6 +451,13 @@ class BudgetAndQueueTests(WorkerCase):
         db.ledger_commit(self.conn, sid, 150, None)
         self.assertEqual(db.ledger_get(self.conn, sid).offset, 150)
 
+    def test_a_range_from_before_a_reset_dropped_once_its_start_is_reached_moves_nothing(self):
+        sid = self.builder.session_id
+        db.ledger_reset(self.conn, sid, 0)  # the transcript shrank
+        db.ledger_commit(self.conn, sid, 150, None)  # its replacement is learned through 150
+        self.drop_range(100, 200, generation=0)
+        self.assertEqual(db.ledger_get(self.conn, sid).offset, 150)
+
     def test_a_dropped_run_row_is_not_taken_off_a_retried_jobs_count(self):
         now = time.time()
         db.run_closed(self.conn, "job-1", ACCOUNT, self.repo.id, now - 10, "dropped", "x", now)
@@ -679,8 +686,8 @@ class BudgetAndQueueTests(WorkerCase):
         self.assertEqual(self.pending() + self.running(), [])
         row = self.run_row(job_id)
         self.assertIsNotNone(row["finished"])
-        if not partial:
-            self.assertEqual((row["outcome"], row["reason"]), ("done", None))
+        self.assertEqual((row["outcome"], row["reason"]),
+                         ("done", worker.PARTIAL_REASON if partial else None))
         self.assertIn(job_id, db.jobs_counted_since(self.conn, ACCOUNT, 0.0))
         self.assertFalse(db.job_applied(self.conn, job_id))
         self.assertEqual(job_id in self.listed_failures(), partial)
@@ -695,8 +702,10 @@ class BudgetAndQueueTests(WorkerCase):
     def test_a_segment_applied_on_an_earlier_attempt_stays_applied_when_its_last_one_fails(self):
         self.stop_after_a_segment_applied(worker.MAX_RETRIES - 1)
         # Recovered and run again on its last attempt, which fails after the model calls.
-        with mock.patch.object(deliver, "deliver_safely", side_effect=RuntimeError("boom")):
+        with mock.patch.object(deliver, "deliver_safely",
+                               side_effect=RuntimeError("boom")) as delivered:
             self.work(runner=ScriptedRunner([]), clock=self.later(3 * 3600))
+        delivered.assert_called()  # the failure is the injected one, not a missing answer
         self.assert_closed_as_applied("job-1", partial=True)
 
     def test_a_job_that_applied_some_segments_stays_a_failure_and_a_complete_one_does_not(self):
@@ -751,12 +760,7 @@ class BudgetAndQueueTests(WorkerCase):
                 raise sqlite3.OperationalError("disk I/O error")
             return real(conn, job_id, outcome, *args)
 
-        # Three similar rules: what is left of the group after the merge is still a group.
-        keep, gone, _rest = self.merge_job(texts=("Run the formatter before every commit.",
-                                                  "Run the formatter before each commit.",
-                                                  "Run the formatter before any commit."))
-        answer = {"merges": [{"keep": keep.id, "absorb": [gone.id], "old": None, "new": None,
-                              "about": "repo"}]}
+        gone, _rest, answer = self.three_rule_merge()
         with mock.patch.object(db, "run_finished", fail_done_once):
             self.work(runner=ScriptedRunner([answer]))
         self.assertEqual([j["id"] for j in self.pending()], ["m1"])  # to be tried again
@@ -767,6 +771,28 @@ class BudgetAndQueueTests(WorkerCase):
         stored = items.get(self.conn, gone.id)
         assert stored is not None
         self.assertEqual(stored.status, "archived")
+
+    def three_rule_merge(self):
+        """Three similar rules, whose remaining two still form a group after the first is
+        merged, and the answer that merges one of them; returns (absorbed, rest, answer)."""
+        keep, gone, rest = self.merge_job(texts=("Run the formatter before every commit.",
+                                                 "Run the formatter before each commit.",
+                                                 "Run the formatter before any commit."))
+        return gone, rest, {"merges": [{"keep": keep.id, "absorb": [gone.id], "old": None,
+                                        "new": None, "about": "repo"}]}
+
+    def test_a_merge_recorded_done_is_not_asked_again_when_its_queue_file_survived(self):
+        _gone, rest, answer = self.three_rule_merge()
+        with mock.patch.object(jobs, "finish", side_effect=SystemExit(1)), \
+                self.assertRaises(SystemExit):
+            self.work(runner=ScriptedRunner([answer]))
+        runner = ScriptedRunner([RunnerError("bad answer")])
+        self.work(runner=runner, clock=self.later(3 * 3600))  # recovery reclaims the claim
+        self.assertEqual(runner.calls, [])
+        self.assert_closed_as_applied("m1")
+        stored = items.get(self.conn, rest.id)
+        assert stored is not None
+        self.assertIn(stored.status, items.LIVE)
 
     def test_a_merge_applied_before_its_worker_stopped_is_closed_as_done(self):
         real = db.run_finished
