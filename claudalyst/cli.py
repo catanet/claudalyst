@@ -744,7 +744,8 @@ def _end_unrecorded(ctx: _Context, conn: sqlite3.Connection, repo: Repo, scan: _
     session start recorded under this repository (`_unrecorded_sessions`): those the scan
     before it found, and those changed since that scan began, found again here with its
     folders so git seldom runs under the lock. A scan made for another pause counts for
-    nothing: all changed since this pause began are found here. A session recorded under this
+    nothing, its folders included: all changed since this pause began are found here, and
+    their folders are resolved again. A session recorded under this
     repository since is left to `_skip_paused_period`, and one found `elsewhere` keeps its
     offsets. Every session found takes part in this pause (`hook.note_paused`), so the pause
     gate drops its records timed in the pause whichever repository its jobs name
@@ -752,7 +753,8 @@ def _end_unrecorded(ctx: _Context, conn: sqlite3.Connection, repo: Repo, scan: _
     learned, while what it wrote before and after the pause still is."""
     same = scan.paused_at == paused_at
     since = max(scan.begun, paused_at) if same else paused_at
-    late = _unrecorded_sessions(ctx, conn, repo, since - MTIME_SLACK_S, scan.here)
+    late = _unrecorded_sessions(ctx, conn, repo, since - MTIME_SLACK_S,
+                                scan.here if same else {})
     # The latest finding of a session counts: the scan under the lock comes last.
     found = {f.session_id: f for f in (scan.found if same else []) + late}
     for session_id, f in found.items():
@@ -979,12 +981,14 @@ def _latest_cwd(path: Path, session_id: str) -> Optional[str]:
     try:
         with open(str(path), "rb") as handle:
             size = handle.seek(0, os.SEEK_END)
-            start = max(0, size - HEAD_BYTES)
+            # From the byte before the window: the first piece is then the rest of a line the
+            # window cuts, or nothing when the window starts at a line.
+            start = max(0, size - HEAD_BYTES - 1)
             handle.seek(start)
             lines = handle.read(size - start).split(b"\n")[:-1]  # the last one is unfinished
     except OSError:
         return None
-    for line in reversed(lines[1 if start else 0:][-HEAD_RECORDS:]):  # the first may be cut
+    for line in reversed(lines[1 if start else 0:][-HEAD_RECORDS:]):
         try:
             record = json.loads(line.decode("utf-8")) if len(line) < LINE_MAX else None
         except (ValueError, RecursionError):
@@ -1337,7 +1341,9 @@ def _remove_root(paths: StorePaths, left: _Left) -> bool:
     folder first, then the link); True when it is gone, or when only entries that are not the
     store's keep it. When the store's own entries came back meanwhile (a writer that does not
     hold the store lock), it is marked as a store again, with `left` recorded, so a later
-    purge finishes and still names them (False)."""
+    purge finishes and still names them (False). A root that cannot be removed for another
+    reason, with none of the store's entries in it, is True as well: the purge that finished
+    names it (`_say_root_left`), since a retry cannot remove it either."""
     root = paths.root
     try:
         if root.is_symlink():
@@ -1498,6 +1504,7 @@ def _purge(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
             raise review.Refused("not-a-store")
         _say(stdout, "purged")
         _say_left(stdout, ctx, left)
+        _say_root_left(stdout, ctx)
         _drop_left_beside(ctx.paths)  # named now: nothing is left to finish
     finally:
         hold()
@@ -1584,6 +1591,21 @@ def _say_left(stdout: TextIO, ctx: _Context, left: _Left) -> None:
                      "(the checkout was moved or unmounted, or another repository holds its "
                      "path now); delete them by hand where you find them"
              % _shown_path(root, ctx.home))
+
+
+def _say_root_left(stdout: TextIO, ctx: _Context) -> None:
+    """The line naming the store root when a finished purge emptied it but could not remove it
+    (its parent folder, or the link's, does not allow it, or it is a mount point): no retry can
+    remove it either, so the purge ends there and the user removes it by hand. A root still
+    holding entries that are not the store's stays as the user's, unnamed."""
+    root = str(ctx.paths.root)
+    try:
+        if not os.path.lexists(root) or (os.path.isdir(root) and os.listdir(root)):
+            return
+    except OSError:
+        pass  # it is there, and cannot be listed: named
+    _say(stdout, "left %s: Claudalyst emptied the store folder but could not remove it; "
+                 "delete it by hand" % _shown_path(ctx.paths.root, ctx.home))
 
 
 def _purge_held(ctx: _Context, hold: lifetime.ExclusiveHold, stdout: TextIO,

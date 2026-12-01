@@ -52,7 +52,9 @@ the offsets' defenses; the guarantee is the pause gate: before a segment is read
 every record timed inside a pause, open or closed, of the job's repository, of any repository
 its session was recorded under, or that its session took part in (`pause_windows`) is dropped,
 and while there is any such pause on record, every record without a readable time too
-(`unpaused`). The README
+(`unpaused`). The gate is read again before each model call and the apply: a pause recorded
+meanwhile that covers a record it let through ends the segment as a pause found before apply
+does. The README
 opening is scrubbed before it enters the screen prompt, a purpose is taken only from a screen
 that was shown it and only when at least 80% of its content words (four or more letters) are
 words of that opening, and the stored purpose is cleared once the README is gone, by any segment
@@ -316,11 +318,30 @@ def _epoch(ts: Optional[str]) -> Optional[float]:
     return when.timestamp()
 
 
+class _Paused(Exception):
+    """The segment ends here as `paused`: the repository is paused for its job (`paused_for`),
+    or a pause recorded since the segment passed the gate covers one of its records."""
+
+
+@dataclass
+class _GatedRunner:
+    """A runner that calls `check` right before each model call."""
+    check: Callable[[], None]
+    runner: ModelRunner
+
+    def run(self, prompt: str, *, model: str, effort: str, schema: dict,
+            timeout: float) -> dict:
+        self.check()
+        return self.runner.run(prompt, model=model, effort=effort, schema=schema,
+                               timeout=timeout)
+
+
 class _Segment:
     """The state of one segment while it runs."""
 
     def __init__(self, events: List[Event], repo: Repo, job: Job, ref: str, deps: Deps) -> None:
         # The pause gate: no record timed in a pause goes any further, to a prompt or a count.
+        # It is read again right before each model call and the apply (`_hold_gate`).
         self.events = unpaused(events, pause_windows(deps.conn, job))
         self.withheld = len(events) - len(self.events)
         events = self.events
@@ -328,6 +349,7 @@ class _Segment:
         self.job = job
         self.ref = ref
         self.deps = deps
+        self.runner = _GatedRunner(self._hold_gate, deps.runner)  # type: ModelRunner
         self.cfg = deps.cfg
         self.dropped = []  # type: List[str]
         self.condensed = Condensed(text="")
@@ -347,6 +369,13 @@ class _Segment:
 
     def _log(self, event: str, **fields: Any) -> None:
         log(self.deps.paths, event, segment=self.ref, job=self.job.id, repo=self.repo.id, **fields)
+
+    def _hold_gate(self) -> None:
+        """Raise `_Paused` when the pauses on record now (`pause_windows`) withhold a
+        record that passed the gate: a pause recorded since then covers it, so no more of the
+        segment goes to a model or the store."""
+        if len(unpaused(self.events, pause_windows(self.deps.conn, self.job))) < len(self.events):
+            raise _Paused()
 
     def _drop_candidate(self, chunk: int, index: int, reason: str) -> None:
         self._log("candidate-dropped", stage="provenance", chunk=chunk, candidate=index,
@@ -411,8 +440,8 @@ class _Segment:
                 skills=[i for i in scope if i.kind == "skill"],
                 rules=[i for i in scope if i.kind == "rule"], elsewhere=self.elsewhere,
                 tombstones=tombstones, hint=self.job.hint, removed_items=removed))
-            answer = self.deps.runner.run(prompt, model=cfg.screen_model, effort=cfg.screen_effort,
-                                          schema=SCREEN_SCHEMA, timeout=cfg.model_timeout_s)
+            answer = self.runner.run(prompt, model=cfg.screen_model, effort=cfg.screen_effort,
+                                     schema=SCREEN_SCHEMA, timeout=cfg.model_timeout_s)
             candidates = parse_candidates(answer, position)
             # Only the user lines this chunk shows count as evidence for its candidates.
             numbers = user_line_numbers(text)
@@ -490,8 +519,8 @@ class _Segment:
             rules_in_scope=[i for i in scope if i.kind == "rule"], claude_md=claude_md,
             memory_index=memory, tags=tags, feedback=feedback,
             purpose=_repo_row(conn, self.repo).purpose))
-        answer = self.deps.runner.run(prompt, model=cfg.write_model, effort=cfg.write_effort,
-                                      schema=WRITE_SCHEMA, timeout=cfg.model_timeout_s)
+        answer = self.runner.run(prompt, model=cfg.write_model, effort=cfg.write_effort,
+                                 schema=WRITE_SCHEMA, timeout=cfg.model_timeout_s)
         return parse_write_answer(answer, len(kept))
 
     def _op_context(self) -> OpContext:
@@ -665,7 +694,7 @@ class _Segment:
         enabled); a skill that fails is dropped with the test's reason. Runner errors propagate."""
         out = []  # type: List[Operation]
         for op in ops:
-            reason = trigger_test(op, self.deps.runner, self.cfg) if isinstance(op, CreateSkill) else None
+            reason = trigger_test(op, self.runner, self.cfg) if isinstance(op, CreateSkill) else None
             if reason is None:
                 out.append(op)
             else:
@@ -730,6 +759,18 @@ class _Segment:
         if not self.condensed.chunks:
             self._log("segment-skipped", reason="empty")
             return SegmentResult("skipped", "empty")
+        try:
+            return self._learn()
+        except _Paused:
+            self._log("segment-skipped", reason="paused")
+            return SegmentResult("skipped", "paused", dropped=self.dropped)
+
+    def _learn(self) -> SegmentResult:
+        """Screen, write, check and apply the condensed segment. A pause found just before the
+        apply (`paused_for`), or one recorded since the gate that covers a record it let
+        through (`_hold_gate`, right before each model call and the apply), ends it as
+        `paused`."""
+        deps, cfg = self.deps, self.cfg
         kept = self._screen()
         if not kept:
             self._log("segment-finished", status="nothing", reason="no-candidates")
@@ -743,8 +784,8 @@ class _Segment:
             self._log("segment-finished", status="nothing", reason="no-operations")
             return SegmentResult("nothing", "no-operations", dropped=self.dropped)
         if self._paused():
-            self._log("segment-skipped", reason="paused")
-            return SegmentResult("skipped", "paused", dropped=self.dropped)
+            raise _Paused()
+        self._hold_gate()
         applied = apply_operations(
             ApplyContext(conn=deps.conn, paths=deps.paths, repo_id=self.repo.id,
                          session_id=str(self.job.session_id), segment_ref=self.ref,
@@ -833,7 +874,9 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
 
     Every segment's records pass the pause gate before anything else reads them (`_Segment`):
     a record timed inside a pause of the job's repository (`pause_windows`, `unpaused`) never
-    reaches a prompt, a count or the store, whatever the offsets queued.
+    reaches a prompt, a count or the store, whatever the offsets queued. The gate is read
+    again before each model call and the apply: a pause recorded meanwhile that covers a
+    record it let through ends the job there, as a pause found just before apply does.
 
     A job whose working folder is gone runs against another recorded checkout of the same
     repository (its `repos` root, or one with learned-folder rows or proposals) that exists now

@@ -1,11 +1,12 @@
 """Secret and home-path scrubbing for everything stored or logged."""
 
 import math
+import os
 import re
 from collections import Counter
 from typing import Dict, List, Optional, Pattern, Sequence, Tuple, Union
 
-from claudalyst.paths import home_forms
+from claudalyst.paths import _qualified, spellings
 
 REDACTED = "[REDACTED]"
 
@@ -160,16 +161,24 @@ def _redact_run(match: "re.Match") -> str:
 Homes = Union[str, Sequence[str]]  # one home folder, or every one the process knows
 
 
+def _home_forms(home: str) -> List[str]:
+    """Every spelling of `home` (`paths.spellings`: as given, normalized and link-resolved), or
+    just `home` when it is not an absolute path of this system. Resolved again on every call:
+    a home link pointed elsewhere while the process runs is scrubbed by its new target."""
+    if os.path.isabs(home) and _qualified(home):
+        return spellings(home)
+    return [home]
+
+
 def _home_regex(homes: Homes) -> Optional[Pattern]:
-    """One pattern for every spelling of every home (`paths.home_forms`: as given, normalized
-    and link-resolved), longest first, so a home nested in another is replaced whole. A
-    drive-letter home matches in any case."""
+    """One pattern for every spelling of every home (`_home_forms`), longest first, so a home
+    nested in another is replaced whole. A drive-letter home matches in any case."""
     forms = {}  # type: Dict[str, bool]
     for home in ([homes] if isinstance(homes, str) else homes):
         home = (home or "").rstrip("/\\")
         if len(home) < 2:
             continue
-        for spelled in home_forms(home):
+        for spelled in _home_forms(home):
             spelled = spelled.rstrip("/\\")
             if len(spelled) < 2:
                 continue  # a link or `..` that leads to the root must not match every path

@@ -672,7 +672,9 @@ class TranscriptStateTest(PipelineCase):
                         with db.transaction(other):
                             cli._end_paused_period(other, sid, path)
                         inner.append(True)
-                    except sqlite3.OperationalError:
+                    except sqlite3.OperationalError as exc:
+                        if not db.is_busy(exc):  # only the held write lock counts
+                            raise
                         inner.append(False)
             return floor
 
@@ -910,14 +912,15 @@ def at(wall):
 class PauseGateTest(PipelineCase):
     T = 1700000000.0  # any time in the past
 
-    def timed(self, *groups, session_id=None):
+    def timed(self, *groups, session_id=None, pad=""):
         """A session of groups of three typed turns with replies; each record of a group
-        `(word, when)` carries `when`: a time, a string as is, or None for no time."""
+        `(word, when)` carries `when`: a time, a string as is, or None for no time. `pad`
+        ends each typed turn."""
         builder = SessionBuilder(str(self.proj), session_id)
         for word, when in groups:
             first = len(builder.rows)
             for n in range(3):
-                builder.user("%s turn %d: keep each helper small" % (word, n))
+                builder.user("%s turn %d: keep each helper small%s" % (word, n, pad))
                 builder.say("Done %d." % n)
             for row in builder.rows[first:]:
                 if when is None:
@@ -951,6 +954,58 @@ class PauseGateTest(PipelineCase):
         shown = self.shown(builder, path)
         self.assertIn("qqbefore", shown)
         self.assertNotIn("qqpaused", shown)
+
+    def test_a_pause_recorded_during_a_model_call_ends_the_segment_before_its_next_step(self):
+        # The pause's widened start covers records the gate let through when the segment began.
+        cases = (("screen", SCREEN_SCHEMA, 1), ("write", SCREEN_SCHEMA, 1),
+                 ("apply", WRITE_SCHEMA, 2), ("trigger", WRITE_SCHEMA, 2))
+        for n, (step, during, calls) in enumerate(cases):
+            with self.subTest(step=step):
+                late = self.T + 10000 * (n + 1)
+                builder, path = self.timed(  # long turns: the screen runs over three chunks
+                    ("qqbefore", late - 1000), ("qqlate", late), session_id="late-" + step,
+                    pad=" x" * 750 if step == "screen" else "")
+                if step == "screen":
+                    answers = [screen_answer()] * 3
+                else:
+                    cited = [self.line_of(path, "qqbefore turn 0: keep each helper small")]
+                    answers = ([screen_answer(procedure(cited)), write_answer(skill_op())]
+                               if step == "trigger" else
+                               [screen_answer(candidate("keep each helper small", cited)),
+                                write_answer(create_op())])
+                deps = self.deps([], Config(limits=Limits(chunk=4000)))
+                self.runner = deps.runner = PausingRunner(
+                    answers, lambda when=late + 1: db.pause_begin(self.conn, self.repo.id,
+                                                                  at(when)), schema=during)
+                stored = self.all_items()
+                results = pipeline.process_job(self.job(builder, path), deps)
+                db.pause_end(self.conn, self.repo.id, at(late + 2))  # before the next case
+                self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "paused")])
+                self.assertEqual(len(self.runner.calls), calls)
+                self.assertEqual((self.all_items(), self.ledger_offset(builder)), (stored, 0))
+
+    def test_a_pause_recorded_after_the_gate_stops_the_first_prompt_from_being_sent(self):
+        # The recheck runs before each send: a pause recorded once the segment passed the gate,
+        # and before its first model call, means no prompt goes out at all.
+        late = self.T + 90000
+        builder, path = self.timed(("qqbefore", late - 1000), ("qqlate", late),
+                                   session_id="late-first")
+        real = pipeline.unpaused
+        state = {"gated": False}
+
+        def gate_then_pause(events, windows):
+            kept = real(events, windows)
+            if not state["gated"]:
+                state["gated"] = True
+                db.pause_begin(self.conn, self.repo.id, at(late + 1))
+            return kept
+
+        deps = self.deps([screen_answer()] * 3)
+        with mock.patch.object(pipeline, "unpaused", gate_then_pause):
+            results = pipeline.process_job(self.job(builder, path), deps)
+        db.pause_end(self.conn, self.repo.id, at(late + 2))
+        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "paused")])
+        self.assertEqual(self.runner.calls, [])
 
     def test_a_segment_wholly_in_a_pause_makes_no_model_call(self):
         builder, path = self.timed(("qqpaused", self.T + 10))
@@ -1172,14 +1227,16 @@ class LogTest(PipelineCase):
 
 
 class PausingRunner(ScriptedRunner):
-    """A ScriptedRunner that pauses the repository while the writer is asked."""
+    """A ScriptedRunner that pauses the repository while it is asked with `schema` (the
+    writer's by default)."""
 
-    def __init__(self, answers, pause):
+    def __init__(self, answers, pause, schema=WRITE_SCHEMA):
         super().__init__(answers)
         self.pause = pause
+        self.schema = schema
 
     def run(self, prompt, *, model, effort, schema, timeout):
-        if schema is WRITE_SCHEMA:
+        if schema is self.schema:
             self.pause()
         return super().run(prompt, model=model, effort=effort, schema=schema, timeout=timeout)
 

@@ -3,7 +3,6 @@ import json
 import os
 import random
 import re
-import tempfile
 import uuid
 import unittest
 from pathlib import Path
@@ -88,8 +87,8 @@ class TestScrub(unittest.TestCase):
         self.assertTrue(has_home_path("at /tmp/h/me/x", ["/nowhere/x", "/tmp/h/me"]))
 
     def test_a_home_with_dot_segments_also_scrubs_the_folder_it_names(self):
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d).resolve()
+        with temp_env() as env:
+            root = env.home
             (root / "alias").mkdir()
             spelled = str(root / "alias" / "..")
             text = "notes in %s/proj/a.md" % root
@@ -97,7 +96,23 @@ class TestScrub(unittest.TestCase):
             self.assertTrue(has_home_path(text, spelled))
 
     def test_a_home_that_leads_to_the_root_does_not_scrub_every_path(self):
-        self.assertEqual(scrub("see /srv/x", "/srv/.."), "see /srv/x")
+        with temp_env() as env:
+            to_root = str(env.home) + "/.." * (len(env.home.parts) - 1)
+            for text in ("see /+ordinary", "see /srv/x"):
+                self.assertEqual(scrub(text, to_root), text)
+                self.assertFalse(has_home_path(text, to_root))
+
+    def test_a_home_link_pointed_elsewhere_is_resolved_again(self):
+        with temp_env() as env:
+            first, second, link = env.home / "a", env.home / "b", env.home / "me"
+            first.mkdir()
+            second.mkdir()
+            link.symlink_to(first)
+            self.assertEqual(scrub("%s/x" % first, str(link)), "~/x")
+            link.unlink()
+            link.symlink_to(second)
+            self.assertEqual(scrub("%s/x" % second, str(link)), "~/x")
+            self.assertTrue(has_home_path("%s/x" % second, str(link)))
 
     def test_uuid_is_kept(self):
         u = str(uuid.uuid4())

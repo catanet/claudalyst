@@ -334,6 +334,23 @@ class NotLearningTest(DeliverCase):
         self.assertFalse(deliver.learning_allowed(self.conn, self.repo, cfg))
         self.check_nothing_learned(cfg)
 
+    def test_a_folder_deleted_while_paused_is_indexed_and_never_named(self):
+        db.set_paused(self.conn, self.repo.id, True)
+        self.skill_md("y").unlink()
+        self.skill_md("y").parent.rmdir()
+        report = self.go()
+        self.assertFalse(report.busy or report.failed or report.fallback)
+        indexed = [i.id for i in deliver.index_skills(self.conn, self.repo, report,
+                                                      "os:linux") or []]
+        self.assertEqual(indexed, [self.y.id])
+        for given in ([], indexed):
+            names = deliver.skill_names(self.conn, self.repo, report, CFG, given, "os:linux")
+            self.assertNotIn(str(self.y.name), names)
+            self.assertTrue(names)
+            for folder in names.values():
+                md = self.root / ".claude" / "skills" / folder / "SKILL.md"
+                self.assertIn(self.x.id, md.read_text(encoding="utf-8"))
+
     def test_the_edit_is_imported_once_learning_resumes(self):
         db.set_paused(self.conn, self.repo.id, True)
         self.edit_x()
@@ -474,7 +491,9 @@ class SessionStartSettingsTest(HookCase):
         out = self.start(Config(prefix="my-"))
         [line] = [line for line in out.splitlines() if "When using" in line]
         named = line.split("`")[1]
-        self.assertTrue((skills_dir / named / "SKILL.md").is_file(), line)
+        md = skills_dir / named / "SKILL.md"
+        self.assertTrue(md.is_file(), line)
+        self.assertIn(self.x.id, md.read_text(encoding="utf-8"), line)  # the tied skill's
 
     def test_an_unreadable_config_names_the_folder_an_earlier_delivery_wrote(self) -> None:
         self.tie_a_rule()

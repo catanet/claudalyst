@@ -8,7 +8,7 @@ from typing import Callable, TypeVar
 from unittest import mock
 
 from claudalyst import lifetime
-from claudalyst.paths import store_paths
+from claudalyst.paths import PURGE_STALE_S, store_paths
 from tests.helpers import temp_env
 
 T = TypeVar("T")
@@ -135,29 +135,35 @@ class LifetimeTest(unittest.TestCase):
         self.assertFalse(hold.confirm())
 
     def test_a_shared_hold_that_cannot_be_inspected_is_live_and_kept(self):
-        self.plant_holder(os.getppid())
-        holder = lifetime.lock_dir(self.paths) / "shared-planted.lock"
-        real = os.lstat
+        # Its `lstat` fails, or its content cannot be read while it is past its stale age.
+        for step in ("lstat", "open"):
+            with self.subTest(step=step):
+                self.plant_holder(os.getppid())
+                holder = lifetime.lock_dir(self.paths) / "shared-planted.lock"
+                old = time.time() - lifetime.SHARED_STALE_S - 60.0
+                os.utime(str(holder), (old, old))
+                real = getattr(os, step)
 
-        def failing(path, *args, **kwargs):
-            if str(path) == str(holder):
-                raise OSError(errno.EIO, "I/O error")
-            return real(path, *args, **kwargs)
+                def failing(path, *args, real=real, **kwargs):
+                    if str(path) == str(holder):
+                        raise OSError(errno.EIO, "I/O error")
+                    return real(path, *args, **kwargs)
 
-        with mock.patch.object(os, "lstat", side_effect=failing), \
-                mock.patch.object(lifetime, "WAIT_S", 0.0):
-            hold = lifetime.acquire_exclusive(self.paths)
-        if hold is not None:
-            hold()
-        self.assertIsNone(hold)
-        self.assertTrue(holder.exists())
+                with mock.patch.object(os, step, side_effect=failing), \
+                        mock.patch.object(lifetime, "WAIT_S", 0.0):
+                    hold = lifetime.acquire_exclusive(self.paths)
+                if hold is not None:
+                    hold()
+                self.assertIsNone(hold)
+                self.assertTrue(holder.exists())
+                holder.unlink()
 
     def stale_marker(self) -> None:
         """Age the exclusive lock file past its stale age, as a purge stalled without a refresh
         leaves it: only the OS lock then keeps shared holds out."""
         path = lifetime.lock_dir(self.paths) / "exclusive.lock"
         record = json.loads(path.read_text(encoding="utf-8"))
-        old = time.time() - 700.0
+        old = time.time() - PURGE_STALE_S - 60.0
         path.write_text(json.dumps(dict(record, time=old)), encoding="utf-8")
         os.utime(str(path), (old, old))
 
@@ -170,14 +176,17 @@ class LifetimeTest(unittest.TestCase):
         self.stale_marker()
         held = str(lifetime.lock_dir(self.paths) / "exclusive.held")
         real_open, real_flock = os.open, fcntl.flock
+        failed = []  # type: list
 
         def failing_open(path, flags, *args, **kwargs):
             if str(path) == held:
+                failed.append("open")
                 raise OSError(errno.EIO, "I/O error")
             return real_open(path, flags, *args, **kwargs)
 
         def failing_flock(fd, operation):
             if operation & fcntl.LOCK_SH:
+                failed.append("flock")
                 raise OSError(errno.ENOLCK, "No locks available")
             return real_flock(fd, operation)
 
@@ -185,10 +194,12 @@ class LifetimeTest(unittest.TestCase):
                             ("flock", mock.patch.object(fcntl, "flock",
                                                         side_effect=failing_flock))):
             with self.subTest(step=name), patch:
+                del failed[:]
                 shared = lifetime.acquire_shared(self.paths)
                 if shared is not None:
                     shared()
                 self.assertIsNone(shared)
+                self.assertIn(name, failed)  # refused at the OS lock's check, not before it
 
     @unittest.skipIf(os.name == "nt", "flock is a POSIX lock")
     def test_the_os_lock_is_skipped_only_where_locking_is_unsupported(self):

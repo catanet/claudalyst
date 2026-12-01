@@ -654,8 +654,9 @@ class TestCatchUp(HookCase):
                     path.unlink()
                     self.start(repo, "new")
                 else:  # unreadable for now: measured at a later capture
-                    with mock.patch.object(hook, "_size_of", return_value=None):
+                    with mock.patch.object(hook, "_size_of", return_value=None) as size_of:
                         self.start(repo, "new")
+                    size_of.assert_any_call(str(path))  # catch-up did try to measure it
                 with closing(self.te.conn()) as conn:
                     self.assertIsNotNone(db.meta_get(conn, hook.UNMEASURED + name))
 

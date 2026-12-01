@@ -740,6 +740,36 @@ class PauseTest(MoreCase):
                 self.assertEqual(self.session_ranges(builder.session_id),
                                  [(paused_end, complete_size(path))])
 
+    def test_a_scan_made_for_an_earlier_pause_never_decides_which_folders_belong(self):
+        repo, repo_id = self.repo()
+        self.cwd = str(repo)
+        self.run_cli("pause")
+        spot = self.te.home / "spot"  # no checkout there yet
+        builder = fresh_session(str(spot))  # no start recorded; its first records name `spot`
+        path = self.transcript(builder)
+        real = cli._scan_before_resume
+        scans = []  # type: List[Any]
+        nested = []  # type: List[int]
+
+        def scanned_then_paused_again(ctx: Any, target: Repo) -> Any:
+            scan = real(ctx, target)
+            scans.append(scan)
+            if len(scans) == 1:
+                # Before this resume's write lock, another resume and pause run, and `spot`
+                # becomes a checkout of the repository, where the session writes on.
+                nested.extend(self.run_cli(command)[0] for command in ("resume", "pause"))
+                fake_repo(spot, remote="https://example.test/org/proj.git")
+                with open(str(path), "ab") as handle:
+                    handle.write(b'{"type": "summary"}\n')
+            return scan
+
+        with mock.patch.object(cli, "_scan_before_resume", scanned_then_paused_again):
+            self.assertEqual(self.run_cli("resume")[0], 0)
+        self.assertEqual(nested, [0, 0])
+        with closing(self.te.conn()) as conn:  # it took part in the pause it was found in
+            self.assertEqual(len(db.pause_intervals(conn, [], builder.session_id)), 1)
+        self.assertEqual(self.enqueued_offset(builder.session_id), complete_size(path))
+
     def started_before_a_remote(self, name: str) -> Tuple[Path, SessionBuilder, Path]:
         """A session whose start recorded its folder's identity before a remote was added."""
         repo = fake_repo(self.te.home / name)
@@ -1012,6 +1042,7 @@ class PauseTest(MoreCase):
         clock = [time.time() - 1000.0]
         real = db.pause_end
         waiting = []  # type: List[Tuple[Any, ...]]
+        nested = []  # type: List[int]
 
         def end(*args: Any) -> None:
             if not waiting:
@@ -1019,11 +1050,11 @@ class PauseTest(MoreCase):
                 # the repository is paused again, typed in and resumed.
                 waiting.append(args)
                 clock[0] += 100.0
-                self.run_cli("pause")
+                nested.append(self.run_cli("pause")[0])
                 clock[0] += 50.0
                 self.timed_turns(path, builder.session_id, str(repo), "qqpaused", clock[0])
                 clock[0] += 50.0
-                self.run_cli("resume")
+                nested.append(self.run_cli("resume")[0])
                 return
             real(*waiting[0])  # the waiting one gets the lock first
             real(*args)
@@ -1033,7 +1064,7 @@ class PauseTest(MoreCase):
             self.seen_during_pause(builder, path, repo_id)
             clock[0] += 100.0
             self.assertEqual(self.run_cli("resume")[0], 0)
-        self.assertTrue(waiting)
+        self.assertEqual((len(waiting), nested), (1, [0, 0]))
         with closing(self.te.conn()) as conn:  # as a shrink reset that read its floor too early
             db.ledger_reset(conn, builder.session_id, 0)
         self.timed_turns(path, builder.session_id, str(repo), "qqlater")
@@ -1119,6 +1150,18 @@ class PauseTest(MoreCase):
         self.assertEqual(self.run_cli("resume")[0], 0)
         self.assertEqual(self.enqueued_offset(builder.session_id), 0)
 
+    def test_the_newest_folder_is_read_from_a_whole_record_but_not_a_cut_one(self):
+        sid = str(uuid.uuid4())
+        older, newest = ((json.dumps({"sessionId": sid, "cwd": cwd}) + "\n").encode()
+                         for cwd in ("/w/older", "/w/newest"))
+        path = self.te.home / "tail.jsonl"
+        for cut, expected in ((0, "/w/newest"), (1, None)):
+            with self.subTest(cut=cut):
+                # A record without a folder, too long to read, fills the rest of the tail read.
+                pad = cli.HEAD_BYTES - len(newest) + cut - len(b'{"pad": ""}\n')
+                path.write_bytes(older + newest + b'{"pad": "' + b"x" * pad + b'"}\n')
+                self.assertEqual(cli._latest_cwd(path, sid), expected)
+
     def hooked(self, event: str, folder: Path, builder: SessionBuilder, path: Path) -> None:
         """Run a hook of the session (a session start as a compaction's) in `folder`."""
         hook.HANDLERS[event]({"session_id": builder.session_id, "transcript_path": str(path),
@@ -1139,23 +1182,26 @@ class PauseTest(MoreCase):
                     with closing(self.te.conn()) as conn:
                         db.session_seen(conn, builder.session_id, str(path), other_id,
                                         "default", time.time())
-                self.run_cli("pause")
+                self.timed_turns(path, builder.session_id, str(repo), "qqbefore",
+                                 time.time() - 3 * pipeline.PAUSE_SLACK_S)
+                self.assertEqual(self.run_cli("pause")[0], 0)
                 if how == "started there while paused":
                     self.hooked("session-start", repo, builder, path)
                     with closing(self.te.conn()) as conn:
                         self.assertIn(builder.session_id, db.pause_noted(conn, repo_id))
                 self.timed_turns(path, builder.session_id, str(repo), "qqpaused")
                 self.timed_turns(path, builder.session_id, str(other), "qqother")  # moved on
-                shown = ""
                 if how == "started there while paused":  # a worker runs while still paused
                     self.hooked("pre-compact", other, builder, path)
                     self.hooked("session-start", other, builder, path)  # recorded there now
-                    shown = self.shown()
+                    early = self.shown()
+                    self.assertIn("qqbefore", early)  # it ran over the paused text
+                    self.assertNotIn("qqpaused", early)
                 self.assertEqual(self.run_cli("resume")[0], 0)
                 self.timed_turns(path, builder.session_id, str(other), "qqlater",
                                  time.time() + 3 * pipeline.PAUSE_SLACK_S)
                 self.session_end(other, builder, path)
-                shown += self.shown()
+                shown = self.shown()
                 self.assertNotIn("qqpaused", shown)
                 self.assertIn("qqlater", shown)  # what follows the resume is learned
 
@@ -1781,10 +1827,13 @@ class PurgeTest(MoreCase):
         # `skills_dir_for` answers None on an error: the kept folder is still named, on its own
         # line or on its checkout's.
         real = sync.skills_dir_for
-        for failing in (1, 2, 3):
+        failing = 0
+        calls = []  # type: List[int]
+        while not failing or len(calls) > failing:  # until a purge makes no later lookup
+            failing += 1
             with self.subTest(failing=failing):
                 kept, _, _ = self.kept_and_removed()
-                calls = []  # type: List[int]
+                calls = []
 
                 def lookup(*args: Any, failing: int = failing) -> Optional[Path]:
                     calls.append(1)
@@ -1792,6 +1841,7 @@ class PurgeTest(MoreCase):
 
                 with mock.patch.object(sync, "skills_dir_for", lookup):
                     rc, out = self.run_cli("purge", "--yes")
+                self.assertGreaterEqual(len(calls), failing)  # the failure was met
                 self.assertEqual(rc, 0)
                 self.assertTrue((kept / "notes.md").exists())
                 self.assertEqual(len(self.named(out, "~/proj")), 1)
@@ -1843,15 +1893,30 @@ class PurgeTest(MoreCase):
             with self.assertRaises(KeyboardInterrupt):
                 self.run_cli("purge", "--yes")
 
+    def tree(self, top: Path) -> Dict[str, Any]:
+        """Every entry under `top`, links not followed: relative path -> its content (a file's
+        bytes, a link's target, None for a folder)."""
+        found = {}  # type: Dict[str, Any]
+        for folder, subfolders, files in os.walk(str(top)):
+            for name in subfolders + files:
+                path = Path(folder) / name
+                found[str(path.relative_to(top))] = (
+                    ("link", os.readlink(str(path))) if path.is_symlink()
+                    else None if path.is_dir() else path.read_bytes())
+        return found
+
     def test_a_record_beside_a_folder_that_is_not_a_store_never_makes_it_one(self):
         root = self.te.paths.root
+        behind = self.te.home / "behind"  # what the link reaches, which stays as it is
 
         def mine_in(entry: Path) -> None:
             entry.mkdir()
             (entry / "mine.txt").write_text("mine", encoding="utf-8")
 
         def link(entry: Path) -> None:
-            entry.symlink_to(self.te.home)
+            behind.mkdir()
+            (behind / "sentinel.txt").write_text("sentinel", encoding="utf-8")
+            entry.symlink_to(behind)
 
         def config(entry: Path) -> None:
             self.te.paths.config.write_text("{}", encoding="utf-8")
@@ -1864,19 +1929,21 @@ class PurgeTest(MoreCase):
                 record = lifetime.lock_dir(self.te.paths) / "purge-left.json"
                 (root / "notes.txt").write_text("notes", encoding="utf-8")  # the user's folder
                 put(self.te.paths.logs)
-                before = sorted(os.listdir(str(root)))
+                before = (self.tree(root), self.tree(behind) if behind.exists() else None)
                 for _ in range(2):
                     rc, out = self.run_cli("purge", "--yes")
                     self.assertEqual((rc, out.splitlines()[-1]),
                                      (1, "claudalyst: purge-incomplete"))
                     self.assertFalse(cli._is_store(self.te.paths))
-                    self.assertEqual(sorted(os.listdir(str(root))), before)  # nothing touched
+                    self.assertEqual((self.tree(root), self.tree(behind) if behind.exists()
+                                      else None), before)  # nothing touched, contents included
                     self.assertTrue(record.exists())
                     self.assertEqual(len(self.named(out, "learned-a")), 1)
                 shutil.rmtree(str(kept.parent.parent.parent))
                 shutil.rmtree(str(record.parent))
                 if self.te.paths.logs.is_symlink():
                     self.te.paths.logs.unlink()
+                    shutil.rmtree(str(behind))
                 shutil.rmtree(str(root))
                 ensure_dirs(self.te.paths)
 
@@ -1900,6 +1967,47 @@ class PurgeTest(MoreCase):
                 if self.te.paths.root.exists():
                     shutil.rmtree(str(self.te.paths.root))
                 ensure_dirs(self.te.paths)
+
+    @unittest.skipIf(os.name == "nt", "needs symbolic links")
+    def test_a_store_root_that_can_never_be_removed_is_named_and_the_purge_ends(self):
+        # Its parent folder does not allow it: the plain root, or the link to a linked store.
+        # In the purge itself, or in the retry of one killed after its database went.
+        root = self.te.paths.root
+        record = lifetime.lock_dir(self.te.paths) / "purge-left.json"
+        real_rmdir, real_unlink = Path.rmdir, Path.unlink
+
+        def denied(real: Callable[..., None]) -> Callable[..., None]:
+            def call(path: Path, *args: Any) -> None:
+                if str(path) == str(root):
+                    raise PermissionError(13, "denied")
+                real(path, *args)
+            return call
+
+        for linked in (False, True):
+            for stop in ("purge", "retry"):
+                with self.subTest(linked=linked, stop=stop):
+                    target = self.te.home / "real-store"
+                    if linked:
+                        root.rename(target)
+                        root.symlink_to(target, target_is_directory=True)
+                        record = lifetime.lock_dir(self.te.paths) / "purge-left.json"
+                    kept, _, _ = self.kept_and_removed()
+                    if stop == "retry":
+                        self.killed_after_the_database()
+                    with mock.patch.object(Path, "rmdir", denied(real_rmdir)), \
+                            mock.patch.object(Path, "unlink", denied(real_unlink)):
+                        rc, out = self.run_cli("purge", "--yes")
+                    self.assertEqual(rc, 0)
+                    self.assertEqual(len(self.named(out, "learned-a")), 1)
+                    self.assertEqual(len(self.named(out, "~/" + root.name)), 1)  # for the user
+                    self.assertFalse(record.exists())  # named: nothing is left to finish
+                    self.assertEqual(self.run_cli("purge", "--yes")[1].strip(),
+                                     "claudalyst: not-a-store")  # it ended
+                    shutil.rmtree(str(kept.parent.parent.parent))
+                    if linked:
+                        self.assertFalse(target.exists())
+                        root.unlink()
+                    ensure_dirs(self.te.paths)
 
     def test_a_record_beside_the_store_that_cannot_be_read_refuses_and_is_kept(self):
         def garbled(record: Path) -> Any:

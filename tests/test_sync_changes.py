@@ -643,6 +643,34 @@ class SharedEditTest(ChangesCase):
     def copies(self) -> List[Item]:
         return [i for i in items.live(self.conn) if i.forked_from]
 
+    def test_an_edit_of_a_skill_removed_here_after_the_run_chose_it_is_not_stored(self):
+        real = sync.detect
+        for value in ("local", "global"):
+            with self.subTest(shared_edits=value):
+                self.policy(shared_edits=value)
+                name = "shared-" + value
+                shared = self.valid(name, repos=[self.repo.id, self.repo2.id])
+                self.run_sync()
+                text = self.edit_skill_md(name, "1. Do %s." % name, "1. Do %s my way." % name)
+
+                def remove_first(*args, shared=shared, **kw):
+                    other = self.env.conn()
+                    try:
+                        review.remove(other, self.env.paths, shared.id, self.repo.id)
+                    finally:
+                        other.close()
+                    return real(*args, **kw)
+
+                with mock.patch.object(sync, "detect", remove_first):
+                    self.assertEqual(self.run_sync().imported, [])
+                self.run_sync()
+                self.assertEqual((self.get(shared).body,
+                                  [c.id for c in self.copies() if c.forked_from == shared.id],
+                                  [i.id for i in items.in_scope(self.conn, self.repo.id)
+                                   if i.name == name],
+                                  self.skill_md(name).read_text(encoding="utf-8")),
+                                 (shared.body, [], [], text))
+
     def test_with_shared_edits_global_an_edit_anywhere_reaches_every_repository(self):
         self.policy(shared_edits="global")
         shared = self.valid("shared", repos=[self.repo.id, self.repo2.id])
@@ -1111,13 +1139,19 @@ class ProposeTest(ChangesCase):
                                  [True, True])
 
     def test_an_unrelated_edit_after_rejecting_does_not_bring_the_rejected_text_back(self):
-        for setting in ("propose", "yes"):
-            with self.subTest(edits_confirm=setting):
+        for setting, formatted in (("propose", False), ("yes", False), ("propose", True),
+                                   ("yes", True)):
+            with self.subTest(edits_confirm=setting, formatted=formatted):
                 self.policy()
-                name = "x-" + setting
+                name = "x-%s-%s" % (setting, "f" if formatted else "e")
                 item = self.edited(name, "1. Do %s my way." % name)
                 [first] = [p for p in self.proposed() if p.item_id == item.id]
                 review.reject(self.conn, self.env.paths, first.id)
+                if formatted:
+                    # Only formatting changed, recorded as read, and the write-back failed.
+                    self.edit_skill_md(name, "None known.", "None known.   ")
+                    with mock.patch.object(sync, "_apply", side_effect=OSError("write-back")):
+                        self.run_sync()
                 self.edit_skill_md(name, "Check %s." % name, "Check %s by hand." % name)
                 body = self.proposed_again(item, setting)
                 self.assertEqual(("my way" in body, "by hand" in body), (False, True))
@@ -1274,6 +1308,22 @@ class ProposeTest(ChangesCase):
         self.run_sync()
         self.assertFalse(self.folder("x").exists())
         self.assertIn("my way", (self.skills / "my-x" / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_a_rename_carries_a_pending_proposal_when_another_skill_takes_the_old_name(self):
+        item = self.edited()
+        [proposal] = self.proposed()
+        renamed = self.get(item)
+        renamed.name = "y"
+        items.put(self.conn, renamed)
+        other = self.valid("x")
+        for _ in range(2):
+            self.run_sync()
+            self.assertEqual([p.id for p in self.proposed()], [proposal.id])
+            self.assertIn("my way", self.skill_md("x").read_text(encoding="utf-8"))
+        self.accept(proposal)
+        self.run_sync()
+        self.assertEqual((self.read_id("x"), self.read_id("y")), (other.id, item.id))
+        self.assertIn("my way", self.skill_md("y").read_text(encoding="utf-8"))
 
     def test_a_pause_completed_after_the_run_decided_to_learn_keeps_the_proposal_held(self):
         self.edited()

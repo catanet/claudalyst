@@ -824,17 +824,26 @@ class TestConsistentReads(ProfileCase):
                 self.assertIn("solc:0.8", profile.scan(self.root).tags)
 
     def test_a_regex_literal_after_an_expression_keyword_is_recognized(self):
-        for keyword in ("return", "typeof", "case", "throw", "else", "in", "yield", "await"):
+        uses = {
+            "return": "function f(t) { return /'/.test(t); }",
+            "typeof": "const a = typeof /'/;",
+            "case": "switch (x) { case /'/.test(s): break; }",
+            "throw": "function f() { throw /'/; }",
+            "else": "if (x) {} else /'/.test(s);",
+            "in": "const a = k in /'/;",
+            "yield": "function* g() { yield /'/.test(s); }",
+            "await": "async function f() { await /'/.test(s); }",
+        }
+        for keyword, use in uses.items():
             with self.subTest(keyword=keyword):
                 write(self.root, "hardhat.config.js",
-                      "function f(text) { %s /'/.test(text); }\n"
-                      "module.exports = {solidity: \"0.8.24\"};\n" % keyword)
+                      "%s\nmodule.exports = {solidity: \"0.8.24\"};\n" % use)
                 self.assertIn("solc:0.8", profile.scan(self.root).tags)
 
     def test_a_regex_after_of_in_a_for_header_is_recognized(self):
         for header in ("for (const m of /'/.exec(s) || []) {}",
                        "for (const [a, b] of /'/g[Symbol.matchAll](s)) {}",
-                       "for await (x of /'/.exec(s)) {}"):
+                       "async function f() { for await (x of /'/.exec(s)) {} }"):
             with self.subTest(header=header):
                 write(self.root, "hardhat.config.js",
                       "%s\nmodule.exports = {solidity: \"0.8.24\"};\n" % header)
@@ -857,8 +866,11 @@ class TestConsistentReads(ProfileCase):
                       "this.#in / 2 // it's", "this.#new / 2 // it's", "o./* c */in / 2 // it's",
                       "o. // x\n in / 2 // it's"):
             with self.subTest(chain=chain):
+                use = "const r = %s\n" % chain
+                if "#" in chain:  # a private name is only valid inside its class
+                    use = "class C { #in = 1; #new = 1; m() { %s} }\n" % use
                 write(self.root, "hardhat.config.js",
-                      "const r = %s\nmodule.exports = {solidity: \"0.8.24\"};\n" % chain)
+                      "%s\nmodule.exports = {solidity: \"0.8.24\"};\n" % use)
                 self.assertIn("solc:0.8", profile.scan(self.root).tags)
 
     def test_a_division_by_of_inside_a_method_named_for_is_not_a_regex(self):

@@ -12,11 +12,12 @@ that checkout's previous list; `status` shows them. Folder names are generated b
 (the prefix and a skill's name) or are fixed placeholders.
 
 A paused or excluded repository is not learned from: its delivery writes the store's skills
-but imports no edit or deletion (`learning_allowed`). The skills a run could not write, or,
-when another process holds the repository lock or a failure stops the whole run, those with
-no verified folder in this checkout, are given to the session as an index (`index_skills`),
-read from the store's own copies, which `refresh_mirrors` keeps equal to the stored items,
-listing included.
+but imports no edit or deletion (`learning_allowed`). The skills a run could not write, and
+those with no verified folder in this checkout (a folder deleted while the repository is
+paused, a lock another process holds, a failure that stops the whole run), are given to the
+session as an index (`index_skills`), read from the store's own copies, which
+`refresh_mirrors` keeps equal to the stored items, listing included. A skill is named to the
+session only by a folder that verified (`skill_names`).
 
 Importing this module pulls in `sync` and what it needs, but never the runner or the
 pipeline, so the hook may import it.
@@ -39,8 +40,7 @@ from .materialized import checkout_id, done_rows
 from .paths import StorePaths
 from .rules import applies_here
 from .safedir import Dir, Unsafe
-from .sync import (KINDS, SyncReport, _folder_id, _open_skills, sync_repo, valid_name,
-                   verified_ids)
+from .sync import KINDS, SyncReport, _folder_id, _open_skills, sync_repo, valid_name
 
 CONFLICTS_PREFIX = "sync-conflicts:"
 MAX_CONFLICTS = 50
@@ -177,40 +177,44 @@ def refresh_mirrors(conn: sqlite3.Connection, paths: StorePaths,
 def index_skills(conn: sqlite3.Connection, repo: Repo, report: SyncReport,
                  env_tag: Optional[str] = None) -> Optional[List[items.Item]]:
     """The skills to give the session as an index: all of the repository's when they cannot be
-    written there (`fallback`); when the lock was busy (`busy`, shared by every checkout of the
-    repository) or a failure stopped the whole run (`failed`), those that apply under `env_tag`
-    and have no verified folder in this checkout; else those the run left without a folder.
-    None when none."""
+    written there (`fallback`); else those the run left without a folder, and those that apply
+    under `env_tag` and have no verified folder in this checkout (`verified_folders`): the lock
+    was busy (`busy`, shared by every checkout of the repository), a failure stopped the whole
+    run (`failed`), or a paused repository kept the row of a folder the person deleted. None
+    when none."""
     skills = items.in_scope(conn, repo.id, "skill")
-    if (report.busy or report.failed) and not report.fallback:
-        there = verified_ids(conn, repo)
-        skills = [i for i in skills if i.id not in there
-                  and (env_tag is None or applies_here(i, env_tag))]
-        return skills or None
-    if not report.fallback:
-        left = set(report.undelivered)
-        skills = [i for i in skills if i.id in left]
-    return skills if report.fallback or skills else None
+    if report.fallback:
+        return skills
+    left = set(report.undelivered)
+    there = set(verified_folders(conn, repo).values())
+    skills = [i for i in skills if i.id in left or (
+        i.id not in there and (env_tag is None or applies_here(i, env_tag)))]
+    return skills or None
 
 
 def skill_names(conn: sqlite3.Connection, repo: Repo, report: Optional[SyncReport],
                 settings: Optional[Config], indexed: Iterable[str],
                 env_tag: Optional[str] = None) -> Dict[str, str]:
     """Each store skill's name mapped to the folder that holds it in this checkout, for the
-    session to name it by; a skill in `indexed` (shown as an index instead) is left out. A run
-    that wrote the folders (`report` neither busy nor failed) named them from its `settings`:
-    each skill that applies under `env_tag` is `prefix + name`. A run that wrote nothing (no
-    report, a busy lock, a failure that stopped it) leaves the folders an earlier delivery
-    wrote, under whatever prefix it had: each skill is named by a folder that itself verified
-    (`verified_folders`), and a skill with none keeps its own name."""
+    session to name it by; a skill in `indexed` (shown as an index instead) is left out. Only
+    a folder that itself verified (`verified_folders`) names a skill, so a recorded folder
+    that is gone is never named, and a skill with none keeps its own name. A run that wrote
+    the folders (`report` neither busy nor failed) names each skill that applies under
+    `env_tag` by `prefix + name` from its `settings` when that folder verified. A run that
+    wrote nothing (no report, a busy lock, a failure that stopped it) leaves the folders an
+    earlier delivery wrote, under whatever prefix it had."""
     skip = set(indexed)
     skills = [i for i in items.in_scope(conn, repo.id, "skill") if i.id not in skip]
-    if report is not None and not (report.busy or report.failed) and settings is not None:
-        return {str(i.name): settings.prefix + str(i.name) for i in skills
-                if env_tag is None or applies_here(i, env_tag)}
+    found = verified_folders(conn, repo)
     folders = {}  # type: Dict[str, str]
-    for folder, item_id in sorted(verified_folders(conn, repo).items()):
+    for folder, item_id in sorted(found.items()):
         folders.setdefault(item_id, folder)
+    if report is not None and not (report.busy or report.failed) and settings is not None:
+        skills = [i for i in skills if env_tag is None or applies_here(i, env_tag)]
+        for i in skills:
+            own = settings.prefix + str(i.name)
+            if found.get(own) == i.id:
+                folders[i.id] = own
     return {str(i.name): folders[i.id] for i in skills if i.id in folders}
 
 
@@ -218,7 +222,8 @@ def verified_folders(conn: sqlite3.Connection, repo: Repo) -> Dict[str, str]:
     """Each verified learned folder of this checkout mapped to its skill's id: a folder with a
     `done` row whose SKILL.md carries that row's id. A row whose folder is gone or holds
     another id (a paused repository keeps the row of a folder the person deleted) is left out,
-    as is a folder that cannot be read. Read only, without the lock, like `verified_ids`."""
+    as is a folder that cannot be read. Read only, without the lock. The index
+    (`index_skills`) and the names (`skill_names`) both read this one check."""
     found = {}  # type: Dict[str, str]
     try:
         with ExitStack() as stack:

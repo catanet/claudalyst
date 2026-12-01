@@ -270,6 +270,23 @@ class MaterializeTest(SyncCase):
                 [row] = [r for r in self.rows() if r[1] == item.id]
                 self.assertEqual(sorted(json.loads(row[5])), ["SKILL.md", "notes"])
 
+    def test_a_folder_emptied_by_an_interrupted_update_is_removed_by_the_next_run(self):
+        item = self.skill("x", files={"notes/a.md": "a"})
+        self.run_sync()
+        item.files = {}
+        items.put(self.conn, item)
+        failing = OSError(errno.EIO, "injected")
+        with mock.patch.object(sync, "prune_dirs", side_effect=failing):  # after a.md went
+            self.assertEqual(self.run_sync().kinds(PREFIX + "x"), [sync.IO_ERROR])
+        self.run_sync()
+        self.assertFalse((self.folder("x") / "notes").exists())
+        item = items.get(self.conn, item.id)
+        assert item is not None
+        item.files = {"notes": "n"}  # a file where the emptied folder was
+        items.put(self.conn, item)
+        report = self.run_sync()
+        self.assertEqual((report.written, report.conflicts), ([PREFIX + "x"], []))
+
     def test_a_user_file_in_a_dropped_folder_in_the_way_of_a_new_file_stays(self):
         item = self.skill("x", files={"notes/guide.md": "g"})
         self.run_sync()
@@ -504,6 +521,8 @@ class OwnershipTest(SyncCase):
                 self.assertTrue(mine.is_dir())
                 if change == "a file there":
                     self.assertEqual(report.kinds(PREFIX + name), [sync.FOREIGN_FILE])
+                else:  # the dropped file went, its folder stayed
+                    self.assertFalse((mine / "guide.md").exists())
 
     def test_unrecorded_file_with_a_matching_name_survives_removal(self):
         item = self.skill("x")
@@ -1704,6 +1723,22 @@ class RemoveAllTest(SyncCase):
         aside.rename(written)  # back: it is the folder written again
         self.assertEqual(self.remove_all().removed, [PREFIX + "x"])
         self.assertEqual(self.all_rows(), [])
+
+    def test_a_removal_of_a_folder_an_older_store_recorded_finishes_only_on_that_folder(self):
+        item = self.skill("x")
+        self.run_sync()
+        self.conn.execute("UPDATE materialized SET ident = NULL")  # written before identities
+        self.conn.commit()
+        self.archive(item)
+        with self.failing("rmdir"):  # stopped once its files went, before the folder
+            self.assertEqual(self.run_sync().kinds(PREFIX + "x"), [sync.IO_ERROR])
+        written = self.folder("x")
+        written.rename(self.skills / "aside")
+        written.mkdir()  # another folder at its path, with a copy of a file the skill had
+        (written / "notes.md").write_text("notes for x", encoding="utf-8")
+        report = self.run_sync()
+        self.assertEqual((report.removed, report.kinds(PREFIX + "x")), ([], [sync.NO_ID]))
+        self.assertEqual((written / "notes.md").read_text(encoding="utf-8"), "notes for x")
 
     def test_a_row_written_without_its_folder_record_keeps_the_one_stored(self):
         self.skill("x", files={"notes/a.md": "a"})

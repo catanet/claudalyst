@@ -43,13 +43,14 @@ import errno
 import fnmatch
 import os
 import socket
+import stat
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from .locks import Lock, _parse, pid_alive
+from .locks import _IRREGULAR, Lock, _parse, pid_alive
 from .paths import PURGE_STALE_S, StorePaths
 
 SHARED_STALE_S = 24 * 3600.0  # no operation holds the store this long
@@ -94,6 +95,22 @@ def _judged(path: Path, stale_after_s: float) -> str:
     return _LIVE if Lock(path, stale_after_s)._judge_stale() is None else _STALE
 
 
+def _unreadable(path: Path) -> bool:
+    """True when the lock file at `path` is a regular file whose content cannot be read, or
+    cannot be checked at all: its holder cannot be inspected (`Lock` would judge it by its
+    age alone)."""
+    try:
+        st = os.lstat(str(path))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    text, _ = Lock._read(path)
+    return text is None or text == _IRREGULAR
+
+
 def _live(path: Path, stale_after_s: float) -> bool:
     """True unless the lock file at `path` is missing or positively stale."""
     return _judged(path, stale_after_s) == _LIVE
@@ -130,9 +147,9 @@ def acquire_shared(paths: StorePaths) -> Optional[Callable[[], None]]:
 
 def _others_live(folder: Path) -> bool:
     """True when a live shared hold of another process is in `folder`, or when the folder
-    cannot be listed, since then no hold can be ruled out. A hold that cannot be inspected is
-    live; only one positively judged stale is removed (its process is gone; the name is used
-    once)."""
+    cannot be listed, since then no hold can be ruled out. A hold that cannot be inspected (its
+    `lstat` or the read of its content fails) is live, however old; only one positively
+    judged stale is removed (its process is gone; the name is used once)."""
     try:
         names = os.listdir(str(folder))  # unlike a glob, a listing error is raised
     except OSError:
@@ -147,7 +164,7 @@ def _others_live(folder: Path) -> bool:
         judged = _judged(path, SHARED_STALE_S)
         if judged == _GONE:
             continue
-        if judged == _LIVE:
+        if judged == _LIVE or _unreadable(path):
             waiting = True
             continue
         try:

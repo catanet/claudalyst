@@ -19,9 +19,11 @@ Ownership
 - A row records its folder's identity (`ident`: `st_dev`, `st_ino`) when this code writes or
   updates the folder. Where the SKILL.md no longer carries the row's id, only that identity
   ties the folder to the row: a folder at the path with another identity is not the one
-  written (a moved checkout whose path another holds now). It is left alone and never
-  recorded as kept; while a purge is under way its rows stay, so that purge names the
-  checkout as skipped (`_remove_folder`).
+  written (a moved checkout whose path another holds now). Its removal leaves it alone and
+  never records it as kept; while a purge is under way its rows stay, so that purge names the
+  checkout as skipped (`_remove_folder`). An empty folder at the path of a skill still desired
+  there is written again whatever its identity (`_materialize`): the rows are this
+  repository's, of the checkout at this path, and an empty folder holds nothing to lose.
 - Only true absence or a content mismatch means "not ours". Any other read error is an
   `io-error` for that folder and leaves its rows unchanged; the next run retries.
 
@@ -434,9 +436,8 @@ def _settle_pending(skills: Dir, rows: Rows, folder: str, pending: Row,
     new file not yet written, are unlisted. A file that matches neither is reported
     `foreign-file` and keeps a hash it does not match (the pending one when promoted, else the
     done one, if any), so it reads as a user edit and is never deleted. The folders such a
-    removed file lay in, where the pending write puts a file, are removed while empty and made
-    by this code (`_made`): a run interrupted while clearing them (`_update`) left them, and
-    unlisted they own nothing. A `done` row that stays also records the folders the
+    removed file lay in are removed while empty and made by this code (`_made`): a run
+    interrupted while clearing them (`_update`) left them, and unlisted they own nothing. A `done` row that stays also records the folders the
     interrupted write made. Either row records the folder's identity: it carries the id.
     """
     _clean_scratch(skills, pending, report)
@@ -456,8 +457,8 @@ def _settle_pending(skills: Dir, rows: Rows, folder: str, pending: Row,
             return
         on_disk = {rel: digest_rel(staged, rel) for rel in set(pending.files) | set(old)}
         made = _made(pending) | (_made(done) if done is not None else set())
-        prune_dirs(staged, [rel for rel in old if rel not in pending.files and on_disk[rel] is None
-                            and any(rel.startswith(p + "/") for p in pending.files)], made)
+        prune_dirs(staged, [rel for rel in old
+                            if rel not in pending.files and on_disk[rel] is None], made)
         # Folders the interrupted write made, which a `done` row that stays must not forget.
         also_made = sorted(d for d in set(pending.dirs or ()) - _recorded_dirs(done)
                            if _is_folder(staged, d))
@@ -885,7 +886,9 @@ def _remove_folder(skills: Dir, rows: Rows, name: str, row: Optional[Row],
             if row is not None:
                 _drop_kept(skills, rows, name, kept, st)
             return False
-        working = row if row.state == REMOVING else rows.start_removal(row)
+        # The folder it starts on is recorded, so a retry finishes on it and on no other.
+        working = row if row.state == REMOVING else rows.start_removal(
+            row._replace(ident=fdir.identity()))
         changed = remove_recorded(fdir, working.files, _made(working))
     try:
         skills.rmdir(name)
@@ -1171,31 +1174,6 @@ def sync_repo(conn, paths: StorePaths, repo: Repo, cfg: Config, home: Path,
     _under_lock(paths, repo.id, report, lambda: _sync_locked(
         conn, paths, repo, cfg, home, user_skills_dir, env_tag, between, report, learning))
     return report
-
-
-def verified_ids(conn, repo: Repo) -> Set[str]:
-    """Ids of the skills with a verified folder in this checkout: a `done` row and a SKILL.md
-    there that carries the row's id. Read only, without the lock (for a session whose
-    delivery found the lock busy); a folder that cannot be read is not verified."""
-    found = set()  # type: Set[str]
-    try:
-        with ExitStack() as stack:
-            root = stack.enter_context(Dir.root(str(repo.root)))
-            skills = _open_skills(root, stack, False)
-            if skills is None:
-                return found
-            for folder, row in done_rows(conn, repo.id, repo.root).items():
-                try:
-                    fdir = skills.child(folder) if valid_name(folder) else None
-                    if fdir is not None:
-                        with fdir:
-                            if _folder_id(fdir) == row.item_id:
-                                found.add(row.item_id)
-                except (OSError, Unsafe):
-                    continue
-    except (OSError, Unsafe):
-        pass
-    return found
 
 
 # --- what a purge keeps --------------------------------------------------------------------
