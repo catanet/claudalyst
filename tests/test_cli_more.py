@@ -1991,7 +1991,7 @@ class BackfillTest(MoreCase):
 
     def test_usage_errors_are_2(self):
         for argv in (["backfill", "--days"], ["backfill", "--days", "x"], ["backfill", "--days", "0"],
-                     ["backfill", "--days", "-3"], ["backfill", "extra"]):
+                     ["backfill", "--days", "-3"], ["backfill", "--days", "\u00b2"], ["backfill", "extra"]):
             with self.subTest(argv=argv):
                 self.assertEqual(self.run_cli(*argv)[0], 2)
 

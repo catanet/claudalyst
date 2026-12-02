@@ -79,9 +79,10 @@ class DependenciesTest(unittest.TestCase):
                            cwd=str(env.home), stdout=subprocess.DEVNULL, check=True)
 
     def test_the_ui_module_imports_on_this_python(self):
-        from claudalyst.app.ui import InteractiveUi
-        ui = InteractiveUi()
-        self.assertTrue(ui.interactive)
-        for name in ("questions", "console", "theme"):  # each imports a pinned library
-            self.assertIsNotNone(getattr(ui, name))
+        with temp_env():
+            from claudalyst.app.ui import InteractiveUi
+            ui = InteractiveUi()
+            self.assertTrue(ui.interactive)
+            for name in ("questions", "console", "theme"):  # each imports a pinned library
+                self.assertIsNotNone(getattr(ui, name))
 

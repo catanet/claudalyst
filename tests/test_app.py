@@ -550,7 +550,7 @@ class ActionsTest(unittest.TestCase):
             out = io.StringIO()
             self.assertEqual(cli.main(argv,self.env.env,out,io.StringIO()),0)
             self.assertIn(a.title,out.getvalue())
-        for option in (["--page", "0"], ["--page", "x"], ["--filter", "nope"], ["--sort", "nope"]):
+        for option in (["--page", "0"], ["--page", "x"], ["--page", "\u00b2"], ["--filter", "nope"], ["--sort", "nope"]):
             with self.subTest(option=option):  # a malformed option is a usage error, with the help
                 self.assertEqual(cli.main(["list", *option], self.env.env, io.StringIO(), io.StringIO()),
                                  cli.main(["list", "stray"], self.env.env, io.StringIO(), io.StringIO()))

@@ -1007,7 +1007,7 @@ def _status(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
 def _days(value: Optional[str]) -> int:
     if value is None:
         return BACKFILL_DAYS
-    if not value.isdigit() or not 1 <= int(value) <= BACKFILL_DAYS_MAX:
+    if not value.isdecimal() or not 1 <= int(value) <= BACKFILL_DAYS_MAX:
         raise _Usage()
     return int(value)
 
@@ -1972,7 +1972,7 @@ def _app_command(command, args, ctx, stdout, stdin):
         return 0
     if command == "list":
         chosen, sort, page = flags.get("--filter", "all"), flags.get("--sort", "updated"), flags.get("--page", "1")
-        if chosen not in data.FILTERS or sort not in data.SORTS or not page.isdigit() or int(page) < 1:
+        if chosen not in data.FILTERS or sort not in data.SORTS or not page.isdecimal() or int(page) < 1:
             raise _Usage()
         pg = data.items_page(ctx, chosen, int(page), sort=sort)
         payload = asdict(pg)

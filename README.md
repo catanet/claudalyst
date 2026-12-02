@@ -203,16 +203,17 @@ curl -fsSL https://github.com/catanet/claudalyst/releases/latest/download/instal
 
 Run `claudalyst status` after updating to migrate an older store. A session that opens before migration finishes starts without learned rules. It tells you whether it started a background worker. If the upgrade stays pending, run `claudalyst status` to finish it. A session that ends during the upgrade is not learned automatically. After the upgrade, run `claudalyst backfill --days 1` in its repository to pick it up. Later sessions can load rules once the upgrade finishes. Migration from v10 saves a database copy in `archive/state-v10-<time>.db`. That copy contains only the database.
 
-To roll back from 0.2.0, close the same sessions and apps and wait for writers to finish again. With the sessions still closed, pin the marketplace to the 0.1.0 release and reinstall the plugin. Removing the marketplace also uninstalls the plugins installed from it; learned rules stay. 0.1.0 has no terminal command, so remove it too.
+To roll back from 0.2.0, close the same sessions and apps and wait for writers to finish again. Run `claude plugin list` and note each Claudalyst install and its scope, from any marketplace: an install left on 0.2.0 would upgrade the restored store again. With the sessions still closed, uninstall any from another marketplace with `claude plugin uninstall claudalyst@<marketplace> -s <scope>`. Then pin this marketplace to the 0.1.0 release and reinstall the plugin in each scope it had. Removing the marketplace also uninstalls the plugins installed from it; learned rules stay. 0.1.0 has no terminal command, so remove it too.
 
 ```sh
+claude plugin list
 claude plugin marketplace remove claudalyst
 claude plugin marketplace add catanet/claudalyst#v0.1.0
 claude plugin install claudalyst@claudalyst -s user
 rm ~/.local/bin/claudalyst
 ```
 
-Then move the upgraded store aside and put the complete pre-upgrade copy back at its original path before opening a session. Learnings and queued work resume from the snapshot.
+Reinstall a project or local install from its repository with `-s project` or `-s local` in place of `-s user`. Then move the upgraded store aside and put the complete pre-upgrade copy back at its original path before opening a session. Learnings and queued work resume from the snapshot.
 
 ## Settings
 
