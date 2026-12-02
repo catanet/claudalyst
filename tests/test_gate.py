@@ -1,9 +1,10 @@
+import json
 import unittest
 from types import SimpleNamespace
 from typing import Any, Dict, Optional, cast
 from unittest import mock
 
-from claudalyst import gate
+from claudalyst import gate, transcript
 from claudalyst.gate import SegmentStats
 from claudalyst.identity import Repo
 from claudalyst.transcript import parse
@@ -283,6 +284,69 @@ class SkipReasonCase(Sealed):
         self.assertEqual(self.call(**args), "paused")
         args["paused"] = False
         self.assertEqual(self.call(**args), "excluded")
+
+
+class RunsExcludedCase(Sealed):
+    def session_in(self, folder: str) -> str:
+        b = SessionBuilder(folder, "s1")
+        b.user("hello")
+        return str(b.write(self.te.home / "s1.jsonl"))
+
+    def test_judges_the_folder_the_session_runs_in_and_runs_git_once_per_folder(self):
+        folder = str(self.te.home)
+        path = self.session_in(folder)
+        known = {}  # type: Dict[str, bool]
+        with mock.patch.object(gate, "resolve_repo",
+                               return_value=make_repo(root=folder)) as resolve:
+            self.assertTrue(gate.runs_excluded(path, "s1", [folder], known=known))
+            self.assertTrue(gate.runs_excluded(path, "s1", [folder], known=known))
+            self.assertFalse(gate.runs_excluded(path, "s1", ["/elsewhere/*"]))
+        self.assertEqual(resolve.call_count, 2)
+
+    def test_without_exclude_globs_git_never_runs(self):
+        path = self.session_in(str(self.te.home))
+        with mock.patch.object(gate, "resolve_repo", side_effect=AssertionError("git ran")):
+            for globs in ((), [], "  ", [" "]):
+                with self.subTest(globs=globs):
+                    self.assertFalse(gate.runs_excluded(path, "s1", globs))
+
+    def test_a_gone_folder_is_judged_by_path_globs_on_it_and_its_parents_without_git(self):
+        checkout = self.te.home / "removed" / "proj"
+        path = self.session_in(str(checkout / "src"))
+        with mock.patch.object(gate, "resolve_repo", side_effect=AssertionError("git ran")):
+            self.assertTrue(gate.runs_excluded(path, "s1", [str(checkout)]))
+            self.assertFalse(gate.runs_excluded(path, "s1", [str(self.te.home / "kept" / "*")]))
+
+    def record(self, folder: str, pad: int = 0) -> str:
+        return json.dumps({"type": "user", "cwd": folder, "sessionId": "s1",
+                           "pad": "x" * pad}) + "\n"
+
+    def test_records_that_name_no_readable_folder_leave_the_judgment_to_the_caller(self):
+        path = self.te.home / "s1.jsonl"
+        with mock.patch.multiple(transcript, LINE_MAX=256, HEAD_BYTES=1024), \
+                mock.patch.object(gate, "resolve_repo", side_effect=AssertionError("git ran")):
+            for body in ('{"type": "summary"}\n', self.record("/gone", pad=512)):
+                with self.subTest(body=body[:40]):
+                    path.write_text(body, encoding="utf-8")
+                    self.assertFalse(gate.runs_excluded(str(path), "s1", ["*"]))
+
+    def test_a_tail_that_names_no_readable_folder_is_judged_by_the_first_folder_named(self):
+        """Newest records each too long to read, together filling the window read for them
+        (large tool results, say): the folder the first records name decides; a readable newest
+        folder decides over it."""
+        first = str(self.te.home / "excluded" / "proj")
+        later = str(self.te.home / "included" / "proj")
+        path = self.te.home / "s1.jsonl"
+        with mock.patch.multiple(transcript, LINE_MAX=256, HEAD_BYTES=1024), \
+                mock.patch.object(gate, "resolve_repo", side_effect=AssertionError("git ran")):
+            path.write_text(self.record(first) + self.record(later, pad=600) * 2,
+                            encoding="utf-8")
+            self.assertTrue(gate.runs_excluded(str(path), "s1", [first]))
+            self.assertFalse(gate.runs_excluded(str(path), "s1", [later]))
+            with open(str(path), "a", encoding="utf-8") as handle:
+                handle.write(self.record(later))
+            self.assertFalse(gate.runs_excluded(str(path), "s1", [first]))
+            self.assertTrue(gate.runs_excluded(str(path), "s1", [later]))
 
 
 if __name__ == "__main__":

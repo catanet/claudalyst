@@ -604,7 +604,8 @@ class TranscriptStateTest(PipelineCase):
         job = dataclasses.replace(self.job(builder, self.folder / "x.jsonl", end=100),
                                transcript_path=None)
         results = pipeline.process_job(job, self.deps([]))
-        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "transcript-missing")])
+        self.assertEqual([(r.status, r.reason) for r in results],
+                         [("skipped", "transcript-missing")])
 
     def test_shrunk_transcript_is_skipped_and_ledger_resets_to_the_start(self):
         builder, _ = control_correction(str(self.proj))
@@ -614,7 +615,8 @@ class TranscriptStateTest(PipelineCase):
         deps = self.deps([])
         job = self.job(builder, path, start=size + 500, end=size + 900)
         results = pipeline.process_job(job, deps)
-        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "transcript-shrank")])
+        self.assertEqual([(r.status, r.reason) for r in results],
+                         [("skipped", "transcript-shrank")])
         entry = db.ledger_get(self.conn, builder.session_id)
         self.assertEqual((entry.offset, entry.enqueued_offset), (0, 0))
         self.assertIsNone(entry.record_id)
@@ -627,7 +629,8 @@ class TranscriptStateTest(PipelineCase):
         db.ledger_skip(self.conn, builder.session_id, size + 500)  # skipped while paused
         job = self.job(builder, path, start=size + 500, end=size + 900)
         results = pipeline.process_job(job, self.deps([]))
-        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "transcript-shrank")])
+        self.assertEqual([(r.status, r.reason) for r in results],
+                         [("skipped", "transcript-shrank")])
         entry = db.ledger_get(self.conn, builder.session_id)
         self.assertEqual((entry.offset, entry.enqueued_offset), (size, size))
 
@@ -638,7 +641,8 @@ class TranscriptStateTest(PipelineCase):
         db.ledger_skip_shorter(self.conn, builder.session_id, size)  # as the resume found it
         job = self.job(builder, path, start=0, end=size + 500)  # queued before the pause
         results = pipeline.process_job(job, self.deps([]))
-        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "transcript-shrank")])
+        self.assertEqual([(r.status, r.reason) for r in results],
+                         [("skipped", "transcript-shrank")])
         self.assertEqual(self.runner.calls, [])
         entry = db.ledger_get(self.conn, builder.session_id)
         self.assertEqual((entry.offset, entry.enqueued_offset), (size, size))
@@ -651,7 +655,8 @@ class TranscriptStateTest(PipelineCase):
         db.ledger_skip_shorter(self.conn, builder.session_id, size)  # as the resume found it
         job = self.job(builder, path, start=0, end=size)  # queued first, fits the shorter file
         results = pipeline.process_job(job, self.deps([]))
-        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "transcript-shrank")])
+        self.assertEqual([(r.status, r.reason) for r in results],
+                         [("skipped", "transcript-shrank")])
         self.assertEqual(self.runner.calls, [])
         entry = db.ledger_get(self.conn, builder.session_id)
         self.assertEqual((entry.offset, entry.enqueued_offset), (size, size))
@@ -688,14 +693,80 @@ class TranscriptStateTest(PipelineCase):
         self.assertEqual(db.ledger_get(self.conn, sid).enqueued_offset,
                          transcript.complete_size(path))
 
+    def test_a_record_unfinished_past_the_scan_cap_stops_the_job_with_the_ledger_untouched(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        size = transcript.complete_size(path)
+        db.ledger_mark_enqueued(self.conn, builder.session_id, size)
+        job = self.job(builder, path)
+        cap = 256
+        with open(str(path), "ab") as handle:  # a record still being written, past the cap
+            handle.write(b'{"pad": "' + b"x" * (2 * cap))
+        deps = self.deps([])
+        written = path.stat().st_mtime
+        deps.clock = lambda: written  # just written, by the job's clock
+        with mock.patch.object(transcript, "TAIL_SCAN_BYTES", cap):
+            with self.assertRaises(transcript.UnfinishedRecord):
+                pipeline.process_job(job, deps)
+        entry = db.ledger_get(self.conn, builder.session_id)
+        self.assertEqual((entry.offset, entry.enqueued_offset), (0, size))
+        self.assertEqual(self.runner.calls, [])
+
+    def test_a_shorter_transcript_still_written_past_the_scan_cap_shrank_before_it_regrows(self):
+        cap = 256
+        # Its unfinished last record ends short of what was queued, or runs on past it by more
+        # than the cap: either way the shrink is seen now, before that record ends past it.
+        for past in (False, True):
+            with self.subTest(past=past):
+                builder, _ = control_correction(str(self.proj))
+                path = self.session(builder, "s%d.jsonl" % past)
+                queued = transcript.complete_size(path)
+                db.ledger_mark_enqueued(self.conn, builder.session_id, queued)
+                data = path.read_bytes()  # an older job: more was queued after its range
+                job = self.job(builder, path, start=0, end=data.find(b"\n") + 1,
+                               id="job-%d" % past)
+                generation = db.ledger_generation(self.conn, builder.session_id)
+                cut = data.rfind(b"\n", 0, queued - 2 * cap) + 1  # the shorter file's line end
+                opened = b'{"pad": "'
+                pad = (queued + 2 * cap if past else queued - 1) - cut - len(opened)
+                path.write_bytes(data[:cut] + opened + b"x" * pad)  # replaced, still written
+                deps = self.deps([])
+                written = path.stat().st_mtime
+                deps.clock = lambda: written  # just written, by the job's clock
+                with mock.patch.object(transcript, "TAIL_SCAN_BYTES", cap):
+                    results = pipeline.process_job(job, deps)
+                self.assertEqual([(r.status, r.reason) for r in results],
+                                 [("skipped", "transcript-shrank")])
+                entry = db.ledger_get(self.conn, builder.session_id)
+                self.assertEqual((entry.offset, entry.enqueued_offset), (0, 0))
+                self.assertGreater(db.ledger_generation(self.conn, builder.session_id),
+                                   generation)
+                self.assertEqual(self.runner.calls, [])
+
+    def test_a_shrink_found_first_is_never_reset_when_the_check_under_the_lock_cannot_measure(
+            self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        size = transcript.complete_size(path)
+        db.ledger_mark_enqueued(self.conn, builder.session_id, size + 500)
+        job = self.job(builder, path, start=0, end=size + 500)
+        generation = db.ledger_generation(self.conn, builder.session_id)
+        with mock.patch.object(pipeline, "complete_size",
+                               side_effect=[size, transcript.UnfinishedRecord()]):
+            with self.assertRaises(transcript.UnfinishedRecord):
+                pipeline.process_job(job, self.deps([]))
+        entry = db.ledger_get(self.conn, builder.session_id)
+        self.assertEqual((entry.offset, entry.enqueued_offset), (0, size + 500))
+        self.assertEqual(db.ledger_generation(self.conn, builder.session_id), generation)
+
     def test_a_capture_that_measures_a_grown_transcript_meanwhile_is_no_shrink(self):
         builder, _ = control_correction(str(self.proj))
         path = self.session(builder)
         size = transcript.complete_size(path)
         db.ledger_mark_enqueued(self.conn, builder.session_id, size)
 
-        def capture_meanwhile(measured_path):
-            measured = transcript.complete_size(measured_path)
+        def capture_meanwhile(measured_path, *rest, **kw):
+            measured = transcript.complete_size(measured_path, *rest, **kw)
             with open(str(measured_path), "ab") as handle:
                 handle.write(b'{"type":"summary"}\n')
             db.ledger_mark_enqueued(self.conn, builder.session_id,

@@ -11,13 +11,16 @@ import bisect
 import hashlib
 import json
 import ntpath
+import os
 import posixpath
 import re
+import time
 import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
+from typing import (BinaryIO, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple,
+                    Union)
 
 HUMAN_SOURCES = ("typed", "queued", "suggestion", "answer", "denial")
 
@@ -38,6 +41,26 @@ BUILTIN_COMMANDS: FrozenSet[str] = frozenset({
 PASTE_GAP = "\x00"
 # A record line longer than this many bytes is skipped whole.
 MAX_RECORD_BYTES = 16 << 20
+# The most bytes a scan for a line end reads (`complete_size` back from the end, and the
+# hook's forward scan through a record a resume cut), but for a shrink check of a transcript
+# cut back below the offset it compares (`complete_size`'s `below`). Records are seldom past a
+# few hundred KiB, and the cap matters only while the last one is still being written, so it is
+# set well above them while keeping a hook's read to a few milliseconds.
+TAIL_SCAN_BYTES = 4 << 20
+_SCAN_STEP = 65536  # the bytes read per step of such a scan
+# Seconds a transcript must go unmodified before `complete_size` measures it without the cap.
+# A writer finishes a record moments after it begins it, so a last record still unfinished
+# after five minutes without a write was left by a writer that stopped mid-record, and waiting
+# for its end would wait forever. The uncapped scan is never wrong, only longer: a record counts
+# once its line ends, so an unfinished one stays out whether its writer is gone or not. Five
+# minutes is shorter than the worker's first backoff step (`worker.BACKOFF_S`), so a job that
+# waited for such a record runs at its next try.
+TAIL_IDLE_S = 300.0
+# Of a transcript read to learn which folder it runs in (`latest_cwd`, `first_cwd`): at most
+# this many bytes and records, and a longer line is skipped.
+HEAD_BYTES = 128 * 1024
+HEAD_RECORDS = 40
+LINE_MAX = 64 * 1024
 _SKIP_STEP = 1 << 20
 _PASTE_OPEN = '<pasted_content id="'
 _PASTE_TAG = re.compile(r'</?pasted_content id="')
@@ -199,23 +222,167 @@ def _human_text(content) -> Tuple[str, bool]:
     return "\n".join(kept), notified
 
 
-def complete_size(path: Path) -> int:
+class UnfinishedRecord(OSError):
+    """A transcript's last record runs unfinished at or past `TAIL_SCAN_BYTES` (its last
+    `TAIL_SCAN_BYTES` bytes hold no line end) while it is still being written, so its complete
+    size cannot be measured now, and it is not below the offset the caller compares it with
+    (`complete_size`'s `below`). It is an `OSError`, so every caller treats the transcript as
+    unreadable for now and measures it again once the record ends or the file sits idle
+    (`TAIL_IDLE_S`)."""
+
+    def __init__(self) -> None:
+        super().__init__("the last record runs unfinished at or past the scan cap")
+
+
+def _last_line_end(f: BinaryIO, top: int, floor: int) -> Optional[int]:
+    """The offset just past the last newline among the bytes from `floor` to `top`, read
+    backward in `_SCAN_STEP` steps, or None when they hold none."""
+    pos = top
+    while pos > floor:
+        step = min(_SCAN_STEP, pos - floor)
+        pos -= step
+        f.seek(pos)
+        idx = f.read(step).rfind(b"\n")
+        if idx >= 0:
+            return pos + idx + 1
+    return None
+
+
+def _holds_line_end(f: BinaryIO, pos: int, top: int) -> bool:
+    """Whether the bytes from `pos` to `top` hold a newline, read forward: the byte at `pos`
+    alone first, then in `_SCAN_STEP` steps."""
+    step = 1
+    f.seek(pos)
+    while pos < top:
+        chunk = f.read(min(step, top - pos))
+        if not chunk:
+            return False
+        if b"\n" in chunk:
+            return True
+        pos += len(chunk)
+        step = _SCAN_STEP
+    return False
+
+
+def complete_size(path: Path, clock: Optional[Callable[[], float]] = None,
+                  capped: bool = True, below: Optional[int] = None) -> int:
     """Bytes up to and including the last newline; 0 when there is none.
 
-    The backward scan is unbounded, so the read is proportional to the unfinished last record.
+    The backward scan reads at most the last `TAIL_SCAN_BYTES` of the file, whatever its
+    size. When they hold no newline and the file is longer, the unfinished last record may
+    begin anywhere before them. While the file was modified within `TAIL_IDLE_S` before
+    `clock` (the wall clock by default), `UnfinishedRecord` is raised, so the transcript counts
+    as unreadable until that record ends; once it has sat idle that long, its writer stopped
+    mid-record and the scan goes on back without the cap. A modification time ahead of `clock`
+    (a clock stepped back, or a file system keeping its own) says nothing about a recent
+    write and never stops the scan, or it could wait until that time comes. With `capped`
+    false, for a caller with no time budget (a pause), the scan always goes back to the last
+    newline.
+
+    `below` is an offset a shrink check compares the result with (a line end of the
+    transcript as measured before). A complete size below it is measured all the same, past
+    the cap: when no newline lies from the byte before `below` to where the capped scan began
+    either, the unfinished record began before `below`, so the transcript was replaced by a
+    shorter file or cut back, and the scan goes on back without the cap. The caller sees the
+    shrink now, before that record can end past `below` and hide it. For a transcript that
+    only grew since `below` was measured, the byte before it is a line end, so this check
+    reads that one byte.
     """
     with open(str(path), "rb") as f:
         f.seek(0, 2)
         size = f.tell()
-        pos = size
-        while pos > 0:
-            step = min(65536, pos)
-            pos -= step
-            f.seek(pos)
-            idx = f.read(step).rfind(b"\n")
-            if idx >= 0:
-                return pos + idx + 1
-    return 0
+        floor = max(0, size - TAIL_SCAN_BYTES) if capped else 0
+        end = _last_line_end(f, size, floor)
+        if end is None and floor > 0:
+            # The file's time before the clock: a write between the two reads never makes
+            # `idle` negative, which would read as a time ahead of the clock.
+            mtime = os.fstat(f.fileno()).st_mtime
+            idle = (clock or time.time)() - mtime
+            if 0 <= idle < TAIL_IDLE_S:
+                if below is None or below <= 0 or _holds_line_end(f, below - 1, floor):
+                    raise UnfinishedRecord()
+                floor = min(floor, below - 1)  # no newline from there on
+            end = _last_line_end(f, floor, 0)
+    return end or 0
+
+
+def latest_cwd(path: Path, session_id: str) -> Optional[str]:
+    """The absolute folder the newest complete records of a transcript name, or None, read
+    from at most its last `HEAD_BYTES` and `HEAD_RECORDS` records: the newest record with a
+    folder decides, and one that names another session, or a folder that is not absolute,
+    gives None."""
+    try:
+        with open(str(path), "rb") as handle:
+            size = handle.seek(0, os.SEEK_END)
+            window = max(0, size - HEAD_BYTES)
+            # From the byte before a window that starts past the file's first byte: the first
+            # piece is then the rest of a line the window cuts, or nothing when the window
+            # starts at a line.
+            start = max(0, window - 1)
+            handle.seek(start)
+            lines = handle.read(size - start).split(b"\n")[:-1]  # the last one is unfinished
+    except OSError:
+        return None
+    for line in reversed(lines[1 if window else 0:][-HEAD_RECORDS:]):
+        try:
+            record = json.loads(line.decode("utf-8")) if len(line) < LINE_MAX else None
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        cwd = record.get("cwd")
+        if isinstance(cwd, str) and cwd:
+            if "\x00" in cwd or not os.path.isabs(cwd):
+                return None
+            return cwd if record.get("sessionId") in (None, session_id) else None
+    return None
+
+
+def first_cwd(path: Path, session_id: str) -> Optional[str]:
+    """The absolute folder the first records of a transcript name, or None.
+
+    Reads a capped head line by line; a line longer than `LINE_MAX` is skipped, not the
+    transcript. The first record with a folder decides: a relative or malformed one is None.
+    """
+    seen = 0
+    records = 0
+    try:
+        with open(str(path), "rb") as handle:
+            while seen < HEAD_BYTES and records < HEAD_RECORDS:
+                limit = min(LINE_MAX, HEAD_BYTES - seen)
+                line = handle.readline(limit)
+                seen += len(line)
+                if not line:
+                    break
+                if not line.endswith(b"\n"):
+                    if len(line) < limit:
+                        break  # the last line of the file, not yet complete
+                    while seen < HEAD_BYTES:  # an oversized line: skip the rest of it
+                        rest = handle.readline(min(LINE_MAX, HEAD_BYTES - seen))
+                        seen += len(rest)
+                        if not rest or rest.endswith(b"\n"):
+                            break
+                    continue
+                records += 1
+                try:
+                    record = json.loads(line.decode("utf-8"))
+                except (ValueError, RecursionError):
+                    continue
+                cwd = record.get("cwd") if isinstance(record, dict) else None
+                if isinstance(cwd, str) and cwd:
+                    if "\x00" in cwd or not os.path.isabs(cwd):
+                        return None
+                    return cwd if record.get("sessionId") in (None, session_id) else None
+    except OSError:
+        return None
+    return None
+
+
+def session_cwd(path: Path, session_id: str) -> Optional[str]:
+    """The folder a session runs in, as exclusion judges it: the one its newest records name
+    (`latest_cwd`), or, when they give none (each of them longer than `LINE_MAX`, say), the one
+    its first records name (`first_cwd`). None when neither gives a folder."""
+    return latest_cwd(path, session_id) or first_cwd(path, session_id)
 
 
 def _option_labels(opts) -> Optional[List[str]]:

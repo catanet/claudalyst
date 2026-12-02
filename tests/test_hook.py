@@ -13,7 +13,8 @@ from types import SimpleNamespace
 from typing import Any, Dict, List, Optional, Tuple
 from unittest import mock
 
-from claudalyst import db, deliver, hook, items, jobs, lifetime, paths, upkeep_due, worker
+from claudalyst import (db, deliver, hook, items, jobs, lifetime, paths, transcript, upkeep_due,
+                        worker)
 from claudalyst.config import INITIALIZED, Config
 from claudalyst.identity import Repo, resolve_repo
 from claudalyst.locks import Lock
@@ -47,6 +48,9 @@ class _CountingFile:
 
     def tell(self) -> int:
         return self.handle.tell()
+
+    def fileno(self) -> int:
+        return self.handle.fileno()
 
     def read(self, size: int = -1) -> bytes:
         data = self.handle.read(size)
@@ -622,7 +626,7 @@ class TestCatchUp(HookCase):
         path = self.earlier(repo, "old", 3, 100.0)
         with closing(self.te.conn()) as conn:
             db.ledger_mark_enqueued(conn, "old", path.stat().st_size)
-        with mock.patch.object(hook, "_size_of", side_effect=AssertionError("read")):
+        with mock.patch.object(hook, "complete_size", side_effect=AssertionError("read")):
             self.start(repo, "new")
         self.assertEqual(self.segments(), [])
 
@@ -654,9 +658,11 @@ class TestCatchUp(HookCase):
                     path.unlink()
                     self.start(repo, "new")
                 else:  # unreadable for now: measured at a later capture
-                    with mock.patch.object(hook, "_size_of", return_value=None) as size_of:
+                    with mock.patch.object(hook, "complete_size",
+                                           side_effect=PermissionError()) as size_of:
                         self.start(repo, "new")
-                    size_of.assert_any_call(str(path))  # catch-up did try to measure it
+                    # Catch-up did try to measure it.
+                    self.assertIn(path, [call[0][0] for call in size_of.call_args_list])
                 with closing(self.te.conn()) as conn:
                     self.assertIsNotNone(db.meta_get(conn, hook.UNMEASURED + name))
 
@@ -907,20 +913,20 @@ class TestCapture(HookCase):
         repo, _ = self.repo("a")
         path = self.transcript("s1", 3)
         payload = self.payload(repo, "s1", path)
-        real = hook._size_of
+        real = hook.complete_size
         measured = []  # type: List[int]
 
-        def measure_then_race(transcript: str) -> Optional[int]:
-            size = real(transcript)
+        def measure_then_race(transcript: Path, *rest: Any, **kw: Any) -> int:
+            size = real(transcript, *rest, **kw)
             if not measured:  # the file grows and another hook tries to capture meanwhile
-                measured.append(size or 0)
+                measured.append(size)
                 with open(str(path), "a", encoding="utf-8") as handle:
                     handle.write('{"type": "user", "n": 9}\n')
                 with mock.patch.object(hook, "BUSY_TIMEOUT_S", 0.01):
                     self.capture(payload, "session-end")
             return size
 
-        with mock.patch.object(hook, "_size_of", measure_then_race):
+        with mock.patch.object(hook, "complete_size", measure_then_race):
             self.capture(payload)
         self.assertTrue(self.logged("hook-skipped", reason="store-busy"))
         self.capture(payload, "session-end")
@@ -958,30 +964,266 @@ class TestCapture(HookCase):
         self.assertEqual(len(self.pending()), 1)
         self.assertEqual(len(self.spawned), 1)
 
-    def test_capture_never_parses_and_reads_a_bounded_tail_for_ordinary_tails(self) -> None:
-        """Bounds reads when the unfinished tail is short; a huge unfinished record is read in full."""
+    def small_scan_cap(self, cap: int, reads: Optional[List[int]] = None) -> ExitStack:
+        """Every scan for a line end reads at most `cap` bytes, a quarter of it per read; with
+        `reads`, the bytes each transcript read returns are added to it."""
+        stack = ExitStack()
+        stack.enter_context(mock.patch.multiple(transcript, TAIL_SCAN_BYTES=cap,
+                                                _SCAN_STEP=cap // 4))
+        stack.enter_context(mock.patch.multiple(hook, TAIL_SCAN_BYTES=cap,
+                                                RESUME_SCAN_BYTES=cap // 4))
+        if reads is not None:
+            real_open = open
+
+            def counting_open(path: Any, mode: str = "r", *args: Any, **kw: Any) -> Any:
+                handle = real_open(path, mode, *args, **kw)
+                return _CountingFile(handle, reads) if mode == "rb" else handle
+
+            for module in ("transcript", "hook"):
+                stack.enter_context(mock.patch("claudalyst.%s.open" % module, counting_open,
+                                               create=True))
+        return stack
+
+    def just_written(self, path: Path) -> Path:
+        """Date the transcript's last write at the hook's clock: it is still being written."""
+        os.utime(str(path), (self.now, self.now))
+        return path
+
+    def test_capture_never_parses_and_reads_a_bounded_tail(self) -> None:
+        """Whatever the tail of a transcript that only grew, a capture reads at most the scan cap
+        of it (and the byte before its queued offset, when it waits); one whose unfinished record
+        runs past the cap queues nothing."""
         repo, _ = self.repo("a")
         reads = []  # type: List[int]
-        real_open = open
-
-        def counting_open(path: Any, mode: str = "r", *args: Any, **kw: Any) -> Any:
-            handle = real_open(path, mode, *args, **kw)
-            return _CountingFile(handle, reads) if mode == "rb" else handle
-
-        allowance = 2 * 65536
-        for session_id, filler in (("small", 0), ("large", 200000)):
-            path = self.transcript(session_id, 3, tail='{"partial')
-            if filler:  # one long line ahead of the short ones: the file outgrows the allowance
+        cap = 4096
+        unfinished = '{"type": "user", "pad": "' + "x" * (3 * cap)
+        for session_id, filler, tail in (("small", 0, '{"partial'),
+                                         ("large", 3 * cap, '{"partial'),
+                                         ("unfinished", 0, unfinished)):
+            path = self.transcript(session_id, 3, tail=tail)
+            if filler:  # one long line ahead of the short ones: the file outgrows the cap
                 pad = json.dumps({"type": "user", "pad": "x" * filler}) + "\n"
                 path.write_text(pad + path.read_text(encoding="utf-8"), encoding="utf-8")
-                self.assertGreater(path.stat().st_size, allowance)
+                self.assertGreater(path.stat().st_size, cap)
+            self.just_written(path)
             reads.clear()
             with mock.patch("claudalyst.transcript.parse", side_effect=AssertionError("parsed")), \
-                    mock.patch("claudalyst.transcript.open", counting_open, create=True):
+                    self.small_scan_cap(cap, reads):
                 self.capture(self.payload(repo, session_id, path), "session-end")
             self.assertGreater(sum(reads), 0)  # the counted open is the one capture uses
-            self.assertLessEqual(sum(reads), allowance)
-        self.assertEqual(len(self.pending()), 2)
+            self.assertLessEqual(sum(reads), cap)
+        self.assertEqual(sorted(j["session_id"] for j in self.pending()), ["large", "small"])
+
+    def test_a_record_unfinished_past_the_scan_cap_is_queued_only_once_it_ends(self) -> None:
+        repo, _ = self.repo("a")
+        cap = 256
+        path = self.just_written(
+            self.transcript("s1", 3, tail='{"type": "user", "pad": "' + "x" * (2 * cap)))
+        payload = self.payload(repo, "s1", path)
+        with self.small_scan_cap(cap):
+            self.capture(payload)
+            self.assertEqual(self.pending(), [])
+            self.assertEqual(self.spawned, [])
+            self.assertEqual(self.enqueued_offset("s1"), 0)
+            self.assertTrue(self.logged("capture-skipped", reason="transcript-unreadable"))
+            with open(str(path), "a", encoding="utf-8") as handle:  # the record ends
+                handle.write('"}\n')
+            self.capture(payload, "session-end")
+        (job,) = self.pending()
+        self.assertEqual((job["start_offset"], job["end_offset"]), (0, path.stat().st_size))
+
+    def test_a_record_left_unfinished_past_the_scan_cap_waits_only_while_it_grows(self) -> None:
+        repo, _ = self.repo("a")
+        cap, idle = 256, 60.0
+        path = self.transcript("s1", 3, tail='{"type": "user", "pad": "' + "x" * (2 * cap))
+        complete = path.read_bytes().rfind(b"\n") + 1
+        payload = self.payload(repo, "s1", path)
+        written = path.stat().st_mtime
+        with self.small_scan_cap(cap), mock.patch.object(transcript, "TAIL_IDLE_S", idle):
+            self.now = written + idle / 2
+            self.capture(payload)
+            with open(str(path), "a", encoding="utf-8") as handle:  # it grows meanwhile
+                handle.write("x" * cap)
+            os.utime(str(path), (self.now, self.now))
+            self.now += idle / 2
+            self.capture(payload)
+            self.assertEqual(self.pending(), [])  # idle long since it began, not since it grew
+            self.now += idle  # its writer stopped mid-record: the records before it are queued
+            self.capture(payload, "session-end")
+        (job,) = self.pending()
+        self.assertEqual((job["start_offset"], job["end_offset"]), (0, complete))
+
+    def test_a_shorter_transcript_still_written_past_the_scan_cap_is_declared_shorter(
+            self) -> None:
+        repo, _ = self.repo("a")
+        cap = 256
+        # Its unfinished last record ends short of what was queued, or runs on past it by more
+        # than the cap: either way the shrink is declared now, before that record ends past it.
+        for past in (False, True):
+            with self.subTest(past=past):
+                session_id = "s%d" % past
+                path = self.transcript(session_id, 40)
+                payload = self.payload(repo, session_id, path)
+                self.capture(payload)  # queued to its end
+                queued = self.enqueued_offset(session_id)
+                data = path.read_bytes()
+                cut = data.rfind(b"\n", 0, queued - 2 * cap) + 1  # the shorter file's line end
+                opened = b'{"type": "user", "pad": "'
+                pad = (queued + 2 * cap if past else queued - 1) - cut - len(opened)
+                path.write_bytes(data[:cut] + opened + b"x" * pad)  # replaced, still written
+                self.just_written(path)
+                with self.small_scan_cap(cap):
+                    self.capture(payload, "session-end")
+                shrink = [(job["start_offset"], job["end_offset"]) for job in self.pending()
+                          if job["session_id"] == session_id
+                          and job["end_offset"] < job["start_offset"]]
+                self.assertEqual(shrink, [(queued, cut)])
+
+    def test_a_capture_that_cannot_measure_a_paused_session_still_notes_it(self) -> None:
+        repo, repo_id = self.repo("a")
+        cap = 256
+        path = self.just_written(
+            self.transcript("s1", 3, tail='{"type": "user", "pad": "' + "x" * (2 * cap)))
+        with closing(self.te.conn()) as conn:
+            db.repo_put(conn, db.RepoRow(id=repo_id, kind="remote", identity="x", root="r",
+                                         common_dir=None, paused=True))
+            db.pause_begin(conn, repo_id)
+        with self.small_scan_cap(cap):
+            self.capture(self.payload(repo, "s1", path))
+        self.assertEqual(self.pending(), [])
+        with closing(self.te.conn()) as conn:
+            self.assertIn("s1", db.pause_noted(conn, repo_id))
+
+    def test_what_an_excluded_capture_cannot_measure_is_never_learned_once_included(
+            self) -> None:
+        repo, _ = self.repo("a")
+        cap = 256
+        path = self.just_written(
+            self.transcript("s1", 3, tail='{"type": "user", "pad": "' + "x" * (2 * cap)))
+        excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
+        with self.small_scan_cap(cap):
+            self.capture(self.payload(repo, "s1", path), ctx=excluded)
+            self.assertEqual(self.pending(), [])
+            with open(str(path), "a", encoding="utf-8") as handle:  # the record ends
+                handle.write('"}\n')
+            ended = path.stat().st_size
+            with open(str(path), "a", encoding="utf-8") as handle:  # once included again
+                handle.write('{"type": "user", "n": 9}\n')
+            self.capture(self.payload(repo, "s1", path), "session-end")
+        (job,) = self.pending()  # neither the lines nor the record written while excluded
+        self.assertEqual((job["start_offset"], job["end_offset"]), (ended, path.stat().st_size))
+
+    def test_a_marked_line_ending_past_the_scan_cap_holds_back_only_until_it_is_reached(
+            self) -> None:
+        repo, _ = self.repo("a")
+        cap = 64
+        path = self.transcript("s1", 1)
+        head = path.stat().st_size
+        long_line = '{"type": "user", "pad": "' + "x" * (2 * cap) + '"}\n'
+        with open(str(path), "a", encoding="utf-8") as handle:  # then a line after the resume
+            handle.write(long_line + '{"type": "user", "n": 9}\n')
+        with closing(self.te.conn()) as conn:  # the resume saw the long line begun
+            db.ledger_mark_enqueued(conn, "s1", head)
+            db.meta_set(conn, hook.UNMEASURED + "s1", "size=%d" % (head + 10))
+        payload = self.payload(repo, "s1", path)
+        reads = []  # type: List[int]
+        with self.small_scan_cap(cap, reads):
+            for _ in range(len(long_line)):  # each capture reads on through the long line
+                reads.clear()
+                self.capture(payload)
+                self.assertLessEqual(sum(reads), 2 * cap)  # back from the end, then forward
+                if self.pending():
+                    break
+                self.assertEqual(self.enqueued_offset("s1"), head)  # nothing skipped yet
+        (job,) = self.pending()  # the long line is paused, the line after it is learned
+        self.assertEqual((job["start_offset"], job["end_offset"]),
+                         (head + len(long_line), complete_size(path)))
+        with closing(self.te.conn()) as conn:
+            self.assertIsNone(db.meta_get(conn, hook.UNMEASURED + "s1"))
+
+    def test_an_excluded_capture_skips_what_follows_a_held_mark_however_far_it_reads(
+            self) -> None:
+        """A mark held back by a line ending past the scan cap never keeps an excluded
+        capture from skipping what was written: once included again, only later lines are
+        learned."""
+        repo, _ = self.repo("a")
+        cap = 64
+        path = self.transcript("s1", 1)
+        head = path.stat().st_size
+        long_line = '{"type": "user", "pad": "' + "x" * (4 * cap) + '"}\n'
+        with open(str(path), "a", encoding="utf-8") as handle:
+            handle.write(long_line + '{"type": "user", "n": 8}\n')
+        with closing(self.te.conn()) as conn:  # the resume saw the long line begun
+            db.ledger_mark_enqueued(conn, "s1", head)
+            db.meta_set(conn, hook.UNMEASURED + "s1", "size=%d" % (head + 10))
+        payload = self.payload(repo, "s1", path)
+        excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
+        with self.small_scan_cap(cap):
+            self.capture(payload, ctx=excluded)
+            with open(str(path), "a", encoding="utf-8") as handle:  # typed while excluded
+                handle.write('{"type": "user", "n": 9}\n')
+            self.capture(payload, ctx=excluded)
+            excluded_end = complete_size(path)
+            with open(str(path), "a", encoding="utf-8") as handle:  # once included again
+                handle.write('{"type": "user", "n": 10}\n')
+            for _ in range(len(long_line)):
+                self.capture(payload)
+                if self.pending():
+                    break
+        (job,) = self.pending()
+        self.assertEqual((job["start_offset"], job["end_offset"]),
+                         (excluded_end, complete_size(path)))
+
+    def test_a_capture_both_paused_and_excluded_skips_the_record_it_finds_unfinished(
+            self) -> None:
+        repo, repo_id = self.repo("a")
+        excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
+        path = self.transcript("s1", 1, tail='{"type": "user", "pad": "x')
+        with closing(self.te.conn()) as conn:
+            db.repo_put(conn, db.RepoRow(id=repo_id, kind="remote", identity="x", root="r",
+                                         common_dir=None, paused=True))
+        self.capture(self.payload(repo, "s1", path), ctx=excluded)
+        with closing(self.te.conn()) as conn:  # the pause ends with the session left alone
+            db.set_paused(conn, repo_id, False)
+        with open(str(path), "a", encoding="utf-8") as handle:  # once included
+            handle.write('"}\n')
+        ended = path.stat().st_size
+        with open(str(path), "a", encoding="utf-8") as handle:
+            handle.write('{"type": "user", "n": 9}\n')
+        self.capture(self.payload(repo, "s1", path), "session-end")
+        (job,) = self.pending()
+        self.assertEqual((job["start_offset"], job["end_offset"]), (ended, path.stat().st_size))
+
+    def excluded_capture_of_an_unfinished_record(self, pad: int, written: float) -> None:
+        """Capture while excluded a transcript whose last record holds `pad` bytes of padding,
+        last written at `written`, under a 64-byte scan cap; end the record and add a line once
+        included, and capture again: only that line is queued."""
+        repo, _ = self.repo("a")
+        excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
+        path = self.transcript("s1", 1, tail='{"type": "user", "pad": "' + "x" * pad)
+        os.utime(str(path), (written, written))
+        with self.small_scan_cap(64):
+            self.capture(self.payload(repo, "s1", path), ctx=excluded)
+            with open(str(path), "a", encoding="utf-8") as handle:  # once included
+                handle.write('"}\n')
+            ended = path.stat().st_size
+            with open(str(path), "a", encoding="utf-8") as handle:
+                handle.write('{"type": "user", "n": 9}\n')
+            self.capture(self.payload(repo, "s1", path), "session-end")
+        (job,) = self.pending()
+        self.assertEqual((job["start_offset"], job["end_offset"]), (ended, path.stat().st_size))
+
+    def test_a_record_unfinished_within_the_scan_cap_at_an_excluded_capture_is_never_learned(
+            self) -> None:
+        self.excluded_capture_of_an_unfinished_record(8, self.now)
+
+    def test_a_record_still_written_past_the_scan_cap_at_an_excluded_capture_is_never_learned(
+            self) -> None:
+        self.excluded_capture_of_an_unfinished_record(128, self.now)
+
+    def test_a_record_left_idle_past_the_scan_cap_at_an_excluded_capture_is_never_learned(
+            self) -> None:
+        self.excluded_capture_of_an_unfinished_record(128, self.now - 2 * transcript.TAIL_IDLE_S)
 
     def test_unknown_account_skips_and_logs(self) -> None:
         repo, _ = self.repo("a")
@@ -1114,6 +1356,95 @@ class TestCapture(HookCase):
         files += [p for p in self.te.paths.root.glob("state.db*") if p.is_file()]
         for file in files:
             self.assertNotIn(secret.encode("utf-8"), file.read_bytes(), file.name)
+
+    def test_a_record_begun_once_a_marked_one_ended_while_excluded_is_never_learned(
+            self) -> None:
+        repo, _ = self.repo("a")
+        excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
+        path = self.transcript("s1", 1, tail='{"type": "user", "n": "unfin')
+        payload = self.payload(repo, "s1", path)
+        self.capture(payload, ctx=excluded)  # marks the record it finds unfinished
+        with open(str(path), "a", encoding="utf-8") as handle:  # it ends, another begins
+            handle.write('ished"}\n{"type": "user", "n": "unfin')
+        self.capture(payload, ctx=excluded)  # nothing complete past the marked line
+        with open(str(path), "a", encoding="utf-8") as handle:  # once included again
+            handle.write('ished"}\n')
+        ended = path.stat().st_size
+        with open(str(path), "a", encoding="utf-8") as handle:
+            handle.write('{"type": "user", "n": 9}\n')
+        self.capture(payload, "session-end")
+        (job,) = self.pending()
+        self.assertEqual((job["start_offset"], job["end_offset"]), (ended, path.stat().st_size))
+
+    def test_an_excluded_capture_with_a_held_mark_marks_the_record_it_finds_unfinished(
+            self) -> None:
+        repo, _ = self.repo("a")
+        cap = 64
+        path = self.transcript("s1", 1)
+        head = path.stat().st_size
+        long_line = '{"type": "user", "pad": "' + "x" * (4 * cap) + '"}\n'
+        with open(str(path), "a", encoding="utf-8") as handle:
+            handle.write(long_line + '{"type": "user", "n": "typed while excluded, unfin')
+        with closing(self.te.conn()) as conn:  # the resume saw the long line begun
+            db.ledger_mark_enqueued(conn, "s1", head)
+            db.meta_set(conn, hook.UNMEASURED + "s1", "size=%d" % (head + 10))
+        payload = self.payload(repo, "s1", path)
+        excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
+        with self.small_scan_cap(cap):
+            self.capture(payload, ctx=excluded)
+            with open(str(path), "a", encoding="utf-8") as handle:  # once included again
+                handle.write('ished"}\n')
+            ended = path.stat().st_size
+            with open(str(path), "a", encoding="utf-8") as handle:
+                handle.write('{"type": "user", "n": 10}\n')
+            for _ in range(len(long_line)):
+                self.capture(payload)
+                if self.pending():
+                    break
+        self.assertEqual([(j["start_offset"], j["end_offset"]) for j in self.pending()],
+                         [(ended, complete_size(path))])
+
+    def test_a_held_scan_reads_every_byte_whatever_the_marked_lines_length(self) -> None:
+        cap = 8
+        path = self.te.home / "t.jsonl"
+        with mock.patch.multiple(hook, TAIL_SCAN_BYTES=cap, RESUME_SCAN_BYTES=3):
+            for length in range(cap, 3 * cap + 1):  # the line's end at every place in a stride
+                with self.subTest(length=length):
+                    path.write_bytes(b"x" * length + b"\n" + b"after\n")
+                    end = path.stat().st_size
+                    mark = "size=1"  # type: Optional[str]
+                    cut = 0
+                    for _ in range(length):
+                        cut, mark = hook._paused_end(str(path), str(mark), end, 0, end)
+                        if mark is None:
+                            break
+                        self.assertEqual(cut, 0)  # held: nothing skipped yet
+                    self.assertEqual((cut, mark), (length + 1, None))
+
+    def test_an_excluded_capture_that_cannot_measure_widens_the_mark_it_finds(self) -> None:
+        repo, _ = self.repo("a")
+        cap = 64
+        path = self.transcript("s1", 1, tail='{"type": "user", "n": "unfin')
+        excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
+        payload = self.payload(repo, "s1", path)
+        with self.small_scan_cap(cap):
+            self.capture(payload, ctx=excluded)  # marks the record it finds unfinished
+            with open(str(path), "a", encoding="utf-8") as handle:  # typed while excluded
+                handle.write('ished"}\n{"type": "user", "n": 8}\n'
+                             '{"type": "user", "pad": "' + "x" * (2 * cap))
+            self.just_written(path)
+            self.capture(payload, ctx=excluded)  # cannot measure: still written past the cap
+            with open(str(path), "a", encoding="utf-8") as handle:  # once included again
+                handle.write('"}\n')
+            ended = path.stat().st_size
+            with open(str(path), "a", encoding="utf-8") as handle:
+                handle.write('{"type": "user", "n": 9}\n')
+            for _ in range(ended):  # a held mark moves on a scan's length per capture
+                self.capture(payload, "session-end")
+                if self.pending():
+                    break
+        (job,) = self.pending()
+        self.assertEqual((job["start_offset"], job["end_offset"]), (ended, path.stat().st_size))
 
 
 class TestMain(HookCase):

@@ -58,7 +58,10 @@ billed, or a removed lesson coming back without the person acting.
 - **The queue.** The queue is file-based, with deterministic job keys and `applied_segments` for
   idempotence. Small windows when scanning folders are accepted.
 - **Retries.** A usage limit does not count as an attempt. A transient failure does not count,
-  up to six times. Any other failure is retried twice, then dropped, and the ledger is committed
+  up to six times. A transcript whose last record runs unfinished at or past the scan cap
+  while it is written never counts, as an attempt or in the hourly budget: its job waits on the
+  backoff steps until the record ends or the transcript sits idle (see the scan cap under
+  **Pause**). Any other failure is retried twice, then dropped, and the ledger is committed
   past it. There is no replay of failed ranges.
 - **Run history and capture.** There is one run row per job. Backfill orders sessions by file
   modification time. Bare `capture` picks the latest session of the repository on the shell's
@@ -82,13 +85,13 @@ billed, or a removed lesson coming back without the person acting.
   that had ended. Pause and resume read their times under the
   store's write lock, and a pause ends only once the resume's commit is visible. The gate's
   limits: a resume stopped before it ends its pause leaves the pause open, so nothing is
-  learned there until a later resume ends it (`status` shows the repository paused meanwhile);
-  a queued prompt split across two jobs is paired only while its other half lies within the
-  parser's look-back (`_LOOKBACK`) and pair window (`_PAIR_WINDOW`), so past that each half is judged by its own
-  times; and the gate assumes the wall clock is not stepped back during a pause. The boot clock widens
-  a closed pause for some such steps; otherwise only the offsets keep the records typed after
-  one from a model. The offsets that pause and resume keep are a first defense; their limits
-  cost lessons only:
+  learned there until a later resume ends it (`status` shows the repository paused meanwhile); a
+  queued prompt split across two jobs is paired only while its other half lies within the
+  parser's look-back (`_LOOKBACK`) and pair window (`_PAIR_WINDOW`), so past that each half is
+  judged by its own times; and the gate assumes the wall clock is not stepped back during a
+  pause. The boot clock widens a closed pause for some such steps; otherwise only the offsets
+  keep the records typed after one from a model. The offsets that pause and resume keep are a
+  first defense; their limits cost lessons only:
   - A session whose start was never recorded, or recorded another identity of its folder
     (before a remote was added, or while git was slow), and that changed during the pause
     loses its text from before the pause.
@@ -102,6 +105,66 @@ billed, or a removed lesson coming back without the person acting.
     whichever repository it wrote it. One the resume finds by its first folder while it now
     runs in a checkout of the repository it is recorded under (a reused path) keeps its offsets
     there, so it loses only that.
+  - A capture in an excluded repository, paused or not, by a hook or by `capture` (which is
+    refused all the same), skips what the session wrote up to then. A record it finds
+    unfinished, or a transcript it cannot measure (unreadable, missing, or as below), is marked
+    as a resume marks one: the next measurement skips through the line holding the last byte the
+    capture saw, or, with no size, through all it sees then, and so skips what a missing one
+    gets meanwhile too. `capture` picks the session by repository, so it judges the folder the
+    session runs in: the one its newest records name, or, when none of those can be read (each
+    one longer than the line cap, together filling the stretch read for them), the one its first
+    records name. It skips only when that folder is excluded, and from an excluded folder it is
+    refused with nothing changed when the session runs in another, included checkout of the
+    repository, or neither its newest nor its first records name a folder, or the folder is gone
+    and judged included. A folder that is gone (a removed checkout) is judged without git by the
+    exclude globs on it and on each folder above it, since its top folder can no longer be told,
+    so a removed excluded checkout stays excluded; this may exclude more than git would have.
+    Every other path that picks sessions by repository judges them the same way: a session
+    start's catch-up, a pause queueing what was written before it, and `backfill` treat a
+    session that runs in an excluded folder as an excluded capture (what it wrote is skipped and
+    an unfinished record marked, never queued), and the worker skips a job whose session runs in
+    an excluded folder or that carries an excluded folder (`backfill` queues a session under the
+    folder its first records name, so one that began in an excluded checkout is skipped too). A
+    pause made from an excluded checkout queues a session whose newest records name an included
+    checkout of the repository under that checkout, so its text from before the pause is kept;
+    one whose newest records name no folder that can be read, or one that is gone or now
+    resolves elsewhere, is left to the resume and, like the sessions in the first limit above,
+    loses its text from before the pause when it writes during it. For this judgment a folder is
+    resolved with git only when exclude globs are set, and at most once in a command, a hook or
+    a job, which reuses a folder it resolved already (its own included); a pause resolves its
+    sessions' folders before its write transaction, running git under it only for a folder a
+    transcript named since. Exclusion is judged at each capture and when each job runs, not per
+    record, so the promise that what was written while excluded is never learned holds up to the
+    last capture made while excluded: what a session writes after that capture and before the
+    exclusion ends is learned like any later text.
+  - A scan for a line end reads at most `TAIL_SCAN_BYTES` (4 MiB, far above ordinary records) of
+    a transcript: back from its end to measure it, and forward from the last byte a mark saw. A
+    transcript whose last record runs unfinished at or past the cap (its last `TAIL_SCAN_BYTES`
+    hold no line end) cannot be measured while that record is written and counts as unreadable
+    meanwhile: a capture queues nothing (a paused repository still notes the session in its
+    pause, and an excluded one marks it, so that record is skipped too), a resume marks the
+    session as unmeasured, and a job whose shrink check cannot measure it waits without counting
+    an attempt or taking a place in the hourly budget. A shrink check (a capture's against the
+    offset it queues from, a job's against its range and what was queued) measures such a
+    transcript all the same when no line end lies from that offset's last byte to where the
+    capped scan began, since its complete size is then below the offset: it scans back past the
+    cap, so a transcript replaced by a shorter file is seen as shorter before its unfinished
+    record can end past the offset and hide the shrink (a capture declares it as a queued job,
+    which does nothing if the worker first runs after that record ended past the offset). For a
+    transcript that only grew, the offset's last byte is a line end, so ruling this out reads
+    one byte. Once the transcript has
+    gone `TAIL_IDLE_S` (five minutes) without a write, its writer stopped mid-record, and every
+    measurement scans back past the cap to the last line end, reading the unfinished record each
+    time; that record counts only once it ends. A modification time ahead of the clock counts as
+    idle too, so a clock stepped back never holds a transcript unmeasured. A pause, a command
+    with no time budget, always scans back to the last line end: it queues every record complete
+    before the unfinished one and leaves that one to the resume, like any record begun before a
+    pause (learned once it ends when the session did not run during the pause, skipped with the
+    paused period otherwise). A marked line (a resume's, or an excluded capture's) whose end
+    lies past what one forward scan reads from the last byte the mark saw holds back the lines
+    after it: each capture moves the mark on by up to the cap and queues nothing, and the first
+    one that reaches the line's end skips through it and queues what follows. Beyond what a
+    pause or an exclusion skips, its text is only delayed: never learned early and never lost.
 
   A session belongs to the repositories it was recorded under or seen in. The gate does not
   resolve the folder each record names: a session of another repository whose working folder

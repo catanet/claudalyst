@@ -263,7 +263,7 @@ def _enable_wal(conn: sqlite3.Connection, busy_timeout: float) -> None:
 
     SQLite can report busy for the journal-mode switch without calling the busy
     handler, so the timeout is honored here by retrying. Each attempt waits at most
-    the time remaining; the caller's busy timeout is restored afterwards.
+    the time remaining; the caller's busy timeout is restored afterward.
     """
     deadline = time.monotonic() + busy_timeout
     delay = 0.005

@@ -31,7 +31,7 @@ from . import db, deliver, hook, items, lifetime, review, settings, sync
 from .accounts import Account, config_root_for, resolve_account, shell_account
 from .config import disabled, load_config
 from .fsutil import atomic_write_text
-from .gate import skip_reason
+from .gate import has_exclude_globs, runs_excluded, skip_reason
 from .identity import Repo, inside, resolve_repo
 from .locks import Lock
 from .log import LOG_NAME, log
@@ -43,7 +43,7 @@ from .rules import tilde
 from .safedir import Dir
 from .scrub import scrub
 from .spawn import spawn_detached
-from .transcript import complete_size
+from .transcript import complete_size, first_cwd, latest_cwd, session_cwd
 from .validate import OpContext
 
 FILE_MAX_BYTES = 64 * 1024
@@ -54,9 +54,6 @@ BACKFILL_DAYS = 30
 BACKFILL_DAYS_MAX = 365
 DAY_S = 86400.0
 HINT_MAX = 300  # characters of a capture hint kept
-HEAD_BYTES = 128 * 1024  # of a transcript read to learn which folder it belongs to
-HEAD_RECORDS = 40
-LINE_MAX = 64 * 1024  # a longer line in a transcript's head is skipped
 RECENT_RUNS = 10
 RECENT_FAILURES = 5
 PAUSED_AT = hook.PAUSED_AT  # meta key prefix: when the repository was paused (read by pipeline)
@@ -551,13 +548,29 @@ def _capture(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
                    else _recorded_account(ctx, session))
         row = db.repo_get(conn, target.repo.id)
         path = db.session_path(session["transcript_path"])
-        reason = skip_reason(ctx.env, path, target.repo,
-                             bool(row and row.paused), ctx.cfg.exclude_globs)
-        if reason is not None:
+        reason = skip_reason(ctx.env, path, target.repo, False, ctx.cfg.exclude_globs)
+        if reason in (None, "excluded"):
+            # The session is picked by repository, so it may run in another checkout of it
+            # than this shell's: exclusion is judged by the folder the session runs in.
+            if runs_excluded(path, session["session_id"], ctx.cfg.exclude_globs, GIT_TIMEOUT_S,
+                             resolved={target.cwd: target.repo}):
+                reason = "excluded"
+            elif reason == "excluded":
+                raise review.Refused(reason)
+        if reason is None and row is not None and row.paused:
+            reason = "paused"
+        # A capture of a session that runs in an excluded folder, paused or not, skips what
+        # the session wrote so far, as a hook's does (`hook.enqueue_segment`), so that text is
+        # never learned once the exclusion ends; it is refused all the same. One from an
+        # excluded folder of a session that runs elsewhere, or whose folder cannot be told, is
+        # refused with nothing changed, as is a paused one: the pause queued what the session
+        # wrote before it and the resume skips what it wrote during it, while the session named
+        # here may have written nothing since.
+        if reason is not None and reason != "excluded":
             raise review.Refused(reason)
         job, why = hook.enqueue_segment(
             hctx, conn, "capture", account, target.repo, target.cwd,
-            session["session_id"], path, None, hint)
+            session["session_id"], path, reason, hint)
     if job is None:
         raise review.Refused(why or "nothing-queued")
     hook.spawn_worker(hctx, account)
@@ -565,29 +578,111 @@ def _capture(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
     return 0
 
 
-def _queue_before_pause(ctx: _Context, conn: sqlite3.Connection, repo: Repo,
-                        cwd: str) -> Tuple[float, List[str]]:
+def _pause_rows(conn: sqlite3.Connection, repo_id: str) -> List[sqlite3.Row]:
+    """The sessions recorded under the repository, oldest first."""
+    return conn.execute("SELECT session_id, transcript_path, account FROM sessions "
+                        "WHERE repo_id = ? ORDER BY last_seen, rowid", (repo_id,)).fetchall()
+
+
+def _grown(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    """True when a session's transcript is larger than its enqueued offset; False when its
+    `stat` fails (not written yet, moved away, or unreadable for now)."""
+    try:
+        size = os.stat(db.session_path(row["transcript_path"])).st_size
+    except OSError:
+        return False
+    return size > db.ledger_get(conn, row["session_id"]).enqueued_offset
+
+
+def _folders_before_pause(ctx: _Context, repo: Repo, cwd: str) -> Dict[str, Repo]:
+    """What each folder the repository's grown sessions run in (`transcript.session_cwd`)
+    resolves to now, read before the pause's write transaction, which may wait for the lock:
+    this reads transcript tails and runs git, once per folder. The shell's folder `cwd`, which
+    resolves to `repo`, is there from the start. Only folders that exist are resolved, and none
+    when no exclude glob is set (no folder is judged then) or the repository is paused already
+    (the pause queues nothing). `_queue_before_pause` judges these folders without git and
+    resolves under the lock only one a transcript named since."""
+    folders = {cwd: repo}  # type: Dict[str, Repo]
+    if not has_exclude_globs(ctx.cfg.exclude_globs):
+        return folders
+    with closing(ctx.connect()) as conn:
+        row = db.repo_get(conn, repo.id)
+        if row is not None and row.paused:
+            return folders
+        grown = [(r["session_id"], db.session_path(r["transcript_path"]))
+                 for r in _pause_rows(conn, repo.id) if _grown(conn, r)]
+    for session_id, path in grown:
+        folder = session_cwd(Path(path), session_id)
+        if folder is not None and folder not in folders and os.path.isdir(folder):
+            folders[folder] = resolve_repo(folder, timeout=GIT_TIMEOUT_S)
+    return folders
+
+
+def _own_checkout(ctx: _Context, path: str, session_id: str, repo_id: str,
+                  folders: Dict[str, Repo]) -> Optional[Tuple[Repo, str]]:
+    """The checkout of the repository that a session runs in, and its folder: the folder its
+    newest records name (`transcript.latest_cwd`), resolved by `folders` (by git when it is not
+    there, and kept in it). None when no folder is named or it is gone, or it resolves now to
+    another repository, outside its top folder, or to an excluded repository."""
+    folder = latest_cwd(Path(path), session_id)
+    if folder is None or not os.path.isdir(folder):
+        return None
+    found = folders.get(folder)
+    if found is None:
+        found = folders[folder] = resolve_repo(folder, timeout=GIT_TIMEOUT_S)
+    if (found.id != repo_id or not inside(found.root, folder)
+            or skip_reason({}, None, found, False, ctx.cfg.exclude_globs) is not None):
+        return None
+    return found, folder
+
+
+def _queue_before_pause(ctx: _Context, conn: sqlite3.Connection, repo: Repo, cwd: str,
+                        folders: Dict[str, Repo]) -> Tuple[float, List[str]]:
     """Queue what each recorded session of the repository wrote before the pause, up to its
     transcript's current complete size (`hook.enqueue_segment`, oldest session first), under
-    the account it was recorded with. Returns a time after every job's creation, and every
-    session it looked at, whether its transcript could be measured or not (not written yet,
-    moved away, or unreadable for now): any of them may write on while paused, so they take
-    part in the pause (`hook.note_paused`). The jobs run although the repository is paused
-    (`pipeline.paused_for`), at the account's next worker."""
+    the account it was recorded with. A session that runs in an excluded folder, judged as
+    `_capture` judges it (`gate.runs_excluded`), has what it wrote skipped instead, never
+    queued. From an excluded folder, a session that runs in an included checkout of the
+    repository is queued under that checkout (`_own_checkout`), which the worker judges, so its
+    text from before the pause is kept; one whose newest records name no folder it can read
+    is left to the resume. `folders` holds the folders resolved before the write transaction
+    (`_folders_before_pause`), so git seldom runs under it, and keeps each one resolved under
+    it, so git runs once per folder. The scan for that size is not capped (`before_pause`), so
+    a transcript whose last record runs unfinished at or past `transcript.TAIL_SCAN_BYTES` has
+    the records complete before that one queued, and the record is left to the resume. Returns
+    a time after every job's creation, and every session it looked at, whether its transcript
+    could be measured or not (not written yet, moved away, or unreadable for now): any of them
+    may write on while paused, so they take part in the pause (`hook.note_paused`). The jobs
+    run although the repository is paused (`pipeline.paused_for`), at the account's next
+    worker."""
     base = time.time()
     ticks = itertools.count()
     hctx = replace(_hook_context(ctx), clock=lambda: base + next(ticks) * 0.001)
-    rows = conn.execute("SELECT session_id, transcript_path, account FROM sessions "
-                        "WHERE repo_id = ? ORDER BY last_seen, rowid", (repo.id,)).fetchall()
+    rows = _pause_rows(conn, repo.id)
+    globs = ctx.cfg.exclude_globs
+    # Folder -> resolves to an excluded repository: those resolved before the transaction, and
+    # this shell's folder, which resolves to `repo`.
+    known = {folder: skip_reason({}, None, found, False, globs) == "excluded"
+             for folder, found in folders.items()}
+    known[cwd] = skip_reason({}, None, repo, False, globs) == "excluded"
     for row in rows:
-        path = db.session_path(row["transcript_path"])
-        try:
-            grown = os.stat(path).st_size > db.ledger_get(conn, row["session_id"]).enqueued_offset
-        except OSError:  # not written yet, moved away, or unreadable for now: nothing queued
+        if not _grown(conn, row):  # unwritten, moved, unreadable for now, or nothing new
             continue
-        if grown and skip_reason(ctx.env, path, repo, False, ctx.cfg.exclude_globs) is None:
-            hook.enqueue_segment(hctx, conn, "pause", Account(db.account_key(row["account"]), None, None),
-                                 repo, cwd, row["session_id"], path, None)
+        path = db.session_path(row["transcript_path"])
+        # Judged as `_capture` judges it: by the folder the session runs in.
+        reason = skip_reason(ctx.env, path, repo, False, globs)
+        if reason not in (None, "excluded"):
+            continue
+        at = (repo, cwd)  # type: Optional[Tuple[Repo, str]]
+        if runs_excluded(path, row["session_id"], globs, GIT_TIMEOUT_S, known, folders):
+            reason = "excluded"
+        elif reason == "excluded":  # this shell's folder only: queued where the session runs
+            at, reason = _own_checkout(ctx, path, row["session_id"], repo.id, folders), None
+        if at is None:
+            continue
+        account = Account(db.account_key(row["account"]), None, None)
+        hook.enqueue_segment(hctx, conn, "pause", account, at[0], at[1], row["session_id"],
+                             path, reason, before_pause=True)
     return max(time.time(), hctx.clock()), [row["session_id"] for row in rows]
 
 
@@ -637,16 +732,17 @@ def _skip_paused_period(conn: sqlite3.Connection, repo_id: str,
 
 
 def _end_paused_period(conn: sqlite3.Connection, session_id: str, path: Path) -> None:
-    """End, at a resume, the paused period of a session that ran during the pause: the range
-    up to its transcript's complete size now is marked taken (`db.ledger_skip`), and a record
-    still unfinished now was begun while paused, so it stays paused through its line end
-    (`hook.mark_unfinished`). A transcript measured below its enqueued offset was replaced by
-    a shorter file, or shrank and grew again while paused: what it holds is kept as paused
-    for the shrink (`db.ledger_skip_shorter`). A transcript that cannot be read, or is
-    missing (or behind a path through a file), is marked with the size its `stat` gives
-    (`hook.mark_unmeasured`), so its first measurement afterwards ends the paused period
-    instead and queues what follows (`hook.enqueue_segment`): a missing one restored later
-    has its paused bytes skipped. A measurement here ends any mark an earlier resume left."""
+    """End, at a resume, the paused period of a session that ran during the pause: the range up
+    to its transcript's complete size now is marked taken (`db.ledger_skip`), and a record still
+    unfinished now was begun while paused, so it stays paused through its line end
+    (`hook.mark_unfinished`). A transcript measured below its enqueued offset was replaced by a
+    shorter file, or shrank and grew again while paused: what it holds is kept as paused for the
+    shrink (`db.ledger_skip_shorter`). A transcript that cannot be read or measured (its last
+    record unfinished at or past `transcript.TAIL_SCAN_BYTES` while it is still being written),
+    or is missing (or behind a path through a file), is marked with the size its `stat` gives
+    (`hook.mark_unmeasured`), so its first measurement afterward ends the paused period instead
+    and queues what follows (`hook.enqueue_segment`): a missing one restored later has its
+    paused bytes skipped. A measurement here ends any mark an earlier resume left."""
     try:
         end = complete_size(path)
         seen = os.stat(str(path)).st_size
@@ -696,7 +792,7 @@ def _unrecorded_sessions(ctx: _Context, conn: sqlite3.Connection, repo: Repo, si
             recorded = db.session_repo(conn, session_id)
             if recorded == repo.id:
                 continue
-            cwd = _recorded_cwd(path, session_id)
+            cwd = first_cwd(path, session_id)
             if cwd is None:
                 continue
             if cwd not in here:
@@ -708,10 +804,10 @@ def _unrecorded_sessions(ctx: _Context, conn: sqlite3.Connection, repo: Repo, si
 
 
 def _runs_in(repo_id: str, path: Path, session_id: str) -> bool:
-    """True when the newest records of the session's transcript (`_latest_cwd`) name a folder
-    that resolves now to that repository under a remote or root-commit identity, inside its
-    top folder."""
-    latest = _latest_cwd(path, session_id)
+    """True when the newest records of the session's transcript (`transcript.latest_cwd`) name
+    a folder that resolves now to that repository under a remote or root-commit identity,
+    inside its top folder."""
+    latest = latest_cwd(path, session_id)
     if latest is None or not os.path.isdir(latest):
         return False
     current = resolve_repo(latest, timeout=GIT_TIMEOUT_S)
@@ -792,6 +888,9 @@ def _pause(args: Sequence[str], ctx: _Context, stdout: TextIO, paused: bool) -> 
     cwd = _cwd()
     repo = resolve_repo(cwd, timeout=GIT_TIMEOUT_S)
     scan = None if paused else _scan_before_resume(ctx, repo)
+    # Resolved before the write transaction, as the resume's scan is: git runs outside it.
+    folders = (_folders_before_pause(ctx, repo, cwd) if paused and inside(repo.root, cwd)
+               else {})  # type: Dict[str, Repo]
     with closing(ctx.connect()) as conn:
         with db.transaction(conn):
             # One write transaction from the check to the change: a second pause or resume
@@ -804,7 +903,7 @@ def _pause(args: Sequence[str], ctx: _Context, stdout: TextIO, paused: bool) -> 
                 now = time.time()
                 taking_part = []  # type: List[str]
                 if inside(repo.root, cwd):  # never queue for a folder outside its root
-                    now, taking_part = _queue_before_pause(ctx, conn, repo, cwd)
+                    now, taking_part = _queue_before_pause(ctx, conn, repo, cwd, folders)
                 db.meta_set(conn, PAUSED_AT + repo.id, repr(now))
                 for session_id in taking_part:
                     hook.note_paused(conn, session_id, repo.id)
@@ -936,80 +1035,14 @@ def _transcripts(root: Path, since: float) -> List[Tuple[float, str, Path]]:
     return found
 
 
-def _recorded_cwd(path: Path, session_id: str) -> Optional[str]:
-    """The absolute folder the first records of a transcript name, or None.
-
-    Reads a capped head line by line; a line longer than `LINE_MAX` is skipped, not the
-    transcript. The first record with a folder decides: a relative or malformed one is None.
-    """
-    seen = 0
-    records = 0
-    try:
-        with open(str(path), "rb") as handle:
-            while seen < HEAD_BYTES and records < HEAD_RECORDS:
-                limit = min(LINE_MAX, HEAD_BYTES - seen)
-                line = handle.readline(limit)
-                seen += len(line)
-                if not line:
-                    break
-                if not line.endswith(b"\n"):
-                    if len(line) < limit:
-                        break  # the last line of the file, not yet complete
-                    while seen < HEAD_BYTES:  # an oversized line: skip the rest of it
-                        rest = handle.readline(min(LINE_MAX, HEAD_BYTES - seen))
-                        seen += len(rest)
-                        if not rest or rest.endswith(b"\n"):
-                            break
-                    continue
-                records += 1
-                try:
-                    record = json.loads(line.decode("utf-8"))
-                except (ValueError, RecursionError):
-                    continue
-                cwd = record.get("cwd") if isinstance(record, dict) else None
-                if isinstance(cwd, str) and cwd:
-                    if "\x00" in cwd or not os.path.isabs(cwd):
-                        return None
-                    return cwd if record.get("sessionId") in (None, session_id) else None
-    except OSError:
-        return None
-    return None
-
-
-def _latest_cwd(path: Path, session_id: str) -> Optional[str]:
-    """The absolute folder the newest complete records of a transcript name, or None, read
-    from at most its last `HEAD_BYTES` and `HEAD_RECORDS` records as `_recorded_cwd` reads its
-    first: the newest record with a folder decides."""
-    try:
-        with open(str(path), "rb") as handle:
-            size = handle.seek(0, os.SEEK_END)
-            window = max(0, size - HEAD_BYTES)
-            # From the byte before a window that starts past the file's first byte: the first
-            # piece is then the rest of a line the window cuts, or nothing when the window
-            # starts at a line.
-            start = max(0, window - 1)
-            handle.seek(start)
-            lines = handle.read(size - start).split(b"\n")[:-1]  # the last one is unfinished
-    except OSError:
-        return None
-    for line in reversed(lines[1 if window else 0:][-HEAD_RECORDS:]):
-        try:
-            record = json.loads(line.decode("utf-8")) if len(line) < LINE_MAX else None
-        except (ValueError, RecursionError):
-            continue
-        if not isinstance(record, dict):
-            continue
-        cwd = record.get("cwd")
-        if isinstance(cwd, str) and cwd:
-            if "\x00" in cwd or not os.path.isabs(cwd):
-                return None
-            return cwd if record.get("sessionId") in (None, session_id) else None
-    return None
-
-
-def _belongs(cwd: str, repo_id: str) -> bool:
-    """True when the folder resolves to the repository and lies inside its top folder."""
-    repo = resolve_repo(cwd, timeout=GIT_TIMEOUT_S)
+def _belongs(cwd: str, repo_id: str, resolved: Optional[Dict[str, Repo]] = None) -> bool:
+    """True when the folder resolves to the repository and lies inside its top folder.
+    `resolved` keeps, per folder, what git resolved it to, read before git runs."""
+    repo = resolved.get(cwd) if resolved is not None else None
+    if repo is None:
+        repo = resolve_repo(cwd, timeout=GIT_TIMEOUT_S)
+        if resolved is not None:
+            resolved[cwd] = repo
     return repo.id == repo_id and inside(repo.root, cwd)
 
 
@@ -1043,16 +1076,24 @@ def _backfill(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
             account = _recorded_account(ctx, session)
         projects = config_root_for(account.key, ctx.home) / "projects"
         here = {}  # type: Dict[str, bool]  # recorded folder -> resolves to this repository
+        # Folder -> resolves to an excluded repository; this shell's resolves to one that is not.
+        known = {target.cwd: False}
+        resolved = {target.cwd: target.repo}  # folder -> what git resolved it to
         for _mtime, name, path in _transcripts(projects, base - days * DAY_S):
             session_id = name[:-len(".jsonl")]
-            cwd = _recorded_cwd(path, session_id) if _SESSION_ID.match(session_id) else None
+            cwd = first_cwd(path, session_id) if _SESSION_ID.match(session_id) else None
             if cwd is None:
                 continue
             if cwd not in here:
-                here[cwd] = os.path.isdir(cwd) and _belongs(cwd, target.repo.id)
+                here[cwd] = os.path.isdir(cwd) and _belongs(cwd, target.repo.id, resolved)
             if here[cwd]:
+                # Judged as `_capture` judges it: a session that runs in an excluded folder has
+                # what it wrote skipped, never queued.
+                excluded = runs_excluded(str(path), session_id, ctx.cfg.exclude_globs,
+                                         GIT_TIMEOUT_S, known, resolved)
                 job, _why = hook.enqueue_segment(hctx, conn, "backfill", account,
-                                                 target.repo, cwd, session_id, str(path), None)
+                                                 target.repo, cwd, session_id, str(path),
+                                                 "excluded" if excluded else None)
                 queued += job is not None
     if queued:
         hook.spawn_worker(hctx, account)
@@ -1084,7 +1125,7 @@ def _config(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
 
 def _init(args: Sequence[str], ctx: _Context, stdout: TextIO, stdin: TextIO) -> int:
     """Offer the settings: asked one by one on a terminal, otherwise listed with how to set
-    them. Either way the settings count as offered afterwards."""
+    them. Either way the settings count as offered afterward."""
     if args:
         raise _Usage()
     if _is_terminal(stdin):

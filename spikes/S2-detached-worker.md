@@ -19,7 +19,7 @@ It relies on the `worker-finished` log line the worker writes when it exits.
 
 - A `worker-finished` line is logged for each run.
 - The worker-finished line that follows the exit has a `jobs` field of at least 1 (the worker did real work, rather than finding an empty queue at once; the log has no start line, so `jobs` is the field that ties the line to the queued work) and a `ts` later than the time the session process exited, in both cases. A worker that finishes before the exit proves nothing; repeat with more queued work. A skipped job is counted in `jobs` too, so `jobs` alone does not show model work.
-- For the print-mode run, the log has no `segment-skipped` line for its segment. A `segment-skipped` line with reason `too-small` means the gate skipped it and the run proves nothing; redo it with a segment that passes the gate.
+- For the print-mode run, the log has a `segment-finished` line whose `job` field equals the `job` of that run's `job-enqueued` line (the hook writes it when it queues the run's range), and its `ts` is later than the time the session process exited. `jobs` of at least 1 and the absence of `segment-skipped` are not proof of model work: a `job-skipped` event for the job can come before any segment is read. A `job-skipped` line for that job, or a `segment-skipped` line (for example reason `too-small`), means the gate skipped it and the run proves nothing; redo it with a segment that passes the gate.
 - The hook returned within its time budget and printed nothing but session-start context.
 - No orphaned worker is left running once `worker-finished` appears.
 

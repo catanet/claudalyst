@@ -1119,7 +1119,7 @@ def settle(conn, repo: Repo, cfg: Config, home: Path, user_skills_dir: Path) -> 
     The caller holds the repository lock (`sync_repo` does, and runs this step first).
     Creates nothing; a repository without a skills folder has nothing to settle.
 
-    Invariant afterwards: every `done` row describes the disk (each listed file exists with
+    Invariant afterward: every `done` row describes the disk (each listed file exists with
     the listed hash), except files reported as `foreign-file` and folders reported as
     `io-error`, which could not be settled and are retried next run.
     """

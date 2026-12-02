@@ -99,7 +99,7 @@ from .accounts import config_root_for
 from .apply import Applied, ApplyContext, apply_operations
 from .condense import Condensed, condense
 from .config import Config
-from .gate import gate, segment_stats, skip_reason
+from .gate import gate, runs_excluded, segment_stats, skip_reason
 from .identity import Repo, resolve_repo
 from .jobs import Job
 from .knowledge import existing_knowledge
@@ -983,19 +983,27 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     enqueued offset (read before that measurement, so a capture that measures a grown file
     meanwhile never counts) shrank (a transcript only grows): the range's bytes may now be
     others, typed while paused, as for a job queued before a pause during which a shorter file
-    replaced the transcript. The ledger is reset to 0, or past the bytes skipped while paused
-    or excluded that the shorter file still holds (`db.ledger_skipped_within`), and the job is
-    skipped. The offset and the size are read and measured again under the write lock the
-    reset is written in, so a stretch a resume or a capture skipped meanwhile is never reset
-    below. A range that ends before its start over a file that did not shrink holds nothing
-    new and is skipped, the ledger untouched.
+    replaced the transcript. The ledger is reset to 0, or past the bytes skipped while paused or
+    excluded that the shorter file still holds (`db.ledger_skipped_within`), and the job is
+    skipped. The offset and the size are read and measured again under the write lock the reset
+    is written in, so a stretch a resume or a capture skipped meanwhile is never reset below. A
+    range that ends before its start over a file that did not shrink holds nothing new and is
+    skipped, the ledger untouched. A transcript that cannot be measured now, its last record
+    unfinished at or past `transcript.TAIL_SCAN_BYTES` while it is still being written, raises
+    `transcript.UnfinishedRecord` from either measurement with the ledger untouched (a reset's
+    transaction rolls back), and the worker requeues the job without counting an attempt or
+    taking a place in the hourly budget, so its range waits for that record to end or for the
+    file to sit idle (`transcript.TAIL_IDLE_S`, judged by `deps.clock`). One that shrank is
+    measured all the same, past the cap (`complete_size`'s `below`), so the shrink is seen
+    before that record can end past the offset and hide it.
 
     A job that is skipped because of the repository (it is paused since before the job was
-    created, or excluded) commits the ledger to the end of its range, so a later resume does not
-    learn from that period. A pause found by a segment's apply ends the job there: that segment applies
-    nothing, later segments are not run, and the ledger is not committed. `RepoMismatch` is
-    raised, with the ledger untouched, when the folder now resolves to another repository and no
-    other recorded checkout of the job's repository does.
+    created, or excluded: its folder's repository, or the one the folder the session runs in
+    resolves to, `gate.runs_excluded`) commits the ledger to the end of its range, so a later
+    resume does not learn from that period. A pause found by a segment's apply ends the job
+    there: that segment applies nothing, later segments are not run, and the ledger is not
+    committed. `RepoMismatch` is raised, with the ledger untouched, when the folder now resolves
+    to another repository and no other recorded checkout of the job's repository does.
 
     A segment's apply records in the same transaction that this job applied part of its work,
     and a commit that ends the job (of its range, or of a skip because of the repository) that
@@ -1024,16 +1032,19 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     # Read before the measurement: a capture marks only a size it measured, so for a file
     # that only grew since, this offset is never above the size measured next.
     enqueued = db.ledger_get(conn, session_id).enqueued_offset
-    size = complete_size(path)  # measured now: the ledger is reset only for a file that shrank
     # Below the range's end (its start, for a range that ends before it) or below what was
     # queued, the file shrank.
     bound = job.start_offset if job.end_offset is None else max(job.start_offset, job.end_offset)
+    # Measured now: the ledger is reset only for a file that shrank. A last record unfinished
+    # at or past the scan cap raises here and below, before anything changes
+    # (`UnfinishedRecord`), unless the file is below what it is compared with (`below`).
+    size = complete_size(path, deps.clock, below=max(bound, enqueued))
     if size < max(bound, enqueued):
         with db.transaction(conn):
             # Read and measured again under the write lock the reset is written in: a stretch
             # a resume or a capture skipped meanwhile is kept, never reset below.
             enqueued = db.ledger_get(conn, session_id).enqueued_offset
-            size = complete_size(path)
+            size = complete_size(path, deps.clock, below=max(bound, enqueued))
             stale = stale_generation(conn, job)
             if size < max(bound, enqueued) and not stale:
                 # The next capture queues the replacement from its start, never a skipped
@@ -1076,6 +1087,11 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     row = refresh_profile(conn, repo)
     reason = skip_reason({}, job.transcript_path, repo,
                          paused_for(conn, repo.id, row.paused, job), deps.cfg.exclude_globs)
+    # The job's folder may be another checkout of the repository than the one the session runs
+    # in (a session start's catch-up, `_other_checkout`): exclusion is judged by the session's.
+    if reason is None and runs_excluded(str(path), session_id, deps.cfg.exclude_globs,
+                                        resolved={job.cwd: repo}):
+        reason = "excluded"
     if reason is not None:
         return skipped_and_committed(reason)
     parsed = parse(path, start, job.end_offset)

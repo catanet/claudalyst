@@ -8,14 +8,19 @@ hourly budget is checked and the run recorded in one transaction.
 Retry policy (`handle_failure`): a usage limit requeues the job for the same account at
 `not_before = now + retry_after` (or a backoff step) without counting an attempt; so does a
 transient failure of the model call (no answer reached: connection, network or server-side
-errors, a timeout before any output), up to `MAX_TRANSIENT` times per job. Any other failure
-counts an attempt and requeues, and after `MAX_RETRIES` retries the job is dropped. The retry
-counter that picks the backoff step lives in the job's payload. A usage limit applies to the
-whole account: it ends the loop and sets an account-wide cooldown (a `meta` key) that every
-worker of the account checks before it claims. A transient failure ends the loop too. The
-hourly budget counts distinct jobs, not model calls: a job that is retried keeps one run row,
-which does not count against its own retry, and is claimed before the jobs that have no place
-in the budget yet.
+errors, a timeout before any output), up to `MAX_TRANSIENT` times per job; and so, with no
+bound, does a segment job whose transcript cannot be measured now because its last record runs
+unfinished at or past the scan cap while it is still being written
+(`transcript.UnfinishedRecord`): its range waits, on the backoff steps, for that record to end
+or the file to sit idle (`transcript.TAIL_IDLE_S`), is never dropped for it, and such a try,
+which never reaches the model, takes no place in the hourly budget (`_give_back_place`). Any
+other failure counts an attempt and requeues, and after `MAX_RETRIES` retries the job is
+dropped. The retry counter that picks the backoff step lives in the job's payload. A usage limit
+applies to the whole account: it ends the loop and sets an account-wide cooldown (a `meta` key)
+that every worker of the account checks before it claims. A transient failure ends the loop too.
+The hourly budget counts distinct jobs, not model calls: a job that is retried keeps one run
+row, which does not count against its own retry, and is claimed before the jobs that have no
+place in the budget yet.
 
 After a segment job changes the store, the worker brings the repository's learned skill
 folders up to date (`deliver`) before the job ends, so a skill learned at a compaction is
@@ -71,6 +76,7 @@ from .log import log
 from .paths import StorePaths, ensure_dirs, home_from_env
 from .runner import (MAX_RETRY_AFTER, MIN_RETRY_AFTER, CliRunner, ModelRunner, RunnerError,
                      TransientError, UsageLimitError)
+from .transcript import UnfinishedRecord
 
 BACKOFF_S = (900, 1800, 3600, 7200)
 MAX_RETRIES = 2
@@ -139,6 +145,26 @@ def _own_run_counted(conn: sqlite3.Connection, job_id: str, account: str,
     return (row is not None and row["account"] == db.account_value(account)
             and row["started"] is not None and row["started"] >= since
             and row["outcome"] != "dropped")
+
+
+def _run_row(conn: sqlite3.Connection, job_id: str) -> Optional[sqlite3.Row]:
+    return conn.execute("SELECT * FROM runs WHERE job_id = ?", (job_id,)).fetchone()
+
+
+def _give_back_place(conn: sqlite3.Connection, job_id: str,
+                     before: Optional[sqlite3.Row]) -> None:
+    """Put the job's run row back as it was before `start_run` (`before`; None: it had none),
+    for a try that never reached the model: its transcript could not be measured yet
+    (`transcript.UnfinishedRecord`, raised before the pipeline changes anything). So the try
+    takes no place in the hourly budget, while a place an earlier try of the job took stays."""
+    with db.transaction(conn):
+        if before is None:
+            conn.execute("DELETE FROM runs WHERE job_id = ?", (job_id,))
+        else:
+            conn.execute("UPDATE runs SET account = ?, repo_id = ?, started = ?, finished = ?, "
+                         "outcome = ?, reason = ? WHERE job_id = ?",
+                         (before["account"], before["repo_id"], before["started"],
+                          before["finished"], before["outcome"], before["reason"], job_id))
 
 
 def start_run(conn: sqlite3.Connection, job: jobs.Job, account: str, budget: int,
@@ -306,10 +332,10 @@ def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: floa
                    conn: Optional[sqlite3.Connection] = None) -> str:
     """Apply the retry policy to a failed claim.
 
-    Returns "requeued-usage", "requeued-transient", "requeued-lock", "retry", "dropped", or
-    "lost" when another worker now owns the job. With conn, a job to drop has its decision
-    recorded (`_record_drop`) before its file is removed, and a usage limit sets the
-    account's cooldown."""
+    Returns "requeued-usage", "requeued-transient", "requeued-unfinished", "requeued-lock",
+    "retry", "dropped", or "lost" when another worker now owns the job. With conn, a job to
+    drop has its decision recorded (`_record_drop`) before its file is removed, and a usage
+    limit sets the account's cooldown."""
     job = c.job
     if isinstance(exc, LockLost):
         if jobs.requeue(paths, c, now, count_attempt=False):
@@ -320,7 +346,9 @@ def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: floa
     usage = isinstance(exc, UsageLimitError)
     transients = _transients(job)
     transient = isinstance(exc, TransientError) and transients < MAX_TRANSIENT
-    free = usage or transient  # no attempt is counted
+    # The transcript cannot be measured until its last record ends: never a reason to drop.
+    unfinished = isinstance(exc, UnfinishedRecord)
+    free = usage or transient or unfinished  # no attempt is counted
     if not free and job.attempts >= MAX_RETRIES:
         if conn is not None:
             _record_drop(conn, job, type(exc).__name__, now)
@@ -336,7 +364,8 @@ def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: floa
     c.job = replace(job, payload=payload)
     if jobs.requeue(paths, c, not_before, count_attempt=not free):
         outcome = ("requeued-usage" if usage
-                   else "requeued-transient" if transient else "retry")
+                   else "requeued-transient" if transient
+                   else "requeued-unfinished" if unfinished else "retry")
         log(paths, "job-requeued", job=job.id, outcome=outcome, reason=type(exc).__name__)
         if usage and conn is not None:
             db.meta_set(conn, _cooldown_key(job.account), repr(not_before))
@@ -450,6 +479,7 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
             return "waiting-earlier"
         log(paths, "job-lost", job=job.id, step="requeue")
         return "lost"
+    before = _run_row(conn, job.id)
     if not start_run(conn, job, account, cfg.hourly_job_budget, now):
         if not jobs.requeue(paths, c, job.not_before, count_attempt=False):
             log(paths, "job-lost", job=job.id, step="requeue")
@@ -473,7 +503,9 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
     except Exception as exc:
         reason = type(exc).__name__
         outcome = handle_failure(paths, c, exc, clock(), conn)
-    if outcome != "done":
+    if outcome == "requeued-unfinished":
+        _give_back_place(conn, job.id, before)
+    elif outcome != "done":
         _finish_run(conn, job.id, outcome, reason, clock())
     log(paths, "job-finished", job=job.id, outcome=outcome, reason=reason)
     return outcome
@@ -630,6 +662,6 @@ def _run_worker(paths: StorePaths, env: Mapping[str, str], account: str,
             slot.release()
         log(paths, "worker-finished", reason=reason, jobs=sum(counts.values()),
             done=counts["done"], retried=(counts["retry"] + counts["requeued-usage"]
-                     + counts["requeued-transient"]),
+                     + counts["requeued-transient"] + counts["requeued-unfinished"]),
             dropped=counts["dropped"])
     return 0

@@ -5,8 +5,13 @@ the learned rules for the session's repository, and starts weekly upkeep in the 
 when it is due. A folder outside the top folder its repository names (`core.worktree`) gets
 the `user` rules only, and its captures are skipped (`root-mismatch`). The capture points
 (pre-compact, session-end) enqueue the new part of the transcript and start a detached worker.
-Every handler works within a short budget, reads no more of the transcript than its last
-chunk, and treats any failure as "do nothing": the reason is logged and nothing is printed.
+Every handler works within a short budget, reads no more of a transcript than a bounded
+stretch around a line end (`TAIL_SCAN_BYTES`) unless its writer stopped mid-record (the file
+sat idle, `transcript.TAIL_IDLE_S`), its modification time is ahead of the clock, or it was
+cut back below the offset a capture compares it with (`complete_size`'s `below`), plus the
+bounded head and tail stretches that name a session's folder when exclude globs are set
+(`transcript.HEAD_BYTES`), and treats any failure as "do nothing": the reason is logged and
+nothing is printed.
 """
 
 import json
@@ -24,7 +29,7 @@ from typing import (TYPE_CHECKING, Callable, Dict, Iterator, List, Mapping, Opti
 from claudalyst import db, items, jobs, lifetime, settings, upkeep_due
 from claudalyst.accounts import Account, resolve_account, worker_env
 from claudalyst.config import Config, disabled, load_config
-from claudalyst.gate import skip_reason
+from claudalyst.gate import runs_excluded, skip_reason
 from claudalyst.identity import Repo, inside, resolve_repo
 from claudalyst.jobs import Job
 from claudalyst.locks import Lock
@@ -34,18 +39,21 @@ from claudalyst.paths import (StorePaths, current_platform, ensure_dirs, home_fr
 from claudalyst.profile import environment_tag
 from claudalyst.rules import ContextResult, session_context, tilde
 from claudalyst.spawn import spawn_detached
-from claudalyst.transcript import complete_size
+from claudalyst.transcript import TAIL_SCAN_BYTES, complete_size
 
 if TYPE_CHECKING:
     from claudalyst.sync import SyncReport
 
 OUTPUT_CAP = 10_000
-GIT_TIMEOUT_S = 0.25  # per git call, at most four: a hook never waits long for a repository
+# Per git call, at most four per folder resolved (the session's own, and with exclude globs set
+# each other folder a caught-up session runs in): a hook never waits long for a repository.
+GIT_TIMEOUT_S = 0.25
 BUSY_TIMEOUT_S = 0.2  # a busy store makes the hook skip its work
 CATCH_UP_SESSIONS = 5  # recent sessions a session start looks at for transcript growth
 _NOT_LEARNED_LATER = ("paused", "excluded")  # the skipped period is never learned from
 ROOT_MISMATCH = "root-mismatch"  # the repository's top folder does not hold the session's
-UNMEASURED = "resume-unmeasured:"  # meta key prefix: a session whose paused period is open
+# Meta key prefix: a session whose paused or excluded period is open (`mark_unmeasured`).
+UNMEASURED = "resume-unmeasured:"
 _SIZE_AT_RESUME = "size="  # a resume mark's value: the transcript's byte size it saw
 _NO_SIZE = "unknown"  # a resume mark's value: no size bounds its paused period
 RESUME_SCAN_BYTES = 65536  # the bytes read per step when looking for a line end
@@ -71,7 +79,7 @@ def _text(payload: dict, key: str) -> str:
 
 @contextmanager
 def _store(ctx: HookContext) -> Iterator[sqlite3.Connection]:
-    """The store's database, opened with the short hook timeout and closed afterwards."""
+    """The store's database, opened with the short hook timeout and closed afterward."""
     ensure_dirs(ctx.paths)
     conn = db.connect(ctx.paths.db, BUSY_TIMEOUT_S)
     try:
@@ -166,9 +174,15 @@ def _queue_merge(ctx: HookContext, account: Account, repo: Repo, cwd: str, env_t
 def _catch_up(conn: sqlite3.Connection, ctx: HookContext, account: Account, repo: Repo,
               cwd: str, session_id: str) -> None:
     """Enqueue the part of the latest few other sessions of this repository and account that
-    no job covers yet, oldest first. A session is looked at only when its transcript's size
-    (a `stat`) exceeds the enqueued offset, or a resume left it marked, so a missed capture
-    (a busy store, a killed hook) is made up at the next start."""
+    no job covers yet, oldest first. A session is looked at only when its transcript's size (a
+    `stat`) exceeds the enqueued offset, or a resume or an excluded capture left it marked, so a
+    missed capture (a busy store, a killed hook) is made up at the next start. A session that
+    runs in an excluded folder (another checkout of the repository, `gate.runs_excluded`, judged
+    only when exclude globs are set) is caught up as an excluded capture: what it wrote is
+    skipped and a record it left unfinished is marked, never queued with this session's
+    folder."""
+    # Folder -> resolves to an excluded repository; this session's folder resolves to `repo`.
+    known = {cwd: skip_reason({}, None, repo, False, ctx.cfg.exclude_globs) == "excluded"}
     recent = conn.execute(
         "SELECT session_id, transcript_path FROM sessions WHERE repo_id = ? AND account = ? "
         "AND session_id != ? ORDER BY last_seen DESC, rowid DESC LIMIT ?",
@@ -184,8 +198,10 @@ def _catch_up(conn: sqlite3.Connection, ctx: HookContext, account: Account, repo
         grown = (db.meta_get(conn, UNMEASURED + row["session_id"]) is not None
                  or size > db.ledger_get(conn, row["session_id"]).enqueued_offset)
         if grown and skip_reason(ctx.env, path, repo, False, ()) is None:
+            excluded = runs_excluded(path, row["session_id"], ctx.cfg.exclude_globs,
+                                     GIT_TIMEOUT_S, known)
             enqueue_segment(ctx, conn, "session-start", account, repo, cwd,
-                            row["session_id"], path, None)
+                            row["session_id"], path, "excluded" if excluded else None)
 
 
 def _record_start(conn: sqlite3.Connection, ctx: HookContext, account: Account,
@@ -329,19 +345,14 @@ def on_session_start(payload: dict, ctx: HookContext) -> str:
         return ""
 
 
-def _size_of(path: str) -> Optional[int]:
-    try:
-        return complete_size(Path(path))
-    except OSError:
-        return None
-
-
 def mark_unmeasured(conn: sqlite3.Connection, session_id: str, transcript: str) -> None:
-    """Mark a session whose transcript a resume could not measure (`UNMEASURED`), because it
-    is unreadable or missing, with the transcript's byte size then when a `stat` gives one:
-    its paused period runs through the line that holds the last byte of that size, which its
-    next measurement places (`_paused_end`). Without a size, that measurement stands in for
-    the resume."""
+    """Mark a session whose transcript a resume, or a capture of an excluded repository
+    (`_unreadable`), could not measure (`UNMEASURED`), because it is unreadable or missing or
+    its last record runs unfinished at or past `TAIL_SCAN_BYTES`, or whose last record such a
+    capture found unfinished (`enqueue_segment`), with the transcript's byte size then when a
+    `stat` gives one: its paused or excluded period runs through the line that holds the last
+    byte of that size, which its next measurement places (`_paused_end`). Without a size, that
+    measurement stands in for the resume."""
     try:
         value = _SIZE_AT_RESUME + str(os.stat(transcript).st_size)
     except OSError:
@@ -371,18 +382,18 @@ def forget_resume_size(conn: sqlite3.Connection, session_id: str) -> None:
 def note_paused(conn: sqlite3.Connection, session_id: str, repo_id: str) -> None:
     """Record that a session takes part in its repository's open pause (`db.pause_note`):
     the pause looked at it, whether its transcript could be measured or not, it started
-    there while paused, a capture measured it while paused, or the resume found it there
-    (`cli._end_unrecorded`). A resume that cannot `stat` such a session's transcript marks
-    it (`mark_unmeasured`) instead of keeping its offset as for a session older than the
-    pause, and the worker drops the session's records timed in that pause whichever
-    repository a later job names (`pipeline.pause_windows`). The note is kept per session and
-    pause, so another repository's pause never replaces it. Without an open pause nothing is
-    noted."""
+    there while paused, a capture ran there while paused (measured or not), or the resume
+    found it there (`cli._end_unrecorded`). A resume that cannot `stat` such a session's
+    transcript marks it (`mark_unmeasured`) instead of keeping its offset as for a session
+    older than the pause, and the worker drops the session's records timed in that pause
+    whichever repository a later job names (`pipeline.pause_windows`). The note is kept per
+    session and pause, so another repository's pause never replaces it. Without an open pause
+    nothing is noted."""
     db.pause_note(conn, repo_id, session_id)
 
 
-def _paused_end(transcript: str, mark: str, end: int, start: int, seen: int
-                ) -> Tuple[int, Optional[str]]:
+def _paused_end(transcript: str, mark: str, end: int, start: int, seen: int,
+                capped: bool = True) -> Tuple[int, Optional[str]]:
     """Where the paused period of a marked session ends, and the mark it leaves (None: no
     mark), given its transcript's complete size `end` and byte size `seen`, both measured now,
     and the ledger's enqueued offset `start` (a line end, at most `end`).
@@ -391,19 +402,25 @@ def _paused_end(transcript: str, mark: str, end: int, start: int, seen: int
     size, or `seen` when the mark holds none (this measurement stands in for the resume) or
     when the transcript is smaller now. A record unfinished at the resume was begun while
     paused, so its whole line is paused. The scan reads forward from that byte to the first
-    line end, with no fixed window. When that line is not complete within `end`, or the
+    line end, at most `TAIL_SCAN_BYTES` unless `capped` is false (a pause, which has no time
+    budget, reads on to `end`). When that line is not complete within `end`, or the
     transcript cannot be read, the period ends at `end` and the mark keeps the size for the
-    next measurement. A size at or below `start` ends nothing."""
+    next measurement. When the line is complete within `end` but its end lies beyond what the
+    scan may read, nothing ends: the period ends at `start` and the mark moves on to the size
+    the scan reached, still inside that line, so the next measurement reads on from there and
+    the lines after it wait, unqueued, until one reaches its end (`enqueue_segment`). A size at
+    or below `start` ends nothing, and the mark goes."""
     digits = mark[len(_SIZE_AT_RESUME):] if mark.startswith(_SIZE_AT_RESUME) else ""
     limit = min(int(digits), seen) if digits.isascii() and digits.isdigit() else seen
     if limit <= start:
         return start, None
     at = limit - 1  # the last byte seen: its line ends at the first line end from here
+    stop = min(end, at + TAIL_SCAN_BYTES) if capped else end
     try:
         with open(transcript, "rb") as handle:
             handle.seek(at)
-            while at < end:
-                chunk = handle.read(min(RESUME_SCAN_BYTES, end - at))
+            while at < stop:
+                chunk = handle.read(min(RESUME_SCAN_BYTES, stop - at))
                 if not chunk:
                     break
                 found = chunk.find(b"\n")
@@ -412,14 +429,29 @@ def _paused_end(transcript: str, mark: str, end: int, start: int, seen: int
                 at += len(chunk)
     except OSError:
         pass
+    if stop <= at < end:  # the line ends past what the scan may read: read on from `at` later
+        return start, _SIZE_AT_RESUME + str(at)
     return end, _SIZE_AT_RESUME + str(limit)
 
 
-def _unreadable(ctx: HookContext, event: str, session_id: str
+def _unreadable(ctx: HookContext, conn: sqlite3.Connection, event: str, session_id: str,
+                repo: Repo, transcript: str, reason: Optional[str]
                 ) -> Tuple[Optional[Job], Optional[str]]:
-    """Skip a capture whose transcript could not be measured. The session's resume mark
-    (`UNMEASURED`) stays, for a transcript that is gone too: one that comes back has its
-    paused bytes skipped at its first measurement."""
+    """Skip a capture whose transcript could not be measured: unreadable, gone, or with its
+    last record unfinished at or past `TAIL_SCAN_BYTES` while it is still being written
+    (`transcript.UnfinishedRecord`), so nothing is queued until that record ends or the file
+    sits idle (`transcript.TAIL_IDLE_S`). The session's resume mark (`UNMEASURED`) stays, for a
+    transcript that is gone too: one that comes back has its paused bytes skipped at its
+    first measurement. A capture in a repository whose pause is open notes the session as
+    taking part in it all the same (`note_paused`), as the pause notes one it cannot measure,
+    and leaves its offsets to the resume, which keeps the text of a session older than the
+    pause. A capture in an excluded repository (`_excluded`, paused or not) cannot skip what
+    it did not measure, so it marks the session instead (`mark_unmeasured`, widening a mark it
+    had): the next measurement skips through the line holding the last byte it saw, and what
+    was written while excluded is never learned."""
+    if _excluded(ctx, repo, transcript, reason):
+        mark_unmeasured(conn, session_id, transcript)
+    note_paused(conn, session_id, repo.id)
     log(ctx.paths, "capture-skipped", hook=event, reason="transcript-unreadable",
         session=session_id)
     return None, "transcript-unreadable"
@@ -434,6 +466,15 @@ def _weaker_than_recorded(conn: sqlite3.Connection, session_id: str, repo: Repo)
         return False
     row = db.repo_get(conn, recorded)
     return row is not None and row.kind in ("remote", "root-commit")
+
+
+def _excluded(ctx: HookContext, repo: Repo, transcript: str, reason: Optional[str]) -> bool:
+    """True when a capture is of an excluded repository, judged apart from its pause: one both
+    paused and excluded is excluded too, although `skip_reason` names the pause first. A
+    `reason` of `excluded` is the caller's own finding (`cli._capture` judges the folder the
+    session runs in)."""
+    return reason == "excluded" or skip_reason(ctx.env, transcript, repo, False,
+                                               ctx.cfg.exclude_globs) == "excluded"
 
 
 def _pause_now(ctx: HookContext, conn: sqlite3.Connection, repo: Repo, transcript: str,
@@ -451,8 +492,8 @@ def _pause_now(ctx: HookContext, conn: sqlite3.Connection, repo: Repo, transcrip
 
 def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, account: Account,
                     repo: Repo, cwd: str, session_id: str, transcript: str,
-                    reason: Optional[str], hint: Optional[str] = None
-                    ) -> Tuple[Optional[Job], Optional[str]]:
+                    reason: Optional[str], hint: Optional[str] = None,
+                    before_pause: bool = False) -> Tuple[Optional[Job], Optional[str]]:
     """Enqueue the part of a transcript that no job covers yet as one job.
 
     Returns `(job, None)`, or `(None, why)` when nothing was enqueued. The range runs from the
@@ -465,15 +506,32 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
     later does not learn from the skipped period. The caller's pause check is only a fast
     path: the pause is read again under the transaction (`_pause_now`), and a capture that
     finds the repository paused notes the session as taking part in the pause
-    (`note_paused`). A session marked `resume-unmeasured:` (its paused period is still open)
-    has the range up to where that period ends marked taken (`_paused_end`: through the line
-    holding the last byte the resume saw, or without a size the last byte now), and what
-    follows is queued as usual (`paused-period` when nothing does); the mark stays while that
-    line is unfinished. A skipped or still paused stretch of a transcript measured below the
-    offset (replaced by a shorter file, or shrunk and grown again) is measured from its start
-    and kept for the shrink (`db.ledger_skip_shorter`), so the ledger restarts past it. A
-    transcript that cannot be measured, or is gone, keeps the mark (`_unreadable`). `hint` is
+    (`note_paused`). A capture in an excluded repository, paused or not (`_excluded`), that
+    finds the last record unfinished marks the session as a resume does (`mark_unmeasured`),
+    so that record, begun while excluded, is skipped through its line end too. A session
+    marked `resume-unmeasured:` (its paused or excluded period is still open) has the range up
+    to where that period ends marked taken (`_paused_end`: through the line holding the last
+    byte the mark saw, or without a size the last byte now), and what follows is queued as
+    usual (`paused-period` when nothing does); the mark stays while that line is unfinished,
+    and while its end lies beyond what one scan may read, nothing is queued and the mark moves
+    on through the line, a scan's length per measurement. A skipped or still paused stretch of
+    a transcript measured below the offset (replaced by a shorter file, or shrunk and grown
+    again) is measured from its start and kept for the shrink (`db.ledger_skip_shorter`), so
+    the ledger restarts past it. A transcript that cannot be measured (unreadable, or its last
+    record unfinished at or past `TAIL_SCAN_BYTES` while it is still being written,
+    `complete_size`), or is gone, queues nothing and keeps the mark, which an excluded
+    repository widens (`_unreadable`), until a later capture measures it. One below the offset
+    is measured all the same, past the cap (`complete_size`'s `below`), so it is declared
+    shorter before its unfinished record can end past the offset and hide the shrink. `hint` is
     stored in the job.
+
+    With `before_pause` (the pause, a command with no time budget, queues what was written
+    before it, `cli._queue_before_pause`), neither scan for a line end is capped, so a
+    transcript whose last record runs unfinished at or past `TAIL_SCAN_BYTES` has every record
+    complete before that one queued, a marked line is read through to its end however long
+    (`_paused_end`), and the offsets stay on line ends. The record itself is left to the
+    resume: learned once it ends when the session did not run during the pause
+    (`cli._skip_paused_period`), and skipped with the paused period otherwise.
     """
     if _weaker_than_recorded(conn, session_id, repo):
         log(ctx.paths, "capture-skipped", hook=event, reason="repo-uncertain",
@@ -482,37 +540,42 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
     with db.transaction(conn):
         # Measured, read and written under the write lock: two captures cannot take one
         # range, and a pause or resume commits before the measurement or after the range.
-        end = _size_of(transcript)
-        if end is None:
-            return _unreadable(ctx, event, session_id)
         start = db.ledger_get(conn, session_id).enqueued_offset
+        try:
+            # Measured past the cap when shorter than the offset, so a shrink is never missed.
+            end = complete_size(Path(transcript), ctx.clock, capped=not before_pause,
+                                below=start)
+        except OSError:  # `transcript.UnfinishedRecord` too
+            return _unreadable(ctx, conn, event, session_id, repo, transcript, reason)
         generation = db.ledger_generation(conn, session_id)
         mark = db.meta_get(conn, UNMEASURED + session_id)
+        held = False
         if mark is not None:
-            # A resume left this session's paused period open. The period up to
-            # `_paused_end` is marked taken, unqueued, and what was written after it is queued
-            # as usual. A transcript now below the offset was replaced, or shrank and grew:
-            # its paused period, measured from its start, is kept for the shrink, and it is
-            # declared shorter below.
+            # A resume, or a capture while excluded, left this session's period open. The
+            # period up to `_paused_end` is marked taken, unqueued, and what was written after
+            # it is queued as usual. A transcript now below the offset was replaced, or shrank
+            # and grew: its paused period, measured from its start, is kept for the shrink,
+            # and it is declared shorter below.
             try:
                 seen = os.stat(transcript).st_size
             except OSError:
-                return _unreadable(ctx, event, session_id)
+                return _unreadable(ctx, conn, event, session_id, repo, transcript, reason)
             shorter = end < start
-            cut, left = _paused_end(transcript, mark, end, 0 if shorter else start, seen)
+            cut, left = _paused_end(transcript, mark, end, 0 if shorter else start, seen,
+                                    capped=not before_pause)
             if left is None:
                 conn.execute("DELETE FROM meta WHERE key = ?", (UNMEASURED + session_id,))
             else:
                 db.meta_set(conn, UNMEASURED + session_id, left)
-            if shorter:
+            # The marked line is complete but its end lies beyond what the scan may read:
+            # nothing ends this time, and what follows waits for a measurement that reaches it.
+            held = left is not None and cut < end
+            if not held and shorter:
                 db.ledger_skip_shorter(conn, session_id, cut)
-            else:
+            elif not held:
                 db.ledger_skip(conn, session_id, cut)
                 start = db.ledger_get(conn, session_id).enqueued_offset
-                if end == start:
-                    log(ctx.paths, "capture-skipped", hook=event, reason="paused-period",
-                        session=session_id)
-                    return None, "paused-period"
+        excluded = _excluded(ctx, repo, transcript, reason)
         reason = _pause_now(ctx, conn, repo, transcript, reason)
         if reason is not None:
             note_paused(conn, session_id, repo.id)
@@ -524,7 +587,21 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
                 db.ledger_skip(conn, session_id, end)
             elif end < start:
                 db.ledger_skip_shorter(conn, session_id, end)
+            if excluded:
+                # A record unfinished now was begun while excluded: its whole line is skipped,
+                # through the line end a later measurement places, as for a record a resume
+                # finds unfinished (`mark_unfinished`).
+                try:
+                    unfinished = os.stat(transcript).st_size > end
+                except OSError:
+                    unfinished = True
+                if unfinished:
+                    mark_unmeasured(conn, session_id, transcript)
             return None, reason
+        if held or (mark is not None and end == start):
+            log(ctx.paths, "capture-skipped", hook=event, reason="paused-period",
+                session=session_id)
+            return None, "paused-period"
         if end == start:
             log(ctx.paths, "capture-skipped", hook=event, reason="no-new-data",
                 session=session_id)

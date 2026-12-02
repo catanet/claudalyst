@@ -341,6 +341,101 @@ class TestTranscript(TranscriptCase):
         self.assertLess(r.end_offset, p.stat().st_size)
         self.assertEqual(len(r.events), 2)
 
+    def small_scan_cap(self, cap: int):
+        """`complete_size` scans back at most `cap` bytes, in steps that do not divide it."""
+        return mock.patch.multiple(transcript, TAIL_SCAN_BYTES=cap, _SCAN_STEP=cap // 3 + 1)
+
+    def test_a_last_record_unfinished_past_the_scan_cap_is_unmeasurable_until_it_ends(self):
+        cap = 100
+        head = b'{"type": "user", "n": 0}\n'
+        with self.small_scan_cap(cap):
+            self.file.write_bytes(head + b"x" * (cap - 1))  # within the cap: measured
+            self.assertEqual(complete_size(self.file), len(head))
+            for tail in (cap, 3 * cap):
+                with self.subTest(tail=tail):
+                    self.file.write_bytes(head + b"x" * tail)
+                    with self.assertRaises(transcript.UnfinishedRecord) as raised:
+                        complete_size(self.file)
+                    self.assertIsInstance(raised.exception, OSError)  # read as unreadable
+            with open(str(self.file), "ab") as handle:  # the record ends
+                handle.write(b"\n")
+            self.assertEqual(complete_size(self.file), self.file.stat().st_size)
+
+    def test_a_file_without_a_line_end_measures_zero_only_within_the_scan_cap(self):
+        cap = 100
+        with self.small_scan_cap(cap):
+            self.file.write_bytes(b"x" * cap)
+            self.assertEqual(complete_size(self.file), 0)
+            self.file.write_bytes(b"x" * (cap + 1))  # what comes before the cap is unknown
+            with self.assertRaises(transcript.UnfinishedRecord):
+                complete_size(self.file)
+
+    def test_a_record_left_unfinished_past_the_scan_cap_is_measured_once_the_file_sits_idle(
+            self):
+        cap, idle = 100, 60.0
+        head = b'{"type": "user", "n": 0}\n'
+        with self.small_scan_cap(cap), mock.patch.object(transcript, "TAIL_IDLE_S", idle):
+            for body in (head + b"x" * (3 * cap), b"x" * (3 * cap)):
+                with self.subTest(size=len(body)):
+                    self.file.write_bytes(body)
+                    written = self.file.stat().st_mtime
+                    with self.assertRaises(transcript.UnfinishedRecord):  # still being written
+                        complete_size(self.file, lambda: written + idle / 2)
+                    self.assertEqual(complete_size(self.file, lambda: written + idle),
+                                     body.rfind(b"\n") + 1)
+
+    def test_a_modification_time_ahead_of_the_clock_never_holds_a_measurement_back(self):
+        cap, idle = 100, 60.0
+        head = b'{"type": "user", "n": 0}\n'
+        with self.small_scan_cap(cap), mock.patch.object(transcript, "TAIL_IDLE_S", idle):
+            self.file.write_bytes(head + b"x" * (3 * cap))
+            written = self.file.stat().st_mtime
+            for behind in (1.0, 10 * idle):
+                with self.subTest(behind=behind):
+                    self.assertEqual(complete_size(self.file, lambda: written - behind),
+                                     len(head))
+
+    def test_an_uncapped_scan_measures_the_last_line_end_whatever_the_tail(self):
+        cap = 100
+        head = b'{"type": "user", "n": 0}\n'
+        with self.small_scan_cap(cap):
+            for body in (head + b"x" * (3 * cap), b"x" * (3 * cap), head):
+                with self.subTest(size=len(body)):
+                    self.file.write_bytes(body)  # just written: the cap alone would wait
+                    self.assertEqual(complete_size(self.file, capped=False),
+                                     body.rfind(b"\n") + 1)
+
+    def test_a_shrink_check_measures_past_the_scan_cap_exactly_when_the_size_is_below_it(self):
+        cap = 100
+        head = b'{"type": "user", "n": 0}\n{"type": "user", "n": 1}\n'
+        with self.small_scan_cap(cap):
+            for body in (head + b"x" * (3 * cap), b"x" * (3 * cap), head + b"x" * cap,
+                         b"y" * cap + b"\n" + b"x" * (3 * cap)):  # the cap's own boundaries
+                self.file.write_bytes(body)  # just written: the cap alone would wait
+                written = self.file.stat().st_mtime
+                complete = body.rfind(b"\n") + 1
+                for below in range(len(body) + 2 * cap):  # short of the file, and past it
+                    with self.subTest(size=len(body), below=below):
+                        if complete < below:
+                            self.assertEqual(
+                                complete_size(self.file, lambda: written, below=below), complete)
+                        else:
+                            with self.assertRaises(transcript.UnfinishedRecord):
+                                complete_size(self.file, lambda: written, below=below)
+
+    def test_the_newest_folder_is_read_from_a_whole_record_but_not_a_cut_one(self):
+        sid = "s1"
+        # A space opens the newest record, so what is left of it once cut is still JSON.
+        older, newest = ((lead + json.dumps({"sessionId": sid, "cwd": cwd}) + "\n").encode()
+                         for lead, cwd in (("", "/w/older"), (" ", "/w/newest")))
+        for head, cut in [(h, c) for h in (older, b"") for c in (0, 1)]:  # b"": the first line
+            with self.subTest(first=not head, cut=cut):
+                # A record without a folder, too long to read, fills the rest of the tail read.
+                pad = transcript.HEAD_BYTES - len(newest) + cut - len(b'{"pad": ""}\n')
+                self.file.write_bytes(head + newest + b'{"pad": "' + b"x" * pad + b'"}\n')
+                self.assertEqual(transcript.latest_cwd(self.file, sid),
+                                 None if cut else "/w/newest")
+
     def test_resume_from_offset_reads_only_new_records(self):
         b = SessionBuilder("/work/demo")
         b.user("first")

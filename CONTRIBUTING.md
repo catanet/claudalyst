@@ -50,7 +50,7 @@ Installing a development build makes it learn in every repository you open. Keep
 4. **Work in a scratch repository**, not a real project.
 5. **Watch what happens:** `status`, `review` and the store's `logs/claudalyst.log`.
 
-Remove it afterwards with `purge --yes` (it acts on the store `CLAUDALYST_HOME` names) and `/plugin uninstall claudalyst@claudalyst`.
+Remove it afterward with `purge --yes` (it acts on the store `CLAUDALYST_HOME` names) and `/plugin uninstall claudalyst@claudalyst`.
 
 ## Project layout
 

@@ -125,6 +125,21 @@ class RetryPolicyTests(WorkerCase):
         self.assertEqual(db.ledger_get(self.conn, self.builder.session_id).offset, 0)
         self.assertEqual(self.run_row("job-1")["outcome"], "requeued-usage")
 
+    def test_a_wait_for_an_unfinished_record_is_scheduled_later_on_the_backoff_steps(self):
+        self.enqueue()
+        now = 1e12
+        waits = []
+        for _ in range(3):
+            c = self.claim(now)
+            outcome = worker.handle_failure(self.paths, c, transcript.UnfinishedRecord(), now)
+            (job,) = self.pending()
+            self.assertEqual((outcome, job["attempts"]), ("requeued-unfinished", 0))
+            self.assertGreater(job["not_before"], now)  # never claimed again at once
+            waits.append(job["not_before"] - now)
+            now = job["not_before"]
+        self.assertEqual(waits, sorted(waits))  # each wait at least as long as the last
+        self.assertGreater(waits[-1], waits[0])  # and it steps up
+
     def test_other_failures_retry_twice_then_drop(self):
         self.enqueue()
         env, _ = self.stub("malformed")
@@ -160,6 +175,44 @@ class RetryPolicyTests(WorkerCase):
         self.assertEqual(db.ledger_get(self.conn, self.builder.session_id).offset, 0)
         self.assertEqual(self.run_row("job-a")["outcome"], "requeued-transient")
         self.assertEqual(self.events("worker-finished")[-1]["reason"], "transient")
+
+    def test_a_record_unfinished_past_the_scan_cap_waits_without_an_attempt_and_no_drop(self):
+        cap = 256
+        self.enqueue(attempts=worker.MAX_RETRIES)  # a counted failure would drop it now
+        db.ledger_mark_enqueued(self.conn, self.builder.session_id, self.size)  # its capture
+        with open(str(self.transcript), "ab") as handle:  # a record still being written
+            handle.write(b'{"pad": "' + b"x" * (2 * cap))
+        runner = ScriptedRunner([])
+        with mock.patch.object(transcript, "TAIL_SCAN_BYTES", cap):
+            self.work(runner=runner)
+            self.assertEqual([j["attempts"] for j in self.pending()], [worker.MAX_RETRIES])
+            self.assertIsNone(self.run_row("job-1"))  # the try took no place in the budget
+            self.assertEqual(runner.calls, [])
+            entry = db.ledger_get(self.conn, self.builder.session_id)
+            self.assertEqual((entry.offset, entry.enqueued_offset), (0, self.size))
+            with open(str(self.transcript), "ab") as handle:  # the record ends
+                handle.write(b'"}\n')
+            self.work(runner=ScriptedRunner([SCREEN_EMPTY]), clock=self.later(10_000))
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.run_row("job-1")["outcome"], "done")
+        self.assertEqual(db.ledger_get(self.conn, self.builder.session_id).offset, self.size)
+
+    def test_a_record_left_unfinished_is_read_up_to_at_the_next_try_once_the_file_sits_idle(
+            self):
+        cap = 256
+        self.enqueue()
+        db.ledger_mark_enqueued(self.conn, self.builder.session_id, self.size)  # its capture
+        with open(str(self.transcript), "ab") as handle:  # a writer that stopped mid-record
+            handle.write(b'{"pad": "' + b"x" * (2 * cap))
+        with mock.patch.object(transcript, "TAIL_SCAN_BYTES", cap):
+            self.work(runner=ScriptedRunner([]))  # just written: it waits
+            self.assertEqual(len(self.pending()), 1)
+            runner = ScriptedRunner([SCREEN_EMPTY])
+            self.work(runner=runner, clock=self.later(worker.BACKOFF_S[0]))  # it never ends
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.run_row("job-1")["outcome"], "done")
+        self.assertEqual(db.ledger_get(self.conn, self.builder.session_id).offset, self.size)
+        self.assertNotIn("pad", runner.calls[0]["prompt"])
 
     def test_transient_failures_count_an_attempt_after_the_bound(self):
         self.enqueue(payload={"transient": worker.MAX_TRANSIENT})
@@ -315,6 +368,43 @@ class BudgetAndQueueTests(WorkerCase):
         self.assertEqual(self.run_row("job-a")["outcome"], "done")
         self.assertEqual([j["id"] for j in self.pending()], ["job-b"])  # a second job waits
         self.assertIsNone(self.run_row("job-b"))
+
+    @staticmethod
+    def append_unfinished(path: Path, at: Optional[float] = None) -> None:
+        """Append a record that runs on unfinished past a 256-byte scan cap, written at `at`
+        (now by default)."""
+        with open(str(path), "ab") as handle:
+            handle.write(b'{"pad": "' + b"x" * 512)
+        if at is not None:
+            os.utime(str(path), (at, at))
+
+    def test_a_try_that_waits_for_an_unfinished_record_takes_no_place_in_the_budget(self):
+        cfg = replace(Config(), hourly_job_budget=1)
+        waits = self.env.home / "waits.jsonl"
+        waits.write_bytes(self.transcript.read_bytes())
+        self.append_unfinished(waits)
+        self.enqueue("job-a", created=1.0, session_id="waits", transcript_path=str(waits))
+        self.enqueue("job-b", created=2.0, session_id="other-session")
+        with mock.patch.object(transcript, "TAIL_SCAN_BYTES", 256):
+            self.work(runner=ScriptedRunner([SCREEN_EMPTY]), cfg=cfg)
+        self.assertEqual(self.run_row("job-b")["outcome"], "done")  # the place was free
+        self.assertEqual([j["id"] for j in self.pending()], ["job-a"])
+
+    def test_a_place_an_earlier_try_took_stays_when_a_retry_waits_for_an_unfinished_record(
+            self):
+        cfg = replace(Config(), hourly_job_budget=1)
+        other = self.env.home / "other.jsonl"
+        other.write_bytes(self.transcript.read_bytes())
+        self.enqueue("job-a", created=1.0)
+        self.enqueue("job-b", created=2.0, session_id="other-session", transcript_path=str(other))
+        self.work(runner=ScriptedRunner([TransientError("down")]), cfg=cfg)  # job-a's place
+        retry = self.later(worker.BACKOFF_S[0])
+        self.append_unfinished(self.transcript, at=retry())  # still being written at the retry
+        runner = ScriptedRunner([SCREEN_EMPTY])
+        with mock.patch.object(transcript, "TAIL_SCAN_BYTES", 256):
+            self.work(runner=runner, clock=retry, cfg=cfg)
+        self.assertEqual(runner.calls, [])  # the hour's place is still job-a's
+        self.assertEqual(sorted(j["id"] for j in self.pending()), ["job-a", "job-b"])
 
     def test_a_ready_retry_holding_a_place_runs_before_an_older_job_without_one(self):
         cfg = replace(Config(), hourly_job_budget=1)
@@ -869,6 +959,21 @@ class BudgetAndQueueTests(WorkerCase):
         self.enqueue("theirs", account="other")
         self.work(runner=ScriptedRunner([SCREEN_EMPTY]))
         self.assertEqual([j["id"] for j in self.pending()], ["theirs"])
+
+    def test_a_wait_for_an_unfinished_record_takes_no_place_an_earlier_try_no_longer_holds(
+            self):
+        cfg = replace(Config(), hourly_job_budget=1)
+        other = self.env.home / "other.jsonl"
+        other.write_bytes(self.transcript.read_bytes())
+        self.enqueue("job-a", created=1.0)
+        self.work(runner=ScriptedRunner([TransientError("down")]), cfg=cfg)  # an hour's place
+        retry = self.later(2 * worker.HOUR_S)  # that hour is over
+        self.append_unfinished(self.transcript, at=retry())
+        self.enqueue("job-b", created=2.0, session_id="other-session", transcript_path=str(other))
+        with mock.patch.object(transcript, "TAIL_SCAN_BYTES", 256):
+            self.work(runner=ScriptedRunner([SCREEN_EMPTY]), clock=retry, cfg=cfg)
+        self.assertEqual([j["id"] for j in self.pending()], ["job-a"])
+        self.assertEqual(self.run_row("job-b")["outcome"], "done")  # the place was free
 
 
 class SlotAndLockTests(WorkerCase):

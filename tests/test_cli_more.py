@@ -16,8 +16,8 @@ from types import SimpleNamespace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from unittest import mock
 
-from claudalyst import (cli, db, deliver, hook, items, jobs, lifetime, pipeline, safedir, sync,
-                        upkeep_due)
+from claudalyst import (cli, db, deliver, gate, hook, items, jobs, lifetime, pipeline, safedir,
+                        sync, transcript, upkeep_due)
 from claudalyst.accounts import Account, resolve_account
 from claudalyst.condense import condense
 from claudalyst.config import CHOICES, Config, Limits
@@ -120,8 +120,47 @@ class MoreCase(unittest.TestCase):
         with closing(self.te.conn()) as conn:
             return db.ledger_get(conn, session_id).enqueued_offset
 
+    def exclude(self, repo: Optional[Path]) -> None:
+        """Exclude `repo` from learning; None ends the exclusion."""
+        data = {"exclude_globs": [str(repo)]} if repo is not None else {}
+        self.te.paths.config.write_text(json.dumps(data), encoding="utf-8")
+
+    @staticmethod
+    def untouched(path: Path) -> None:
+        """Date the transcript's last write a minute back, well before a pause begun now."""
+        old = time.time() - 60
+        os.utime(str(path), (old, old))
+
+    def small_scan_cap(self, cap: int = 256) -> ExitStack:
+        """Every scan for a line end reads at most `cap` bytes, a quarter of it per read."""
+        stack = ExitStack()
+        stack.enter_context(mock.patch.object(transcript, "TAIL_SCAN_BYTES", cap))
+        stack.enter_context(mock.patch.multiple(hook, TAIL_SCAN_BYTES=cap,
+                                                RESUME_SCAN_BYTES=cap // 4))
+        return stack
+
 
 class CaptureTest(MoreCase):
+    def test_a_capture_marks_a_session_in_an_excluded_checkout_it_cannot_measure(self):
+        included, private, repo_id = self.two_checkouts()
+        builder, path = self.known_session(private, repo_id)
+        cap = 64
+        with open(str(path), "ab") as handle:  # typed while excluded, still being written
+            handle.write(b'{"type": "summary", "pad": "' + b"x" * (2 * cap))
+        self.cwd = str(included)
+        with self.small_scan_cap(cap):
+            self.assertEqual(self.run_cli("capture", "--session", builder.session_id)[0], 1)
+            self.exclude(None)
+            with open(str(path), "ab") as handle:
+                handle.write(b'"}\n')
+                ended = handle.tell()
+                handle.write(b'{"type": "summary"}\n')
+            for _ in range(ended):  # a held mark moves on a scan's length per capture
+                if self.run_cli("capture", "--session", builder.session_id)[0] == 0:
+                    break
+        self.assertEqual([(j["start_offset"], j["end_offset"]) for j in self.pending()],
+                         [(ended, complete_size(path))])
+
     def test_capture_enqueues_one_fixed_range_with_the_hint_and_starts_a_worker(self):
         repo, repo_id = self.repo()
         builder, path = self.known_session(repo, repo_id)
@@ -232,6 +271,248 @@ class CaptureTest(MoreCase):
         self.te.env["CLAUDALYST_DISABLE"] = "1"
         self.assertEqual(self.run_cli("capture")[0], 1)
         self.assertEqual(self.pending(), [])
+
+    def test_a_capture_refused_as_excluded_skips_what_the_session_wrote_so_far(self):
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        self.exclude(repo)
+        self.assertEqual(self.run_cli("capture")[0], 1)
+        with open(str(path), "ab") as handle:  # typed while excluded
+            handle.write(b'{"type": "summary"}\n')
+        self.assertEqual(self.run_cli("capture")[0], 1)
+        excluded = complete_size(path)
+        self.exclude(None)
+        with open(str(path), "ab") as handle:
+            handle.write(b'{"type": "summary"}\n')
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual([(j["start_offset"], j["end_offset"]) for j in self.pending()],
+                         [(excluded, complete_size(path))])
+
+    def two_checkouts(self) -> Tuple[Path, Path, str]:
+        """Two checkouts of one repository, the second excluded by its path."""
+        remote = "https://example.test/org/proj.git"
+        included = fake_repo(self.te.home / "included" / "proj", remote=remote)
+        private = fake_repo(self.te.home / "private" / "proj", remote=remote)
+        self.exclude(private)
+        return included, private, resolve_repo(str(included)).id
+
+    def test_a_capture_from_an_excluded_checkout_skips_nothing_of_a_session_run_elsewhere(self):
+        included, private, repo_id = self.two_checkouts()
+        builder, path = self.known_session(included, repo_id)
+        self.cwd = str(private)
+        self.assertEqual(self.run_cli("capture")[0], 1)
+        self.cwd = str(included)
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual([(j["start_offset"], j["end_offset"]) for j in self.pending()],
+                         [(0, complete_size(path))])
+
+    def test_a_capture_skips_what_a_session_wrote_in_an_excluded_checkout(self):
+        included, private, repo_id = self.two_checkouts()
+        builder, path = self.known_session(private, repo_id)
+        self.cwd = str(included)
+        self.assertEqual(self.run_cli("capture")[0], 1)
+        excluded = complete_size(path)
+        self.exclude(None)
+        with open(str(path), "ab") as handle:
+            handle.write(b'{"type": "summary"}\n')
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual([(j["start_offset"], j["end_offset"]) for j in self.pending()],
+                         [(excluded, complete_size(path))])
+
+    def test_a_capture_skips_what_a_session_wrote_in_an_excluded_checkout_since_removed(self):
+        included, private, repo_id = self.two_checkouts()
+        builder, path = self.known_session(private, repo_id)
+        shutil.rmtree(str(private))
+        self.cwd = str(included)
+        self.assertEqual(self.run_cli("capture", "--session", builder.session_id)[0], 1)
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.enqueued_offset(builder.session_id), complete_size(path))
+
+    def started_in(self, folder: Path) -> None:
+        """A new session starts in `folder` (its hook's catch-up looks at the others)."""
+        other = fresh_session(str(folder))
+        hook.HANDLERS["session-start"]({"session_id": other.session_id, "cwd": str(folder),
+                                        "transcript_path": str(self.transcript(other)),
+                                        "source": "startup"},
+                                       cli._hook_context(cli._Context(self.te.env)))
+
+    def assert_skipped_not_queued(self, action: Callable[[Path], object],
+                                  from_excluded: bool = False) -> None:
+        """`action`, made in an included checkout (in the excluded one with `from_excluded`),
+        treats a session that runs in an excluded checkout of the same repository as an
+        excluded capture does: what it wrote is skipped, never queued, and a record it left
+        unfinished is skipped through its line end. The transcript is dated before the action,
+        so a resume keeps its offsets and only the action's own skip counts."""
+        included, private, repo_id = self.two_checkouts()
+        builder, path = self.known_session(private, repo_id)
+        with open(str(path), "ab") as handle:  # a record still being written
+            handle.write(b'{"type": "summary", "summary": "unfin')
+        self.untouched(path)
+        folder = private if from_excluded else included
+        self.cwd = str(folder)
+        action(folder)
+        self.assertEqual([j for j in self.pending() if j["kind"] == "segment"], [])
+        self.exclude(None)
+        with open(str(path), "ab") as handle:
+            handle.write(b'ished"}\n')
+            seen = handle.tell()  # the unfinished record ends here
+            handle.write(b'{"type": "summary"}\n')
+        self.assertEqual(self.run_cli("capture", "--session", builder.session_id)[0], 0)
+        self.assertEqual([(j["start_offset"], j["end_offset"]) for j in self.pending()
+                          if j["kind"] == "segment"], [(seen, complete_size(path))])
+
+    def test_a_session_start_skips_a_session_that_runs_in_an_excluded_checkout(self):
+        self.assert_skipped_not_queued(self.started_in)
+
+    def test_a_pause_skips_a_session_that_runs_in_an_excluded_checkout(self):
+        self.assert_skipped_not_queued(lambda _: (self.run_cli("pause"), self.run_cli("resume")))
+
+    def test_a_pause_from_the_excluded_checkout_a_session_runs_in_skips_it(self):
+        self.assert_skipped_not_queued(lambda _: (self.run_cli("pause"), self.run_cli("resume")),
+                                       from_excluded=True)
+
+    def test_a_pause_from_an_excluded_checkout_queues_a_session_run_elsewhere_under_its_own(self):
+        included, private, repo_id = self.two_checkouts()
+        builder, path = self.known_session(included, repo_id)
+        before = complete_size(path)
+        self.cwd = str(private)
+        self.assertEqual(self.run_cli("pause")[0], 0)
+        with open(str(path), "ab") as handle:  # it writes on during the pause
+            handle.write(b'{"type": "summary"}\n')
+        self.assertEqual(self.run_cli("resume")[0], 0)
+        resumed = complete_size(path)
+        with open(str(path), "ab") as handle:
+            handle.write(b'{"type": "summary"}\n')
+        self.cwd = str(included)
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual(sorted((j["start_offset"], j["end_offset"], j["cwd"])
+                                for j in self.pending()),
+                         [(0, before, str(included)),
+                          (resumed, complete_size(path), str(included))])
+
+    def paused_from_excluded(self, folder: Path) -> List[dict]:
+        """A pause from the excluded checkout of a session of the repository that now runs in
+        `folder`; the jobs it queued."""
+        included, private, repo_id = self.two_checkouts()
+        builder, path = self.known_session(included, repo_id)
+        with open(str(path), "ab") as handle:
+            handle.write(json.dumps({"type": "summary", "cwd": str(folder),
+                                     "sessionId": builder.session_id}).encode() + b"\n")
+        self.cwd = str(private)
+        self.assertEqual(self.run_cli("pause")[0], 0)
+        return self.pending()
+
+    def test_a_pause_from_an_excluded_checkout_never_queues_under_another_repository(self):
+        other = fake_repo(self.te.home / "other", remote="https://example.test/org/other.git")
+        self.assertEqual(self.paused_from_excluded(other), [])
+
+    def test_a_pause_from_an_excluded_checkout_never_queues_outside_a_repositorys_top_folder(
+            self):
+        outside = self.te.home / "outside"
+        outside.mkdir()
+        moved = fake_repo(self.te.home / "moved", remote="https://example.test/org/proj.git",
+                          worktree=outside)
+        self.assertEqual(self.paused_from_excluded(moved), [])
+
+    def test_a_pause_skips_a_session_run_below_an_excluded_checkout_since_removed(self):
+        included, private, repo_id = self.two_checkouts()
+        (private / "src").mkdir()
+        builder, path = self.known_session(private / "src", repo_id)
+        shutil.rmtree(str(private))
+        self.untouched(path)
+        self.cwd = str(included)
+        self.assertEqual(self.run_cli("pause")[0], 0)
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.enqueued_offset(builder.session_id), complete_size(path))
+
+    def test_a_pause_runs_git_for_its_sessions_folders_before_its_write_transaction(self):
+        included, private, repo_id = self.two_checkouts()
+        self.known_session(included, repo_id)
+        self.known_session(private, repo_id)
+        self.cwd = str(private)
+        held = []  # type: List[bool]
+        under_lock = []  # type: List[str]
+        real_transaction = db.transaction
+
+        @contextmanager
+        def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+            held.append(True)
+            try:
+                with real_transaction(conn):
+                    yield conn
+            finally:
+                held.pop()
+
+        def watched(real: Callable[..., Repo]) -> Callable[..., Repo]:
+            def resolve(folder: str, *args: Any, **kw: Any) -> Repo:
+                if held:
+                    under_lock.append(folder)
+                return real(folder, *args, **kw)
+            return resolve
+
+        with mock.patch.object(db, "transaction", transaction), \
+                mock.patch.object(gate, "resolve_repo", watched(gate.resolve_repo)), \
+                mock.patch.object(cli, "resolve_repo", watched(cli.resolve_repo)):
+            self.assertEqual(self.run_cli("pause")[0], 0)
+        self.assertEqual([j["cwd"] for j in self.pending()], [str(included)])
+        self.assertEqual(under_lock, [])
+
+    def test_a_pause_runs_git_once_for_a_folder_a_session_moved_to_after_its_first_look(self):
+        included, private, repo_id = self.two_checkouts()
+        builder, path = self.known_session(included, repo_id)
+        moved = included / "src"
+        moved.mkdir()
+        real_look = cli._folders_before_pause
+
+        def then_moved(*args: Any) -> Dict[str, Repo]:
+            found = real_look(*args)
+            with open(str(path), "ab") as handle:  # the session moves on after the first look
+                handle.write(json.dumps({"type": "summary", "cwd": str(moved),
+                                         "sessionId": builder.session_id}).encode() + b"\n")
+            return found
+
+        resolved = []  # type: List[str]
+
+        def watched(real: Callable[..., Repo]) -> Callable[..., Repo]:
+            def resolve(folder: str, *args: Any, **kw: Any) -> Repo:
+                resolved.append(folder)
+                return real(folder, *args, **kw)
+            return resolve
+
+        self.cwd = str(private)
+        with mock.patch.object(cli, "_folders_before_pause", then_moved), \
+                mock.patch.object(gate, "resolve_repo", watched(gate.resolve_repo)), \
+                mock.patch.object(cli, "resolve_repo", watched(cli.resolve_repo)):
+            self.assertEqual(self.run_cli("pause")[0], 0)
+        self.assertEqual([j["cwd"] for j in self.pending()], [str(moved)])
+        self.assertIn(str(moved), resolved)
+        self.assertEqual(sorted(resolved), sorted(set(resolved)))
+
+    def test_a_backfill_skips_a_session_that_runs_in_an_excluded_checkout(self):
+        self.assert_skipped_not_queued(lambda _: self.run_cli("backfill"))
+
+    def test_a_job_with_an_included_folder_skips_a_session_run_in_an_excluded_one(self):
+        """The worker judges the session's own folder too: a job queued with another, included
+        checkout's folder (queued before the exclusion) never reaches the model."""
+        included, private, repo_id = self.two_checkouts()
+        builder, path = self.known_session(private, repo_id)
+        self.exclude(None)
+        self.cwd = str(included)
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        claimed = jobs.claim(self.te.paths, "default", time.time())
+        assert claimed is not None
+        self.assertEqual(claimed.job.cwd, str(included))
+        runner = ScriptedRunner([])
+        with closing(self.te.conn()) as conn:
+            deps = pipeline.Deps(paths=self.te.paths, conn=conn,
+                                 cfg=Config(exclude_globs=(str(private),)), runner=runner,
+                                 clock=time.time, home=str(self.te.home))
+            results = pipeline.process_job(claimed.job, deps)
+            committed = db.ledger_get(conn, builder.session_id).offset
+        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "excluded")])
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(committed, complete_size(path))
 
     def test_capture_usage_errors_are_2(self):
         for argv in (["capture", "--hint"], ["capture", "extra"], ["capture", "--bogus"],
@@ -552,6 +833,242 @@ class PauseTest(MoreCase):
                     self.assertEqual(self.run_cli("capture")[0], 0)
                     self.assertEqual(self.session_ranges(builder.session_id),
                                      [(0, before), (finished, complete_size(path))])
+
+    def test_a_record_unfinished_past_the_scan_cap_at_resume_is_paused_through_its_line_end(self):
+        cap = 256
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        self.run_cli("pause")
+        before = self.enqueued_offset(builder.session_id)
+        with open(str(path), "ab") as handle:  # written during the pause, unfinished past the cap
+            handle.write(b'{"type": "summary"}\n{"pad": "' + b"x" * (2 * cap))
+        with mock.patch.object(transcript, "TAIL_SCAN_BYTES", cap):
+            self.assertEqual(self.run_cli("resume")[0], 0)
+            self.assertIsNotNone(self.mark(builder.session_id))  # measured at a later capture
+            self.assertEqual(self.run_cli("capture"), (1, "claudalyst: transcript-unreadable\n"))
+            finished = path.stat().st_size + len(b'", "type": "summary"}\n')
+            with open(str(path), "ab") as handle:  # its end, then a line, after the resume
+                handle.write(b'", "type": "summary"}\n{"type": "summary"}\n')
+            self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual(self.session_ranges(builder.session_id),
+                         [(0, before), (finished, complete_size(path))])
+        self.assertIsNone(self.mark(builder.session_id))
+
+    def pause_over_a_record_unfinished_past_the_scan_cap(self, ends_while_paused: bool) -> None:
+        """Pause while a record runs unfinished past the scan cap, end it while paused or
+        after the resume, and capture what follows: the pause queues the records before it,
+        and neither the record nor anything written while paused is queued."""
+        cap = 256
+        rest = b'", "type": "summary"}\n'
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        with open(str(path), "ab") as handle:
+            handle.write(b'{"type": "summary"}\n')
+        written = path.stat().st_size
+        with open(str(path), "ab") as handle:  # still being written at the pause
+            handle.write(b'{"pad": "' + b"x" * (2 * cap))
+        with mock.patch.object(transcript, "TAIL_SCAN_BYTES", cap):
+            self.assertEqual(self.run_cli("pause")[0], 0)
+            if ends_while_paused:
+                with open(str(path), "ab") as handle:  # then a line, paused too
+                    handle.write(rest + b'{"type": "summary"}\n')
+            self.assertEqual(self.run_cli("resume")[0], 0)
+            if not ends_while_paused:
+                with open(str(path), "ab") as handle:
+                    handle.write(rest)
+            paused = complete_size(path)
+            with open(str(path), "ab") as handle:  # written after the resume
+                handle.write(b'{"type": "summary"}\n')
+            self.assertEqual(self.run_cli("capture")[0], 0)
+        (start, end), after = self.session_ranges(builder.session_id)
+        # The worker reads every record complete before the pause, and nothing more.
+        self.assertEqual(start, 0)
+        self.assertEqual(transcript.parse(path, start, end).end_offset, written)
+        self.assertEqual(after, (paused, complete_size(path)))
+
+    def test_a_pause_queues_the_records_before_one_unfinished_past_the_scan_cap(self):
+        self.pause_over_a_record_unfinished_past_the_scan_cap(ends_while_paused=True)
+
+    def test_a_record_unfinished_past_the_scan_cap_from_pause_to_resume_stays_paused(self):
+        self.pause_over_a_record_unfinished_past_the_scan_cap(ends_while_paused=False)
+
+    @staticmethod
+    def typed_lines(builder: SessionBuilder, path: Path, *texts: str) -> List[bytes]:
+        """The line each typed turn of the session would add, leaving the transcript as it
+        is."""
+        before = path.read_bytes()
+        for text in texts:
+            builder.user(text)
+        added = builder.write(path).read_bytes()[len(before):]
+        path.write_bytes(before)
+        return added.splitlines(keepends=True)
+
+    def test_a_record_begun_before_a_pause_and_left_alone_during_it_is_learned_once_it_ends(
+            self):
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        before = complete_size(path)
+        (line,) = self.typed_lines(builder, path, "begun before the pause " + "x" * 600)
+        with open(str(path), "ab") as handle:
+            handle.write(line[:-10])
+        self.untouched(path)
+        with self.small_scan_cap():
+            self.assertEqual(self.run_cli("pause")[0], 0)
+            self.assertEqual(self.run_cli("resume")[0], 0)
+            with open(str(path), "ab") as handle:  # it ends after the resume
+                handle.write(line[-10:])
+            self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual(self.session_ranges(builder.session_id),
+                         [(0, before), (before, complete_size(path))])
+        self.assertIn("begun before the pause",
+                      transcript.typed_text(parse(path, before, complete_size(path)).events))
+
+    def test_pauses_over_one_unfinished_record_queue_no_range_inside_it(self):
+        cap = 64
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        before = complete_size(path)
+        with open(str(path), "ab") as handle:
+            handle.write(b'{"pad": "' + b"x" * (2 * cap))
+        self.untouched(path)
+        with self.small_scan_cap(cap):
+            for grown in (False, True):
+                if grown:  # it grows between pauses, its time left as it was
+                    with open(str(path), "ab") as handle:
+                        handle.write(b"y" * cap)
+                    self.untouched(path)
+                self.assertEqual(self.run_cli("pause")[0], 0)
+                self.assertEqual(self.run_cli("resume")[0], 0)
+                self.assertEqual(self.session_ranges(builder.session_id), [(0, before)])
+
+    def test_a_record_begun_while_paused_is_never_queued_though_a_later_pause_finds_it(self):
+        cap = 128
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        line, after = self.typed_lines(builder, path, "paused " + "x" * cap + " paused",
+                                       "typed after both pauses")
+        cut = 2 * cap  # where it stands at the next pause, past the cap from the resume's mark
+        self.assertGreater(len(line), cut)
+        with self.small_scan_cap(cap):
+            self.assertEqual(self.run_cli("pause")[0], 0)
+            begun = path.stat().st_size
+            with open(str(path), "ab") as handle:  # begun while paused
+                handle.write(line[:cap // 2])
+            self.assertEqual(self.run_cli("resume")[0], 0)
+            with open(str(path), "ab") as handle:  # it runs on after the resume
+                handle.write(line[cap // 2:cut])
+            self.untouched(path)  # and is left alone during a second pause
+            self.assertEqual(self.run_cli("pause")[0], 0)
+            self.assertEqual(self.run_cli("resume")[0], 0)
+            with open(str(path), "ab") as handle:
+                handle.write(line[cut:] + after)
+            self.run_cli("capture")
+        ended = begun + len(line)
+        for start, end in self.session_ranges(builder.session_id):
+            self.assertTrue(end <= begun or start >= ended, (start, end))
+
+    def pause_unable_to_measure(self) -> None:
+        """Pause while no transcript can be measured, so the pause queues nothing."""
+        with mock.patch.object(hook, "complete_size", side_effect=PermissionError()):
+            self.assertEqual(self.run_cli("pause")[0], 0)
+        self.assertEqual(self.pending(), [])
+
+    def test_a_capture_while_paused_changes_nothing_the_resume_keeps(self):
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        self.untouched(path)  # written before the pause, and not during it
+        self.pause_unable_to_measure()
+        self.assertEqual(self.run_cli("capture")[0], 1)
+        self.assertEqual(self.run_cli("resume")[0], 0)
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual(self.session_ranges(builder.session_id), [(0, complete_size(path))])
+
+    def test_a_capture_while_paused_and_excluded_skips_what_the_pause_left_unqueued(self):
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        self.untouched(path)  # written before the pause, and not during it
+        self.pause_unable_to_measure()
+        self.exclude(repo)
+        self.assertEqual(self.run_cli("capture")[0], 1)
+        excluded = complete_size(path)
+        self.exclude(None)
+        self.assertEqual(self.run_cli("resume")[0], 0)
+        with open(str(path), "ab") as handle:
+            handle.write(b'{"type": "summary"}\n')
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual(self.session_ranges(builder.session_id),
+                         [(excluded, complete_size(path))])
+
+    def test_a_pause_reads_a_marked_line_through_to_its_end_however_long(self):
+        cap = 64
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        head = complete_size(path)
+        long_line = b'{"type": "summary", "pad": "' + b"x" * (2 * cap) + b'"}\n'
+        with open(str(path), "ab") as handle:  # a line an earlier resume saw begun, then one
+            handle.write(long_line + b'{"type": "summary"}\n')
+        with closing(self.te.conn()) as conn:
+            db.ledger_mark_enqueued(conn, builder.session_id, head)
+            db.meta_set(conn, hook.UNMEASURED + builder.session_id, "size=%d" % (head + 10))
+        with self.small_scan_cap(cap):
+            self.assertEqual(self.run_cli("pause")[0], 0)
+        self.assertEqual(self.session_ranges(builder.session_id),
+                         [(head + len(long_line), complete_size(path))])
+
+    def test_a_hook_capture_while_paused_and_excluded_skips_what_it_cannot_measure(self):
+        cap = 64
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        before = complete_size(path)
+        with open(str(path), "ab") as handle:  # unfinished past the cap
+            handle.write(b'{"pad": "' + b"x" * (2 * cap))
+        self.untouched(path)  # written before the pause, yet not left idle
+        payload = {"session_id": builder.session_id, "transcript_path": str(path),
+                   "cwd": str(repo)}
+        with self.small_scan_cap(cap):
+            self.assertEqual(self.run_cli("pause")[0], 0)  # queues the records before it
+            self.exclude(repo)
+            hook.on_capture_point(payload, cli._hook_context(cli._Context(self.te.env)),
+                                  "pre-compact")
+            self.exclude(None)
+            self.assertEqual(self.run_cli("resume")[0], 0)
+            with open(str(path), "ab") as handle:  # the record ends once included
+                handle.write(b'"}\n')
+            ended = path.stat().st_size
+            with open(str(path), "ab") as handle:
+                handle.write(b'{"type": "summary"}\n')
+            self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual(self.session_ranges(builder.session_id),
+                         [(0, before), (ended, complete_size(path))])
+
+    def test_an_excluded_capture_that_cannot_stat_the_transcript_skips_its_last_record(self):
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        self.exclude(repo)
+        with open(str(path), "ab") as handle:  # a record begun while excluded
+            handle.write(b'{"type": "summary", "summary": "unfin')
+        with self.stat_denied(path):
+            self.assertEqual(self.run_cli("capture")[0], 1)
+        self.exclude(None)
+        with open(str(path), "ab") as handle:
+            handle.write(b'ished"}\n')
+        self.run_cli("capture")
+        ended = complete_size(path)
+        with open(str(path), "ab") as handle:
+            handle.write(b'{"type": "summary"}\n')
+        self.assertEqual(self.run_cli("capture")[0], 0)
+        self.assertEqual(self.session_ranges(builder.session_id),
+                         [(ended, complete_size(path))])
 
     def test_a_transcript_resume_cannot_measure_ends_the_pause_at_its_next_measurement(self):
         repo, repo_id = self.repo()
@@ -874,11 +1391,11 @@ class PauseTest(MoreCase):
         builder, path = self.known_session(repo, repo_id)
         self.cwd = str(repo)
         self.run_cli("pause")
-        real = hook._size_of
+        real = hook.complete_size
         inner = []  # type: List[Tuple[int, str]]
 
-        def measured_then_resumed(where: str) -> Optional[int]:
-            size = real(where)
+        def measured_then_resumed(where: Path, *rest: Any, **kw: Any) -> int:
+            size = real(where, *rest, **kw)
             if not inner:  # the session writes more, then a resume runs
                 with open(str(path), "ab") as handle:
                     handle.write(b'{"type": "summary"}\n')
@@ -886,7 +1403,7 @@ class PauseTest(MoreCase):
                     inner.append(self.run_cli("resume"))
             return size
 
-        with mock.patch.object(hook, "_size_of", measured_then_resumed):
+        with mock.patch.object(hook, "complete_size", measured_then_resumed):
             self.assertEqual(self.paused_capture(repo, builder, path), (None, "paused"))
         self.assertEqual(inner, [(1, "claudalyst: store-busy\n")])
         self.assertEqual(self.run_cli("resume")[0], 0)  # after the capture: it ends the pause
@@ -1178,19 +1695,6 @@ class PauseTest(MoreCase):
         self.assertEqual(self.run_cli("resume")[0], 0)
         self.assertEqual(self.enqueued_offset(builder.session_id), 0)
 
-    def test_the_newest_folder_is_read_from_a_whole_record_but_not_a_cut_one(self):
-        sid = str(uuid.uuid4())
-        # A space opens the newest record, so what is left of it once cut is still JSON.
-        older, newest = ((lead + json.dumps({"sessionId": sid, "cwd": cwd}) + "\n").encode()
-                         for lead, cwd in (("", "/w/older"), (" ", "/w/newest")))
-        path = self.te.home / "tail.jsonl"
-        for head, cut in [(h, c) for h in (older, b"") for c in (0, 1)]:  # b"": the first line
-            with self.subTest(first=not head, cut=cut):
-                # A record without a folder, too long to read, fills the rest of the tail read.
-                pad = cli.HEAD_BYTES - len(newest) + cut - len(b'{"pad": ""}\n')
-                path.write_bytes(head + newest + b'{"pad": "' + b"x" * pad + b'"}\n')
-                self.assertEqual(cli._latest_cwd(path, sid), None if cut else "/w/newest")
-
     def hooked(self, event: str, folder: Path, builder: SessionBuilder, path: Path) -> None:
         """Run a hook of the session (a session start as a compaction's) in `folder`."""
         hook.HANDLERS[event]({"session_id": builder.session_id, "transcript_path": str(path),
@@ -1450,17 +1954,19 @@ class BackfillTest(MoreCase):
 
     def test_an_oversized_first_line_is_skipped_not_the_whole_transcript(self):
         repo, _ = self.repo()
-        big = b'{"pad": "' + b"x" * (cli.LINE_MAX + 10) + b'"}'
+        cap = 512
+        big = b'{"pad": "' + b"x" * (cap + 10) + b'"}'
         good = self.raw_transcript([big, json.dumps({"cwd": str(repo)}).encode("utf-8")])
         self.cwd = str(repo)
-        self.assertEqual(self.run_cli("backfill")[0], 0)
+        with mock.patch.object(transcript, "LINE_MAX", cap):
+            self.assertEqual(self.run_cli("backfill")[0], 0)
         self.assertEqual([j["session_id"] for j in self.pending()], [good])
 
     def test_a_folder_named_only_beyond_the_head_is_not_read_for(self):
         repo, _ = self.repo()
         self.session(repo, 1)
         self.cwd = str(repo)
-        with mock.patch.object(cli, "HEAD_BYTES", 64):  # shorter than the first record
+        with mock.patch.object(transcript, "HEAD_BYTES", 64):  # shorter than the first record
             self.assertEqual(self.run_cli("backfill")[0], 0)
         self.assertEqual(self.pending(), [])
 
