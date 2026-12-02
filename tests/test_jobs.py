@@ -10,7 +10,7 @@ import time
 import unittest
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import AbstractSet, Any, Dict, Tuple
+from typing import AbstractSet, Any, Dict, List, Tuple
 from unittest import mock
 
 from claudalyst import jobs, locks
@@ -807,6 +807,25 @@ class JobTests(unittest.TestCase):
             os.link(str(held), str(t.paths.jobs_pending / "j1.json"))
             self.assertEqual(jobs.reclaim_stale(t.paths, time.time(), 1800.0), 0)
             self.assertFalse(held.exists())
+            self.assertEqual([p.name for p in self._copies(t)], ["j1.json"])
+
+    def test_a_published_moves_leftover_is_never_dropped_while_its_copy_waits(self):
+        with temp_env() as t:
+            jobs.enqueue(t.paths, make_job("j1", attempts=2))
+            c = claimed(t.paths, "a", 1000.0)
+            real = jobs._remove
+            # Stopped after the link into pending, before the owned name went.
+            with mock.patch.object(jobs, "_remove",
+                                   lambda p: False if p.suffix == ".moving" else real(p)):
+                self.assertTrue(jobs.requeue(t.paths, c, 0.0, False))
+            leftover = list(t.paths.jobs_running.glob("*.moving"))
+            # The copy is claimed and put back: it moves on to another file.
+            self.assertTrue(jobs.requeue(t.paths, claimed(t.paths, "a", 1e12), 0.0, False))
+            for p in leftover:
+                os.utime(str(p), (1.0, 1.0))
+            dropped = []  # type: List[jobs.Job]
+            jobs.reclaim_stale(t.paths, time.time(), 1800.0, 2, on_drop=dropped.append)
+            self.assertEqual(dropped, [])
             self.assertEqual([p.name for p in self._copies(t)], ["j1.json"])
 
     def test_owned_and_temporary_files_are_judged_by_the_wall_clock(self):

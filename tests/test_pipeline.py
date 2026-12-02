@@ -1035,6 +1035,20 @@ class TranscriptStateTest(PipelineCase):
         self.assertEqual(self.runner.calls, [])
         self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
 
+    def test_a_failed_identity_lookup_below_an_excluded_folder_waits_and_keeps_the_range(self):
+        """Git names the checkout's top folder but no remote or root commit: the path identity
+        differs from the job's, and a glob on a folder above that top folder does not exclude it."""
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        top_only = resolve_repo(
+            str(self.proj),
+            git=lambda cwd, *a, **kw: str(self.proj) if "--show-toplevel" in a else None)
+        cfg = dataclasses.replace(Config(), exclude_globs=(str(self.proj.parent),))
+        with mock.patch.object(pipeline, "resolve_repo", return_value=top_only):
+            with self.assertRaises(pipeline.RepoMismatch):
+                pipeline.process_job(self.job(builder, path), self.deps([], cfg))
+        self.assertEqual((self.ledger_rows(), self.runner.calls), (0, []))
+
     def test_a_different_repository_is_a_retryable_error(self):
         builder, _ = control_correction(str(self.proj))
         path = self.session(builder)

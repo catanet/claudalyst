@@ -997,9 +997,10 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     waits up to `worker.CHECKOUT_WAIT_S` from the job's creation for a checkout to come back,
     then the job counts as a failure. A working folder that now resolves to another repository
     (its path was reused) runs the same way against such a checkout; with none, it raises
-    `RepoMismatch` (below), which the worker handles as a missing checkout. A gone or reused
-    working folder that is itself excluded by its path or a folder above it
-    (`gate.path_excluded`) is skipped as excluded without looking for another.
+    `RepoMismatch` (below), which the worker handles as a missing checkout. A gone working
+    folder that is itself excluded by its path or a folder above it (`gate.path_excluded`), or
+    a reused one excluded by the root of the top folder git tells for it (by its path and the
+    folders above it when git tells none), is skipped as excluded without looking for another.
 
     A transcript whose complete size, measured when the job runs, is below the range's start,
     below the end of a range that does not end before its start, or below the ledger's
@@ -1023,9 +1024,9 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
 
     A job that is skipped because of the repository (it is paused since before the job was
     created, or excluded: its folder's repository, the one the folder the session runs in
-    resolves to, `gate.runs_excluded`, or a gone or reused folder it was queued from, before any
-    other checkout is sought, `gate.path_excluded`) commits the ledger to the end of its range, so a later
-    resume does not learn from that period. A pause found by a segment's apply ends the job
+    resolves to, `gate.runs_excluded`, or a gone or reused folder it was queued from, judged as
+    above before any other checkout is sought) commits the ledger to the end of its range, so a
+    later resume does not learn from that period. A pause found by a segment's apply ends the job
     there: that segment applies nothing, later segments are not run, and the ledger is not
     committed. `RepoMismatch` is raised, with the ledger untouched, when the folder now resolves
     to another repository and no other recorded checkout of the job's repository that is not
@@ -1107,7 +1108,13 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
         job = dataclasses.replace(job, cwd=other)
     repo = resolve_repo(job.cwd)
     if repo.id != job.repo_id:
-        if path_excluded(queued, deps.cfg.exclude_globs):
+        # A reused path is judged by the top folder git tells for it, its root alone as
+        # `_other_checkout` judges one, so a failed identity lookup in an included repository
+        # below an excluded folder waits (`RepoMismatch`); by its path only without one.
+        by_root = dataclasses.replace(repo, identity=repo.root)
+        if job.cwd == queued and (
+                skip_reason({}, None, by_root, False, deps.cfg.exclude_globs) is not None
+                if repo.git_top else path_excluded(queued, deps.cfg.exclude_globs)):
             return skipped_and_committed("excluded")  # a reused excluded checkout path
         other = _other_checkout(conn, job, deps.cfg.exclude_globs)
         if other is not None:

@@ -324,7 +324,9 @@ def reclaim_stale(paths: StorePaths, now: float, max_age_s: float,
                   on_drop: Optional[Callable[[Job], None]] = None) -> int:
     """Return running jobs older than max_age_s to pending/, counting an attempt for
     each; with max_attempts, a job that exceeds it is dropped. An owned (.moving) file
-    older than max_age_s, whose owner died between steps, is recovered the same way.
+    older than max_age_s, whose owner died between steps, is recovered the same way. A job
+    to drop that has another file running, being moved or pending (`_queued_besides`) is not
+    dropped: that file carries it, and the stale one is removed.
     Returns how many were put back. now is the caller's clock, the same one claim() was
     given; owned and temporary files are stamped and judged with the wall clock.
 
@@ -360,6 +362,9 @@ def reclaim_stale(paths: StorePaths, now: float, max_age_s: float,
             continue
         job.attempts += 1
         if max_attempts is not None and job.attempts > max_attempts:
+            if _queued_besides(paths, job.id, held):  # the copy runs, and decides the drop
+                _remove(held)
+                continue
             if on_drop is not None:
                 try:
                     on_drop(job)
@@ -459,6 +464,14 @@ def _scan_order(paths: StorePaths) -> Tuple[Tuple[Path, str], ...]:
     whichever folder the scan has reached."""
     return ((paths.jobs_running, "running"), (paths.jobs_running, "moving"),
             (paths.jobs_pending, "pending"))
+
+
+def _queued_besides(paths: StorePaths, job_id: str, held: Path) -> bool:
+    """True when a file of this job id other than `held` is running, being moved or pending.
+    A copy whose move was published and later moved on leaves a held file of one link, like a
+    move never published; the copy carries the job, so `held` is not the job's to drop."""
+    return any(job.id == job_id and path != held
+               for folder, how in _scan_order(paths) for path, job in _scan(paths, folder, how))
 
 
 def _has_job(paths: StorePaths, account: Optional[str], kind: str, key: str) -> bool:
