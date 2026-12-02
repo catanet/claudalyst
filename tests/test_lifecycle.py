@@ -76,6 +76,24 @@ class LifecycleTest(unittest.TestCase):
             self.assertTrue(any(scope in line and latest in line for line in out.splitlines()), out)
         self.assertNotIn("/reload-plugins", out)
 
+    def test_update_refreshes_the_command_only_with_an_install_that_runs_in_this_folder(self):
+        self.installed("project")
+        target = launcher.path(self.t.home)
+        target.parent.mkdir(parents=True)
+        target.write_text("#!/bin/sh\n%s\necho stale\n" % launcher.MARK)
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(str(self.t.home))  # outside the project: its install's code does not run here
+        rc, out = self.cli("update")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("stale", target.read_text())
+        self.assertIn("claudalyst launcher", out)
+        os.chdir(str(self.project))
+        rc, out = self.cli("update")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(launcher.is_ours(target))
+        self.assertNotIn("stale", target.read_text())
+
     def test_uninstall_asks_first_and_keeps_project_installs_learnings_and_foreign_commands(self):
         self.installed("user", "project")
         launcher.install(self.t.home, self.env)

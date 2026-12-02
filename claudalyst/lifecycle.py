@@ -135,14 +135,31 @@ def _in_place(install: Install, say: Say) -> bool:
     return True
 
 
+def _runs_here(install: Install) -> bool:
+    """The launcher's own rule: a user or managed install anywhere, a project or local one only
+    in its project, so the refresh runs no install's code where its hooks would not run."""
+    if install.scope in ("user", "managed"):
+        return True
+    if install.project is None or not Path(install.project).is_absolute():
+        return False
+    try:
+        project, here = Path(install.project).resolve(), Path.cwd().resolve()
+    except (OSError, RuntimeError):
+        return False
+    return project == here or project in here.parents
+
+
 def _refresh_launcher(env: Mapping[str, str], home: Path, found: List[Install], say: Say) -> None:
     """Have the installed version rewrite the launcher, if one is installed."""
     if not launcher.is_ours(launcher.path(home)):
         return
-    chosen = sorted(found, key=lambda install: install.scope != "user")
+    chosen = sorted((i for i in found if _runs_here(i)), key=lambda install: install.scope != "user")
     scripts = (Path(i.path) / "hooks/launch.sh" for i in chosen if Path(i.path).is_absolute())
     script = next((path for path in scripts if path.is_file()), None)
     if script is None:
+        if found and not chosen:
+            say("\nTerminal command\n  Not refreshed here. To refresh it, run\n    claudalyst launcher\n"
+                "  in the project of a project or local install.")
         return
     try:
         done = subprocess.run(["/bin/sh", str(script), "launcher"], env=dict(env), stdin=subprocess.DEVNULL,
