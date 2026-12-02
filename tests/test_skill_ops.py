@@ -31,7 +31,7 @@ def got(conn: sqlite3.Connection, item_id: str) -> items.Item:
 
 
 def create(**kw) -> CreateSkill:
-    base = dict(candidate=0, name=NAME, description=DESCRIPTION, body=BODY, about="repo",
+    base = dict(candidate=0, name=NAME, title="Package publication", description=DESCRIPTION, body=BODY, about="repo",
                 trigger_tests=TriggerTests(should=list(SHOULD), should_not=list(SHOULD_NOT)),
                 files={})  # type: Dict[str, Any]
     base.update(kw)
@@ -81,6 +81,11 @@ class SkillCase(unittest.TestCase):
 
 
 class CreateChecksTest(SkillCase):
+    def test_title_must_name_the_new_skill(self):
+        for title in ("", " ", "Use when publishing"):
+            with self.subTest(title=title):
+                self.assertFalse(self.verdict(create(title=title))[0])
+
     def test_a_good_skill_passes(self):
         self.assertTrue(check_operation(create(requirements=["tool:npm"]), self.ctx()).ok)
 
@@ -460,7 +465,7 @@ class PatchApplyTest(ApplyCase):
 
     def test_rule_and_skill_operations_apply_together(self):
         from claudalyst.operations import CreateRule
-        rule = CreateRule(candidate=0, text="Prefer small commits, because review is easier.",
+        rule = CreateRule(candidate=0, title="Small commits", text="Prefer small commits, because review is easier.",
                           why="review", about="repo")
         applied = self.apply([rule, create(name="another-skill"), patch(self.target.id)])
         self.assertEqual(sorted(a.op for a in applied), ["create_rule", "create_skill", "patch_skill"])

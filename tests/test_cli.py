@@ -76,17 +76,58 @@ class CliCase(unittest.TestCase):
         if code is not None:
             self.assertEqual(lines[0], "claudalyst: " + code)
 
+    def assertBadUsage(self, result: Tuple[int, str], command: str) -> None:
+        rc, output = result
+        self.assertEqual(rc, 2)
+        self.assertRegex(output, r"(?m)^\s*claudalyst %s\b" % command)
+
 
 class ExitCodeTest(CliCase):
-    def test_bad_usage_is_2_and_prints_one_line(self):
+    def test_bad_arguments_show_the_commands_own_synopsis(self):
         item = self.rule()
-        for argv in ([], ["nonsense"], ["review", "extra"], ["confirm"], ["confirm", "--all", item.id],
+        for argv in (["review", "extra"], ["confirm"], ["confirm", "--all", item.id],
                      ["remove"], ["remove", item.id, "--bogus"], ["remove", item.id, "--repo"],
                      ["remove", item.id, "--repo", "a/b"], ["remove", item.id, "--repo", ".."],
                      ["edit"], ["edit", item.id, item.id], ["save", item.id], ["save", "--file", "x"],
                      ["worker"], ["worker", "--account"], ["worker", "--account", "k", "x"]):
             with self.subTest(argv=argv):
-                self.assertRefusal(self.run_cli(*argv), 2)
+                self.assertBadUsage(self.run_cli(*argv), argv[0])
+
+    def test_help_lists_each_command_on_its_own_line(self):
+        commands = cli.COMMANDS | {c for c in cli._LIFECYCLE if not c.startswith("-")}
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                rc, output = self.run_cli(flag)
+                self.assertEqual(rc, 0)
+                rows = {line.split()[0] for line in output.splitlines() if line.strip()}
+                self.assertFalse(commands - rows, commands - rows)
+
+    def test_command_help_has_no_store_or_plugin_side_effects(self):
+        env, log = stub_env(self.env.env, "ok")
+        store = self.env.home / "unused-store"
+        env["CLAUDALYST_HOME"] = str(store)
+        for command, options in (("update", ()), ("purge", ("--yes",)),
+                                 ("confirm", ("--all", "--receipt"))):
+            for argv in (["help", command], [command, "-h"], [command, "--help"]):
+                with self.subTest(argv=argv):
+                    out = io.StringIO()
+                    self.assertEqual(cli.main(argv, env, out), 0)
+                    self.assertIn("claudalyst " + command, out.getvalue())
+                    for option in options:
+                        self.assertRegex(out.getvalue(), r"(?m)^\s*%s\b" % option)
+                    self.assertFalse(store.exists())
+                    self.assertFalse(log.exists())
+
+    def test_usage_errors_do_not_echo_arbitrary_input_or_list_unrelated_commands(self):
+        private = "--" + SECRET + "\nextra line"
+        rc, unknown = self.run_cli(private)
+        self.assertEqual(rc, 2)
+        self.assertIn("help", unknown)
+        self.assertNotIn(SECRET, unknown)
+        rc, known = self.run_cli("update", private)
+        self.assertBadUsage((rc, known), "update")
+        self.assertNotIn(SECRET, known)
+        self.assertNotIn("worker --account", known)
 
     def test_review_is_0(self):
         self.assertEqual(self.run_cli("review")[0], 0)
@@ -97,7 +138,7 @@ class ExitCodeTest(CliCase):
             for command in ("confirm", "remove", "forget", "restore", "edit"):
                 with self.subTest(command=command, bad=bad):
                     with mock.patch.object(items, "get", side_effect=AssertionError("looked up")):
-                        self.assertRefusal(self.run_cli(command, bad), 2)
+                        self.assertBadUsage(self.run_cli(command, bad), command)
         self.assertEqual(self.stored(item.id).status, "unconfirmed")
 
     def test_an_unknown_id_is_1_and_changes_nothing(self):
@@ -107,6 +148,21 @@ class ExitCodeTest(CliCase):
             with self.subTest(argv=argv):
                 self.assertRefusal(self.run_cli(*argv), 1, "unknown-id")
         self.assertEqual(self.stored(item.id).status, "unconfirmed")
+
+    def test_missing_claude_has_terminal_guidance_and_a_pipe_reason_code(self):
+        class Terminal(io.StringIO):
+            def isatty(self):
+                return True
+
+        env = dict(self.env.env, PATH=str(self.env.home / "empty-path"))
+        terminal = Terminal()
+        self.assertEqual(cli.main(["update"], env, terminal, Terminal()), 1)
+        self.assertIn("no-claude", terminal.getvalue())
+        self.assertIn("Claude Code", terminal.getvalue())
+        self.assertIn("PATH", terminal.getvalue())
+
+        pipe = io.StringIO()
+        self.assertRefusal((cli.main(["update"], env, pipe), pipe.getvalue()), 1, "no-claude")
 
     def test_an_unexpected_failure_prints_a_fixed_line_only(self):
         with mock.patch.object(review, "page", side_effect=RuntimeError("detail-xyz")):
@@ -547,7 +603,7 @@ class ProposalTest(CliCase):
         self.assertEqual(db.proposals(self.conn)[0].id, other.id)  # reading changes nothing
         self.assertRefusal(self.run_cli("proposal", "p-000000000000"), 1, "unknown-id")
         for argv in (["proposal"], ["proposal", item.id], ["proposal", main.id, other.id]):
-            self.assertRefusal(self.run_cli(*argv), 2)
+            self.assertBadUsage(self.run_cli(*argv), argv[0])
 
     def test_review_pages_through_older_proposals(self):
         item = self.skill(created_by_claudalyst=True)
@@ -562,7 +618,7 @@ class ProposalTest(CliCase):
         self.assertIn(oldest, second)
         self.assertNotIn(held[-1].id, second)
         for bad in ("0", "x", "-1"):
-            self.assertRefusal(self.run_cli("review", "--page", bad), 2)
+            self.assertBadUsage(self.run_cli("review", "--page", bad), "review")
 
     def test_review_lists_a_proposal_and_accept_imports_it(self):
         item = self.skill(created_by_claudalyst=True)
@@ -587,7 +643,7 @@ class ProposalTest(CliCase):
             with self.subTest(command=command):
                 self.assertRefusal(self.run_cli(command, "p-000000000000"), 1, "unknown-id")
                 for argv in ([command], [command, "s-000000000000"], [command, "p-../x"]):
-                    self.assertRefusal(self.run_cli(*argv), 2)
+                    self.assertBadUsage(self.run_cli(*argv), command)
 
 
 class EditTest(CliCase):
@@ -595,11 +651,12 @@ class EditTest(CliCase):
         item = self.rule()
         rc, out = self.run_cli("edit", item.id)
         self.assertEqual(rc, 0)
-        self.assertEqual(json.loads(out), {"text": RULE, "why": item.why,
+        self.assertEqual(json.loads(out), {"title": item.title, "description": item.description,
+                                           "text": RULE, "why": item.why,
                                            "revision": item.revision})
         s = self.skill(files={"a.md": "x"})
         fields = json.loads(self.run_cli("edit", s.id)[1])
-        self.assertEqual(set(fields), {"name", "description", "body", "files", "revision"})
+        self.assertEqual(set(fields), {"name", "title", "description", "body", "files", "revision"})
         self.assertEqual(fields["files"], ["a.md"])
 
     def test_a_removed_item_is_not_editable(self):
@@ -805,6 +862,17 @@ class RoutingTest(CliCase):
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn(item.id, done.stdout.decode("utf-8"))
         self.assertEqual(self.run_script("nonsense").returncode, 2)
+
+    def test_command_help_goes_to_stdout_and_argument_errors_to_stderr(self):
+        help_text = self.run_script("update", "--help")
+        self.assertEqual(help_text.returncode, 0)
+        self.assertIn(b"claudalyst update", help_text.stdout)
+        self.assertFalse(help_text.stderr)
+
+        invalid = self.run_script("update", "--unsupported")
+        self.assertEqual(invalid.returncode, 2)
+        self.assertIn(b"claudalyst update", invalid.stderr)
+        self.assertFalse(invalid.stdout)
 
     def test_hooks_never_import_the_command_line_or_the_runner(self):
         script = (

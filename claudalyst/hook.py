@@ -58,7 +58,7 @@ _SIZE_AT_RESUME = "size="  # a resume mark's value: the transcript's byte size i
 _NO_SIZE = "unknown"  # a resume mark's value: no size bounds its paused period
 RESUME_SCAN_BYTES = 65536  # the bytes read per step when looking for a line end
 PAUSED_AT = "paused-at:"  # meta key prefix `cli pause` writes: when the repository was paused
-_STORE_ERRORS = (sqlite3.Error, OSError, db.SchemaTooNew)
+_STORE_ERRORS = (sqlite3.Error, OSError, db.SchemaTooNew, db.UpgradePending)
 
 
 @dataclass
@@ -83,7 +83,7 @@ def _store(ctx: HookContext) -> Iterator[sqlite3.Connection]:
     ensure_dirs(ctx.paths)
     conn = db.connect(ctx.paths.db, BUSY_TIMEOUT_S)
     try:
-        db.migrate(conn)
+        db.migrate(conn, upgrade=False)
         yield conn
     finally:
         conn.close()
@@ -93,6 +93,8 @@ def _store_error(ctx: HookContext, event: str, exc: BaseException,
                  logged_as: str = "hook-skipped") -> None:
     if isinstance(exc, db.SchemaTooNew):
         reason = "store-newer"
+    elif isinstance(exc, db.UpgradePending):
+        reason = "store-upgrade-pending"
     elif isinstance(exc, sqlite3.Error):
         reason = "store-busy" if db.is_busy(exc) else "store-error"
     else:
@@ -100,26 +102,28 @@ def _store_error(ctx: HookContext, event: str, exc: BaseException,
     log(ctx.paths, logged_as, hook=event, reason=reason, error=type(exc).__name__)
 
 
-def _spawn_worker(ctx: HookContext, account: Account) -> None:
-    """Start a detached worker for the account; a failure to start is only logged."""
-    argv = [sys.executable, str(ctx.plugin_root / "hooks" / "run.py"),
+def _spawn_worker(ctx: HookContext, account: Account) -> bool:
+    """Report whether a detached worker started for the account."""
+    argv = [sys.executable, "-I", str(ctx.plugin_root / "hooks" / "run.py"),
             "worker", "--account", account.key]
     try:
         ctx.spawn(argv, worker_env(ctx.env, account, ctx.paths.root), ctx.paths.worker_cwd,
                   ctx.paths.logs / "worker.log")
+        return True
     except Exception as exc:
         log(ctx.paths, "worker-spawn-failed", account=account.key,
             error=type(exc).__name__)
+        return False
 
 
-def spawn_worker(ctx: HookContext, account: Account) -> None:
+def spawn_worker(ctx: HookContext, account: Account) -> bool:
     """Start a detached worker for the account (used by the hook and the command line)."""
-    _spawn_worker(ctx, account)
+    return _spawn_worker(ctx, account)
 
 
 def _spawn_upkeep(ctx: HookContext, account: Account) -> None:
     """Start detached weekly upkeep for the account; a failure to start is only logged."""
-    argv = [sys.executable, str(ctx.plugin_root / "hooks" / "run.py"),
+    argv = [sys.executable, "-I", str(ctx.plugin_root / "hooks" / "run.py"),
             "upkeep", "--account", account.key]
     try:
         ctx.spawn(argv, worker_env(ctx.env, account, ctx.paths.root), ctx.paths.worker_cwd,
@@ -144,7 +148,7 @@ def _notice(conn: sqlite3.Connection, repo_id: str, initialized: bool) -> Option
         parts.append("%d new or changed since the last review" % len(changed))
     if not parts:
         return None
-    return "; ".join(parts) + " (run /claudalyst:learn)"
+    return "; ".join(parts) + " (run claudalyst)"
 
 
 def _queue_merge(ctx: HookContext, account: Account, repo: Repo, cwd: str, env_tag: str,
@@ -204,6 +208,14 @@ def _catch_up(conn: sqlite3.Connection, ctx: HookContext, account: Account, repo
                             row["session_id"], path, "excluded" if excluded else None)
 
 
+def _record_repo(conn: sqlite3.Connection, repo: Repo) -> None:
+    # The profile is filled in by the worker; the kind lets a capture judge its identity.
+    db.repo_insert_if_absent(conn, db.RepoRow(id=repo.id, kind=repo.kind,
+                                              identity=repo.stored_identity,
+                                              root=repo.stored_root,
+                                              common_dir=repo.stored_common_dir))
+
+
 def _record_start(conn: sqlite3.Connection, ctx: HookContext, account: Account,
                   repo: Repo, cwd: str, env_tag: str, session_id: str, transcript: str,
                   in_repo: List[items.Item], result: ContextResult,
@@ -215,11 +227,7 @@ def _record_start(conn: sqlite3.Connection, ctx: HookContext, account: Account,
     its own sake; merging the `user` rules, which are not about it, is still allowed. A
     session that starts in a paused repository takes part in its pause (`note_paused`), in
     the transaction that records it, so a later start elsewhere never takes it out."""
-    # The profile is filled in by the worker; the kind lets a capture judge its identity.
-    db.repo_insert_if_absent(conn, db.RepoRow(id=repo.id, kind=repo.kind,
-                                              identity=repo.stored_identity,
-                                              root=repo.stored_root,
-                                              common_dir=repo.stored_common_dir))
+    _record_repo(conn, repo)
     with db.transaction(conn):
         if account.skip_reason is None and session_id and transcript:
             db.session_seen(conn, session_id, transcript, repo.id, account.key, ctx.clock())
@@ -336,10 +344,25 @@ def _session_start(payload: dict, ctx: HookContext) -> str:
     return result.text
 
 
+UPGRADE_NOTICE = ("Claudalyst started a worker to upgrade its store. "
+                  "If the upgrade stays pending, run claudalyst status.")
+
+
+def _upgrade_in_background(payload: dict, ctx: HookContext, event: str, exc: BaseException) -> bool:
+    """Try to start a worker so the database backup and upgrade run outside the hook."""
+    _store_error(ctx, event, exc)
+    account = resolve_account(ctx.env, _text(payload, "transcript_path") or None, ctx.home)
+    return account.skip_reason is None and _spawn_worker(ctx, account)
+
+
 def on_session_start(payload: dict, ctx: HookContext) -> str:
     """The learned rules for this session's repository; "" when they cannot be read."""
     try:
         return _session_start(payload, ctx)
+    except db.UpgradePending as exc:
+        if _upgrade_in_background(payload, ctx, "session-start", exc):
+            return UPGRADE_NOTICE
+        return "Claudalyst could not start a worker. Run claudalyst status to upgrade its store."
     except _STORE_ERRORS as exc:
         _store_error(ctx, "session-start", exc)
         return ""
@@ -542,8 +565,7 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
         start = db.ledger_get(conn, session_id).enqueued_offset
         try:
             # Measured past the cap when shorter than the offset, so a shrink is never missed.
-            end = complete_size(Path(transcript), ctx.clock, capped=not before_pause,
-                                below=start)
+            end = complete_size(Path(transcript), ctx.clock, capped=not before_pause, below=start)
         except OSError:  # `transcript.UnfinishedRecord` too
             return _unreadable(ctx, conn, event, session_id, repo, transcript, reason)
         generation = db.ledger_generation(conn, session_id)
@@ -653,13 +675,16 @@ def _capture(payload: dict, ctx: HookContext, event: str) -> None:
     if not inside(repo.root, cwd):
         log(ctx.paths, "capture-skipped", hook=event, reason=ROOT_MISMATCH, session=session_id)
         return
-    with _store(ctx) as conn:
-        row = db.repo_get(conn, repo.id)
-        reason = skip_reason(ctx.env, transcript, repo, bool(row and row.paused),
-                             ctx.cfg.exclude_globs, _text(payload, "agent_id") or None)
-        if reason is not None and reason not in _NOT_LEARNED_LATER:
-            log(ctx.paths, "capture-skipped", hook=event, reason=reason, session=session_id)
-            return
+    reason = skip_reason(ctx.env, transcript, repo, False, ctx.cfg.exclude_globs,
+                         _text(payload, "agent_id") or None)
+    if reason is not None and reason not in _NOT_LEARNED_LATER:
+        log(ctx.paths, "capture-skipped", hook=event, reason=reason, session=session_id)
+        return
+
+    with _store(ctx) as conn, db.transaction(conn):
+        if db.session_repo(conn, session_id) is None:
+            _record_repo(conn, repo)
+            db.session_seen(conn, session_id, transcript, repo.id, account.key, ctx.clock(), started=False)
         job, _ = enqueue_segment(ctx, conn, event, account, repo, cwd, session_id, transcript,
                                  reason)
     if job is not None:
@@ -670,6 +695,8 @@ def on_capture_point(payload: dict, ctx: HookContext, event: str = "capture") ->
     """Enqueue the new part of the transcript and start a worker; prints nothing."""
     try:
         _capture(payload, ctx, event)
+    except db.UpgradePending as exc:
+        _upgrade_in_background(payload, ctx, event, exc)
     except _STORE_ERRORS as exc:
         _store_error(ctx, event, exc)
     return ""

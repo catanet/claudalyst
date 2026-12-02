@@ -46,7 +46,7 @@ Keep their running time in mind: a hook's cost is paid on every session, by ever
 
 ## 6. Portability
 
-- Python 3.9 or newer is supported and 3.11 or newer is recommended; standard library only, at runtime and in tests.
+- Python 3.9 or newer is supported and 3.11 or newer is recommended; hooks, workers and tests use the standard library. Only the interactive app imports the pinned UI libraries in `claudalyst/vendor/`.
 - No syntax or standard-library feature newer than 3.9: no `match`, and no `X | Y` unions evaluated at runtime. Use `typing.Optional`, `List` and `Dict`. Pyright targets 3.9, so it reports anything newer.
 - Use `pathlib` for paths, and open text files with `encoding="utf-8"`.
 - Run `subprocess` with argument lists, never `shell=True`.

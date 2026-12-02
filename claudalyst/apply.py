@@ -272,7 +272,8 @@ def _create(ctx: ApplyContext, op: CreateRule) -> Applied:
     item = items.Item(
         id=items.new_id("rule"), kind="rule", status="unconfirmed", user_scope=at_once,
         repos=[] if at_once else [ctx.repo_id], requirements=list(op.requirements),
-        origin_repo=ctx.repo_id, text=op.text, why=op.why, tied_to=op.tied_to, created=ctx.at,
+        origin_repo=ctx.repo_id, title=op.title, description=op.description, text=op.text, why=op.why,
+        tied_to=op.tied_to, created=ctx.at,
         updated=ctx.at, user_pending=user_scope and not at_once)
     if rule_tombstoned(ctx.conn, op.text, ctx.repo_id, user_scope):
         raise Stale("the rule's text is tombstoned where it would live")
@@ -290,6 +291,8 @@ def _patch(ctx: ApplyContext, op: PatchRule) -> Applied:
     if not op.old or not occurs_once(item.text, op.old):
         raise Stale("old text does not occur exactly once: %s" % op.id)
     changed_status = item.status != "unconfirmed"
+    if op.title is not None:
+        item.title = op.title
     item.text = item.text.replace(op.old, op.new, 1)
     item.status = "unconfirmed"
     problem = rule_text_problem(ctx.conn, item.text, [ctx.repo_id] + item.repos, item.user_scope)
@@ -319,7 +322,7 @@ def _create_skill(ctx: ApplyContext, op: CreateSkill, files: _Files) -> Applied:
     item = items.Item(
         id=items.new_id("skill"), kind="skill", status="unconfirmed", user_scope=False,
         repos=[ctx.repo_id], requirements=list(op.requirements), origin_repo=ctx.repo_id,
-        name=op.name, description=op.description, body=op.body, files=dict(op.files),
+        name=op.name, title=op.title, description=op.description, body=op.body, files=dict(op.files),
         created=ctx.at, updated=ctx.at)
     _scanned(ctx, item)
     items.put(ctx.conn, item)

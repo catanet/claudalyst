@@ -136,6 +136,74 @@ class HookCase(unittest.TestCase):
 
 
 class TestSessionStart(HookCase):
+    def test_first_capture_after_upgrade_registers_the_session_and_starts_at_zero(self) -> None:
+        from claudalyst import cli
+        repo, repo_id = self.repo("a")
+        session = "short"
+        path = self.transcript(session, 1)
+        payload = self.payload(repo, session, path)
+        with closing(self.te.conn()) as conn:
+            conn.execute("PRAGMA user_version = 10")
+            self.capture(payload, "session-start")
+            self.assertIsNone(db.session_repo(conn, session))
+        worker.run_worker(self.te.paths, self.spawned[-1].env, "default",
+                          runner=ScriptedRunner([]), clock=lambda: self.now)
+        self.capture(payload, "session-end")
+        [first] = self.pending()
+        self.assertEqual((first["session_id"], first["start_offset"], first["end_offset"]),
+                         (session, 0, path.stat().st_size))
+        self.transcript(session, 2)
+        with mock.patch.object(cli, "_cwd", return_value=str(repo)), \
+                mock.patch.object(cli, "spawn_detached", self.spawn):
+            self.assertEqual(cli.main(["capture", "--session", session], self.te.env, io.StringIO()), 0)
+        self.assertIn((repo_id, first["end_offset"], path.stat().st_size),
+                      [(j["repo_id"], j["start_offset"], j["end_offset"]) for j in self.pending()])
+
+    def test_capture_without_a_recorded_start_keeps_other_repositories_pauses(self) -> None:
+        from claudalyst import pipeline
+        repo, repo_id = self.repo("a")
+        payload = self.payload(repo, "short", self.transcript("short", 1))
+        self.capture(payload, "pre-compact")
+        [(_, job)] = jobs.queued_jobs(self.te.paths, "default")
+        with closing(self.te.conn()) as conn:
+            self.assertEqual(db.session_repo(conn, "short"), repo_id)
+            pause_at = self.now + 600
+            db.pause_begin(conn, "other-repo", lambda: (pause_at, None))
+            db.pause_end(conn, "other-repo", lambda: (pause_at + 100, None))
+            self.assertTrue(any(start <= pause_at <= end for start, end in pipeline.pause_windows(conn, job)))
+            self.now += 60
+            self.capture(payload, "session-start")
+            self.assertFalse(any(start <= pause_at <= end for start, end in pipeline.pause_windows(conn, job)))
+
+    def test_upgrade_notice_reports_an_unknown_account_or_failed_spawn(self) -> None:
+        repo, _ = self.repo("a")
+        payload = self.payload(repo, "short", self.transcript("short", 1))
+        with closing(self.te.conn()) as conn:
+            conn.execute("PRAGMA user_version = 10")
+        ok = self.capture(payload, "session-start")
+        for ctx in (self.ctx(env=dict(self.te.env, CLAUDE_CONFIG_DIR="relative")),
+                    replace(self.ctx(), spawn=mock.Mock(side_effect=OSError()))):
+            out = self.capture(payload, "session-start", ctx)
+            self.assertNotEqual(out, ok)
+            self.assertEqual(len(out.splitlines()), 1)
+            self.assertIn("claudalyst status", out)
+
+    def test_hooks_leave_an_older_store_to_a_worker_they_start(self) -> None:
+        repo, _ = self.repo("a")
+        payload = self.payload(repo, "s1", self.transcript("s1", 1))
+        with closing(self.te.conn()) as conn:
+            conn.execute("PRAGMA user_version = 10")
+            for event in EVENTS:
+                spawned = len(self.spawned)
+                out = self.capture(payload, event)
+                self.assertEqual(bool(out), event == "session-start")  # says why no rules came
+                self.assertTrue(self.logged("hook-skipped", hook=event, reason="store-upgrade-pending"))
+                self.assertEqual(len(self.spawned), spawned + 1)  # the worker upgrades it
+                self.assertIn("worker", self.spawned[-1].argv)
+            self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], 10)  # never in the hook
+        self.assertFalse(list(self.te.paths.archive.iterdir()))
+        self.assertFalse(any(p.is_file() for p in self.te.paths.jobs_pending.parent.rglob("*")))
+
     def test_prints_only_rules_in_scope(self) -> None:
         repo_a, id_a = self.repo("a")
         _repo_b, id_b = self.repo("b")
@@ -179,14 +247,14 @@ class TestSessionStart(HookCase):
     def test_one_notice_line_points_to_the_learn_skill_until_initialized(self) -> None:
         repo, _repo_id = self.repo("a")
         payload = self.payload(repo, "s1", self.transcript("s1", 1))
-        self.assertNotIn("/claudalyst:learn", self.capture(payload, "session-start"))
+        self.assertNotIn("(run claudalyst)", self.capture(payload, "session-start"))
         self.mark_initialized(False)
         out = self.capture(payload, "session-start")
         self.assertEqual(out.count(NOTICE_PREFIX), 1)
-        [line] = [x for x in out.splitlines() if "/claudalyst:learn" in x]
+        [line] = [x for x in out.splitlines() if "(run claudalyst)" in x]
         self.assertTrue(line.startswith(NOTICE_PREFIX))
         self.mark_initialized(True)
-        self.assertNotIn("/claudalyst:learn", self.capture(payload, "session-start"))
+        self.assertNotIn("(run claudalyst)", self.capture(payload, "session-start"))
 
     def test_carrying_an_older_initialized_marker_never_holds_up_a_session_start(self) -> None:
         from claudalyst import settings
@@ -408,6 +476,7 @@ class TestSessionStart(HookCase):
         self.capture(payload, "session-start")
         (spawn,) = self.spawned
         self.assertEqual(spawn.argv[-3:], ["upkeep", "--account", "default"])
+        self.assertEqual(spawn.argv[1], "-I")
         self.assertEqual(spawn.env["CLAUDALYST_WORKER"], "1")
         self.capture(payload, "session-start")  # the run may fail before it records anything
         self.assertEqual(len(self.spawned), 1)
@@ -772,8 +841,9 @@ class TestCapture(HookCase):
         self.assertEqual(len(self.logged("job-enqueued", kind="segment")), 1)
         (spawn,) = self.spawned
         self.assertEqual(spawn.argv[0], sys.executable)
-        self.assertEqual(Path(spawn.argv[1]), ROOT / "hooks" / "run.py")
-        self.assertEqual(spawn.argv[2:], ["worker", "--account", "default"])
+        self.assertEqual(spawn.argv[1], "-I")
+        self.assertEqual(Path(spawn.argv[2]), ROOT / "hooks" / "run.py")
+        self.assertEqual(spawn.argv[3:], ["worker", "--account", "default"])
         self.assertEqual(spawn.env["CLAUDALYST_WORKER"], "1")
         self.assertEqual(spawn.cwd, self.te.paths.worker_cwd)
 
@@ -1302,7 +1372,8 @@ class TestCapture(HookCase):
         paused = self.transcript("paused", 2)
         with closing(self.te.conn()) as conn:
             db.repo_put(conn, db.RepoRow(id=repo_id, kind="remote", identity="x", root="r",
-                                         common_dir=None, paused=True))
+                                         common_dir=None))
+            db.set_paused(conn, repo_id, True)
         self.capture(self.payload(repo, "paused", paused))
         self.assertEqual(self.enqueued_offset("paused"), complete_size(paused))
 

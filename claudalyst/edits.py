@@ -1046,7 +1046,7 @@ def _fork_into(conn: sqlite3.Connection, repo_id: str, current: Item, descriptio
         id=items.new_id("skill"), kind="skill",
         status="confirmed" if confirming else "unconfirmed", user_scope=False,
         repos=[repo_id], requirements=list(current.requirements), origin_repo=repo_id,
-        name=current.name, description=description, body=body, files=dict(files),
+        title=current.title, name=current.name, description=description, body=body, files=dict(files),
         created=now, updated=now, forked_from=current.id)
     items.put(conn, fork)
     if confirming:

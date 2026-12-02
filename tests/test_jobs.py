@@ -626,6 +626,107 @@ class LockTests(unittest.TestCase):
 
 
 class JobTests(unittest.TestCase):
+    def test_interrupted_retry_now_recovers_without_charging_an_attempt(self):
+        for interrupted in ("atomic_write_text", "_publish"):
+            with self.subTest(interrupted=interrupted), temp_env() as t:
+                job = make_job("last-try", attempts=2, not_before=500)
+                jobs.enqueue(t.paths, job)
+                with mock.patch.object(jobs, interrupted, side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        jobs.retry_now(t.paths, job.id, 100)
+                self.assertIsNotNone(jobs.find_queued(t.paths, job.id))
+                for folder in (t.paths.jobs_pending, t.paths.jobs_running):
+                    for path in folder.iterdir():
+                        os.utime(path, (1, 1))
+                self.assertEqual(jobs.reclaim_stale(t.paths, 200, 30, job.attempts), 1)
+                recovered = claimed(t.paths, job.account, 200)
+                self.assertEqual((recovered.job.id, recovered.job.attempts), (job.id, job.attempts))
+
+    def test_retry_now_preserves_attempts_and_only_changes_pending_jobs(self):
+        with temp_env() as t:
+            jobs.enqueue(t.paths, make_job("first", attempts=1, not_before=200))
+            jobs.enqueue(t.paths, make_job("second", account="b"))
+            self.assertTrue(jobs.retry_now(t.paths, "first", 120))
+            (state, job), = jobs.queued_jobs(t.paths, "a")
+            self.assertEqual((state, job.attempts, job.not_before), ("pending", 1, 120))
+            claimed(t.paths, "a", 120)
+            self.assertFalse(jobs.retry_now(t.paths, "first", 120))
+            self.assertFalse(jobs.retry_now(t.paths, "absent", 120))
+            self.assertEqual(len(self._copies(t)), 2)
+
+    def test_interrupted_retry_after_publication_keeps_only_the_advanced_job(self):
+        for running in (False, True):
+            with self.subTest(running=running), temp_env() as t:
+                job = make_job("retry", not_before=500)
+                jobs.enqueue(t.paths, job)
+                remove = jobs._remove
+                with mock.patch.object(jobs, "_remove",
+                                       lambda p: False if p.suffix == ".moving" else remove(p)):
+                    self.assertTrue(jobs.retry_now(t.paths, job.id, 100))
+                leftover, = t.paths.jobs_pending.glob("*.moving")
+                self.assertTrue(jobs.requeue(t.paths, claimed(t.paths, job.account, 100), 200, True))
+                if running:
+                    claimed(t.paths, job.account, 200)
+                os.utime(leftover, (1, 1))
+                self.assertEqual(jobs.reclaim_stale(t.paths, 200, 30), 0)
+                self.assertFalse(leftover.exists())
+                [(state, kept)] = jobs.queued_jobs(t.paths, job.account)
+                self.assertEqual(state, "running" if running else "pending")
+                self.assertEqual((kept.id, kept.not_before, kept.attempts), (job.id, 200, 1))
+
+    def test_drop_of_a_running_leftover_preserves_a_reschedule_in_progress(self):
+        with temp_env() as t:
+            job = make_job("retry", attempts=2)
+            jobs.enqueue(t.paths, job)
+            c = claimed(t.paths, job.account, 100)
+            remove = jobs._remove
+            with mock.patch.object(jobs, "_remove",
+                                   lambda p: False if p.suffix == ".moving" else remove(p)):
+                self.assertTrue(jobs.requeue(t.paths, c, 200, False))
+            leftover, = t.paths.jobs_running.glob("*.moving")
+            with mock.patch.object(jobs, "_publish", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    jobs.retry_now(t.paths, job.id, 100)
+            os.utime(leftover, (1, 1))
+            dropped = []  # type: List[jobs.Job]
+            jobs.reclaim_stale(t.paths, 200, 30, job.attempts, on_drop=dropped.append)
+            self.assertEqual(dropped, [])
+            self.assertIsNotNone(jobs.find_queued(t.paths, job.id))
+
+    def test_two_interrupted_reschedules_recover_one_job(self):
+        with temp_env() as t:
+            job = make_job("retry")
+            jobs.enqueue(t.paths, job)
+            remove = jobs._remove
+            with mock.patch.object(jobs, "_remove",
+                                   lambda p: False if p.suffix == ".moving" else remove(p)):
+                self.assertTrue(jobs.retry_now(t.paths, job.id, 100))
+            with mock.patch.object(jobs, "_publish", side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    jobs.retry_now(t.paths, job.id, 100)
+            leftovers = list(t.paths.jobs_pending.glob("*.moving"))
+            # A reschedule still owned by another caller must finish before the stale one.
+            os.utime(leftovers[0], (1, 1))
+            self.assertEqual(jobs.reclaim_stale(t.paths, 200, 30), 0)
+            for path in t.paths.jobs_pending.glob("*.moving"):
+                os.utime(path, (1, 1))
+
+            publish = jobs._publish
+            recovered = []
+            def concurrent(src, target):
+                # Another recovery publishes the other leftover just before this one.
+                with mock.patch.object(jobs, "_publish", publish):
+                    recovered.append(jobs.reclaim_stale(t.paths, 200, 30))
+                return publish(src, target)
+
+            with mock.patch.object(jobs, "_publish", concurrent):
+                recovered.append(jobs.reclaim_stale(t.paths, 200, 30))
+            for path in t.paths.jobs_pending.glob("*.moving"):
+                os.utime(path, (1, 1))
+            recovered.append(jobs.reclaim_stale(t.paths, 200, 30))
+            self.assertEqual(sum(recovered), 1)
+            self.assertEqual(list(t.paths.jobs_pending.iterdir()), [t.paths.jobs_pending / (job.id + ".json")])
+
     def test_slow_claimer_cannot_destroy_a_reclaimed_claim(self):
         with temp_env() as t:
             jobs.enqueue(t.paths, make_job("j1"))

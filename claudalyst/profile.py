@@ -1054,7 +1054,11 @@ def _opening_text(data: bytes, limit: int) -> Optional[str]:
     text = data.decode("utf-8", errors="replace").replace("\u2028", "\n").replace("\u2029", "\n")
     text = _CONTROL.sub("", text)
     text = "".join(ch for ch in text if unicodedata.category(ch) != "Cf").strip()
-    return text[:limit] or None
+    # Keep badge URLs and layout tags outside the character budget for prose.
+    text = re.sub(r"<[a-zA-Z/][^<>]*>", "", text)
+    lines = (line.strip() for line in text.splitlines()
+             if not line.lstrip().startswith(("![", "[![")))
+    return "\n".join(line for line in lines if line)[:limit] or None
 
 
 def readme_opening(root: Path, limit: int) -> Optional[str]:

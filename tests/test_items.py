@@ -41,6 +41,18 @@ class ItemsTest(unittest.TestCase):
         self.conn = self.env.conn()
         self.addCleanup(self.conn.close)
 
+    def test_a_title_only_change_keeps_the_old_title_in_history(self):
+        item = make(title="Check first")
+        items.put(self.conn, item)
+        version = item.version
+        item.title = "Check state"
+        items.put(self.conn, item)
+        self.assertEqual((items.version_content(self.conn, item.id, version) or {})["title"],
+                         "Check first")
+        from claudalyst.validate import item_scan_problem
+        item.title = str(self.env.home / "private")
+        self.assertEqual(item_scan_problem(item, str(self.env.home)), "home-path")
+
     def test_new_id_shape(self):
         self.assertRegex(items.new_id("rule"), r"^r-[0-9a-f]{12}$")
         self.assertRegex(items.new_id("skill"), r"^s-[0-9a-f]{12}$")

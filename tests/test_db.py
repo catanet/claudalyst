@@ -3,6 +3,7 @@ import os
 import sqlite3
 import stat
 import threading
+from contextlib import closing
 from typing import Callable, List, Optional
 from unittest import mock
 import unittest
@@ -37,6 +38,147 @@ class DbTests(unittest.TestCase):
         self.addCleanup(ctx.__exit__, None, None, None)
         self.conn = self.env.conn()
         self.addCleanup(self.conn.close)
+
+    def test_migrating_a_v10_store_backs_it_up_first(self):
+        # Rebuild the two tables with the v10 column sets on every supported SQLite.
+        for table, extra in (("items", {"title"}), ("runs", {"code", "exit_code", "api_status", "summary"})):
+            columns = [r[1] for r in self.conn.execute("PRAGMA table_info(%s)" % table) if r[1] not in extra]
+            self.conn.execute("CREATE TABLE old AS SELECT %s FROM %s" % (", ".join(columns), table))
+            self.conn.execute("DROP TABLE " + table)
+            self.conn.execute("ALTER TABLE old RENAME TO " + table)
+        self.conn.execute("PRAGMA user_version = 10")
+        for text in ("Run x before y; never z.", "A (b) c", "long word " * 15):
+            self.conn.execute("INSERT INTO items (id,kind,status,text) VALUES (?, 'rule','confirmed',?)",
+                              (text, text))
+        db.migrate(self.conn)
+        backup, = self.env.paths.archive.glob("state-v10-*.db")
+        with closing(sqlite3.connect(backup)) as copy:
+            self.assertEqual(copy.execute("PRAGMA user_version").fetchone()[0], 10)
+            self.assertEqual(copy.execute("SELECT text FROM items ORDER BY id").fetchall(),
+                             [tuple(row) for row in self.conn.execute("SELECT text FROM items ORDER BY id")])
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        self.assertFalse(any(row[0] for row in self.conn.execute("SELECT title FROM items")))
+
+    @unittest.skipIf(os.name == "nt", "directory symlinks require privileges on Windows")
+    def test_migration_refuses_a_linked_archive(self):
+        elsewhere = self.env.home / "elsewhere"
+        elsewhere.mkdir()
+        self.env.paths.archive.rmdir()
+        self.env.paths.archive.symlink_to(elsewhere, target_is_directory=True)
+        self.conn.execute("PRAGMA user_version = 10")
+        with self.assertRaises(OSError):
+            db.migrate(self.conn)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], 10)
+
+    @unittest.skipIf(os.name == "nt", "descriptor-relative publication")
+    def test_backup_cannot_be_redirected_by_a_replaced_archive(self):
+        archive = self.env.paths.archive
+        moved = self.env.paths.root / "moved"
+        elsewhere = self.env.home / "elsewhere"
+        elsewhere.mkdir()
+        self.conn.execute("PRAGMA user_version = 10")
+        fsync = os.fsync
+
+        def move_before_publish(fd):
+            if not moved.exists():
+                archive.rename(moved)
+                archive.symlink_to(elsewhere, target_is_directory=True)
+            fsync(fd)
+
+        with mock.patch.object(os, "fsync", side_effect=move_before_publish):
+            with self.assertRaises(OSError):
+                db.migrate(self.conn)
+        self.assertFalse(list(elsewhere.iterdir()))
+        self.assertFalse(list(moved.iterdir()))
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], 10)
+
+    def test_only_complete_backups_get_the_rollback_name(self):
+        self.conn.execute("PRAGMA user_version = 10")
+        def interrupted(_fd):
+            self.assertFalse(list(self.env.paths.archive.glob("state-v10-*.db")))
+            raise OSError("interrupted")
+
+        with mock.patch.object(os, "fsync", side_effect=interrupted):
+            with self.assertRaises(OSError):
+                db.migrate(self.conn)
+        self.assertFalse(list(self.env.paths.archive.iterdir()))
+        db.migrate(self.conn)
+        backup, = self.env.paths.archive.glob("state-v10-*.db")
+        with closing(sqlite3.connect(backup)) as copy:
+            self.assertEqual(copy.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    def test_backup_waits_for_a_reader_pinning_the_wal(self):
+        self.conn.execute("PRAGMA user_version = 10")
+        with closing(sqlite3.connect(self.env.paths.db)) as reader:
+            reader.execute("BEGIN")
+            reader.execute("SELECT * FROM meta").fetchall()
+            db.meta_set(self.conn, "sample", "committed")
+            with self.assertRaises(sqlite3.OperationalError) as caught:
+                db.migrate(self.conn)
+            self.assertTrue(db.is_busy(caught.exception))
+            self.assertFalse(list(self.env.paths.archive.glob("*.db")))
+        db.migrate(self.conn)
+        backup, = self.env.paths.archive.glob("*.db")
+        with closing(sqlite3.connect(backup)) as copy:
+            self.assertEqual(copy.execute("SELECT value FROM meta WHERE key = 'sample'").fetchone()[0],
+                             "committed")
+
+    def test_failed_migration_discards_only_its_new_backup(self):
+        archive = self.env.paths.archive
+        previous = archive / "state-v10-1.db"
+        previous.write_bytes(b"previous backup")
+        self.conn.execute("PRAGMA user_version = 10")
+        for failure in ("schema", "commit"):
+            with self.subTest(failure=failure):
+                def authorize(action, first, second, *_):
+                    schema_write = action == sqlite3.SQLITE_PRAGMA and first == "user_version" and second is not None
+                    commit = action == sqlite3.SQLITE_TRANSACTION and first == "COMMIT"
+                    if (failure == "schema" and schema_write) or (failure == "commit" and commit):
+                        return sqlite3.SQLITE_DENY
+                    return sqlite3.SQLITE_OK
+
+                self.conn.set_authorizer(authorize)
+                try:
+                    with self.assertRaises(sqlite3.DatabaseError):
+                        db.migrate(self.conn)
+                finally:
+                    self.conn.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+                self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], 10)
+                self.assertEqual(list(archive.iterdir()), [previous])
+                self.assertEqual(previous.read_bytes(), b"previous backup")
+
+    @unittest.skipIf(os.name == "nt", "descriptor-relative archive cleanup")
+    def test_failed_migration_preserves_a_replacement_archive(self):
+        archive = self.env.paths.archive
+        moved = self.env.paths.root / "moved"
+        self.conn.execute("PRAGMA user_version = 10")
+
+        def move_archive():
+            saved, = archive.glob("*.db")
+            archive.rename(moved)
+            archive.mkdir()
+            saved.write_bytes(b"replacement")
+            return 0
+
+        self.conn.create_function("move_archive", 0, move_archive)
+        with mock.patch.object(db, "_SCHEMA", ("SELECT move_archive()", "SELECT * FROM absent")):
+            with self.assertRaises(sqlite3.OperationalError):
+                db.migrate(self.conn)
+        self.assertEqual(list(moved.iterdir()), [])
+        replacement, = archive.iterdir()
+        self.assertEqual(replacement.read_bytes(), b"replacement")
+
+    def test_a_fresh_store_starts_at_the_current_schema(self):
+        self.assertEqual(self.conn.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
+        self.assertFalse(list(self.env.paths.archive.glob("*.db")))
+
+    def test_a_new_try_clears_the_previous_codes(self):
+        db.run_started(self.conn, "job", "account", None, 1)
+        db.run_finished(self.conn, "job", "retry", "RunnerError", 2, "other", 1, 400, "{}")
+        db.run_started(self.conn, "job", "account", None, 3)
+        row = self.conn.execute("SELECT code, exit_code, api_status, summary FROM runs").fetchone()
+        self.assertTrue(all(value is None for value in row))
 
     def test_wal_mode(self):
         mode = self.conn.execute("PRAGMA journal_mode").fetchone()[0]

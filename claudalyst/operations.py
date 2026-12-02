@@ -40,8 +40,11 @@ class CreateRule:
     text: str
     why: str
     about: str
+    title: str
     tied_to: Optional[str] = None
     requirements: List[str] = field(default_factory=list)
+    description: str = ""
+
 
 
 @dataclass
@@ -51,6 +54,7 @@ class PatchRule:
     old: str
     new: str
     effect: str
+    title: Optional[str] = None
 
 
 @dataclass
@@ -70,6 +74,7 @@ class CreateSkill:
     trigger_tests: TriggerTests
     requirements: List[str] = field(default_factory=list)
     files: Dict[str, str] = field(default_factory=dict)
+    title: str = ""
 
 
 @dataclass
@@ -139,13 +144,14 @@ def _build_operation(item: dict, n_candidates: int) -> Operation:
     candidate = _index(item["candidate"], n_candidates, name)
     if name == "create_rule":
         return CreateRule(candidate=candidate, text=item["text"], why=item["why"], about=item["about"],
-                          tied_to=item.get("tied_to"),
-                          requirements=list(item.get("requirements", [])))
+                          title=item["title"], tied_to=item.get("tied_to"),
+                          requirements=list(item.get("requirements", [])),
+                          description=item.get("description", ""))
     if name == "patch_rule":
         if not item["old"]:
             raise SchemaError("patch_rule: old text is empty")
         return PatchRule(candidate=candidate, id=item["id"], old=item["old"], new=item["new"],
-                         effect=item["effect"])
+                         effect=item["effect"], title=item.get("title"))
     if name == "retire_rule":
         return RetireRule(candidate=candidate, id=item["id"], replaced_by=item.get("replaced_by"))
     if name == "create_skill":
@@ -158,7 +164,7 @@ def _build_operation(item: dict, n_candidates: int) -> Operation:
                            body=item["body"], about=item["about"],
                            trigger_tests=TriggerTests(should=list(tests["should"]),
                                                       should_not=list(tests["should_not"])),
-                           requirements=list(item.get("requirements", [])), files=files)
+                           requirements=list(item.get("requirements", [])), files=files, title=item.get("title", ""))
     if name == "patch_skill":
         if not item["old"] and item.get("file") is None:
             raise SchemaError("patch_skill: old text is empty and no file is named")

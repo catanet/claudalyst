@@ -174,6 +174,13 @@ class TestScan(ProfileCase):
 
 
 class TestReadme(ProfileCase):
+    def test_a_purpose_after_html_badges_is_grounded(self):
+        from claudalyst.pipeline import _grounded
+        sentence = "Collect test coverage across packages."
+        write(self.root, "README.md", '<p><img src="badge.png"></p>\n' * 40 + "<p>" + sentence + "</p>")
+        opening = profile.readme_opening(self.root, len(sentence))
+        self.assertTrue(_grounded(sentence, opening or ""))
+
     def test_readme_opening_is_clipped(self):
         write(self.root, "README.md", "# Title\n" + "word " * 2000)
         text = profile.readme_opening(self.root, 100)

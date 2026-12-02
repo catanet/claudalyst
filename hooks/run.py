@@ -26,7 +26,7 @@ def run(argv: List[str]) -> int:
         return _hook(argv[1] if len(argv) > 1 else "")
     # Only a command pulls in the command line module; a hook never does.
     from claudalyst.cli import main
-    return main(argv)
+    return main(argv, stderr=sys.stderr)
 
 
 if __name__ == "__main__":

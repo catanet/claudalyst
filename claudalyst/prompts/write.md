@@ -10,7 +10,8 @@ Everything inside the tagged blocks at the end, each wrapped in an XML-style tag
 
 ## Two kinds of knowledge
 
-- A rule is a short always-on line for a correction no skill covers: one imperative sentence of at most 25 words, plus a clause saying why.
+- Give each new rule or skill a `title` that names the lesson as a standalone heading. Aim for 12 words or fewer, with a hard limit of 16 words and 160 characters. Use your own phrasing instead of copying the start of the rule, description, or skill body.
+- A rule is a short always-on line for a correction no skill covers. Include a plain-language `description` of what the rule covers, up to 300 characters, a `text` of one imperative sentence to Claude (up to 25 words and 200 characters), and a separate one-sentence `why` (up to 160 characters). Avoid "the person" and "the user wants" phrasing and parenthetical reasons. Example title: Current branch verification. Description: Verify the checkout's branch before reporting which branch is active. Rule: Run `git branch --show-current` and `git status` before naming the current branch. Why: Branches change between turns.
 - A skill is a procedure loaded on demand: a `name` (kebab-case, a class of task, never a pull request, bug, date, version or session), a `description` (starts with "Use when", says only when to use it, at most 300 characters), and a `body` of at most 500 words with exactly the sections `## When to use`, `## Steps`, `## Pitfalls` (each a rule plus a clause of why) and `## Verification`.
 
 Neither may contain secrets, absolute home paths, quoted user text, ticket, issue or pull-request numbers, dates, or the story of the session.
@@ -40,10 +41,10 @@ Reply with one JSON object and nothing else:
 
 ```
 {"operations": [
-  {"op": "create_rule", "candidate": <index>, "text": "...", "why": "...", "about": "user" | "repo", "tied_to": null, "requirements": []},
+  {"op": "create_rule", "title": "...", "description": "...", "candidate": <index>, "text": "...", "why": "...", "about": "user" | "repo", "tied_to": null, "requirements": []},
   {"op": "patch_rule", "candidate": <index>, "id": "...", "old": "...", "new": "...", "effect": "confirms" | "contradicts"},
   {"op": "retire_rule", "candidate": <index>, "id": "...", "replaced_by": null},
-  {"op": "create_skill", "candidate": <index>, "name": "...", "description": "Use when ...", "body": "## When to use\n...", "about": "repo", "requirements": [], "trigger_tests": {"should": [], "should_not": []}, "files": {}},
+  {"op": "create_skill", "candidate": <index>, "name": "...", "title": "...", "description": "Use when ...", "body": "## When to use\n...", "about": "repo", "requirements": [], "trigger_tests": {"should": [], "should_not": []}, "files": {}},
   {"op": "patch_skill", "candidate": <index>, "id": "...", "old": "...", "new": "...", "effect": "confirms" | "contradicts", "file": null},
   {"op": "share", "candidate": <index>, "id": "..."},
   {"op": "unshare", "candidate": <index>, "id": "..."}

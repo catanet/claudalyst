@@ -18,8 +18,9 @@ segment job whose checkout is missing (`pipeline.CheckoutMissing`: its folder is
 `pipeline.RepoMismatch`: it now resolves to another repository, and no other recorded checkout
 is usable) waits the same way, never reaching the model and taking no place in the budget,
 until it is `CHECKOUT_WAIT_S` old (from `job.created`, judged by the worker's clock); after
-that it counts as any other failure. Any other failure counts an attempt and requeues, and
-after `MAX_RETRIES` retries the job is dropped. The retry counter that picks the backoff step
+that it counts as any other failure. A segment or fill job waits while its exclusion settings cannot
+be read. It keeps its budget place only if it called the model. Other failures count an
+attempt and requeue. After `MAX_RETRIES` retries the job is dropped. The backoff counter
 lives in the job's payload. A usage limit applies to the whole account: it ends the loop and
 sets an account-wide cooldown (a `meta` key) that every worker of the account checks before it
 claims. A transient failure ends the loop too.
@@ -60,10 +61,14 @@ A worker started by hand claims an account's jobs only when its shell resolves t
 account (a scrubbed shell without the configuration variable resolves to none); a worker the
 hook starts inherits the session's environment (`_account_problem`).
 
-Everything that is logged is a reason code, a job id or a count; no exception text is logged.
+Everything that is logged is a reason code, a job id or a count; no exception text is logged. A
+failed model run adds the model executable's own codes for it (`_cli_codes`): its failure
+subtype, exit code and API error status.
 """
 
 import hashlib
+import json
+from collections import Counter
 import math
 import os
 import sqlite3
@@ -71,10 +76,10 @@ import time
 from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Mapping, Optional
+from typing import Callable, Dict, Mapping, Optional
 
-from . import accounts, db, deliver, jobs, lifetime, pipeline, upkeep
-from .config import CHOICES, Config, load_config
+from . import accounts, db, deliver, jobs, lifetime, pipeline, polish, upkeep
+from .config import CHOICES, Config, ConfigUnreadable, load_config
 from .identity import Repo
 from .locks import Lock
 from .log import log
@@ -170,9 +175,11 @@ def _give_back_place(conn: sqlite3.Connection, job_id: str,
             conn.execute("DELETE FROM runs WHERE job_id = ?", (job_id,))
         else:
             conn.execute("UPDATE runs SET account = ?, repo_id = ?, started = ?, finished = ?, "
-                         "outcome = ?, reason = ? WHERE job_id = ?",
+                         "outcome = ?, reason = ?, code = ?, exit_code = ?, api_status = ?, "
+                         "summary = ? WHERE job_id = ?",
                          (before["account"], before["repo_id"], before["started"],
-                          before["finished"], before["outcome"], before["reason"], job_id))
+                          before["finished"], before["outcome"], before["reason"], before["code"],
+                          before["exit_code"], before["api_status"], before["summary"], job_id))
 
 
 def start_run(conn: sqlite3.Connection, job: jobs.Job, account: str, budget: int,
@@ -189,7 +196,7 @@ def start_run(conn: sqlite3.Connection, job: jobs.Job, account: str, budget: int
             used -= 1
         if used >= budget:
             return False
-        db.run_started(conn, job.id, account, job.repo_id, now)
+        db.run_started(conn, job.id, account, job.repo_id, now, json.dumps({"kind": job.kind}))
     return True
 
 
@@ -223,7 +230,7 @@ def _close_applied_run(conn: sqlite3.Connection, job: jobs.Job, now: float,
         if _run_outcome(conn, job.id) not in FINAL_OUTCOMES:
             reason = partial if db.job_applied_in_part(conn, job.id) else None
             db.run_closed(conn, job.id, job.account, job.repo_id, job.created, "done", reason,
-                          now)
+                          now, json.dumps({"kind": job.kind}))
         db.forget_job_applied(conn, job.id)
     return True
 
@@ -240,12 +247,13 @@ def _close_moot_run(conn: sqlite3.Connection, job: jobs.Job, outcome: str, now: 
 
 
 def _finish_run(conn: sqlite3.Connection, job_id: str, outcome: str, reason: Optional[str],
-                at: float) -> None:
+                at: float, failure: Optional[RunnerError] = None) -> None:
     """`db.run_finished`, keeping a final outcome already on record: a job recorded done, or
     decided dropped, is not relabeled by a later step of the same claim."""
     with db.transaction(conn):
         if _run_outcome(conn, job_id) not in FINAL_OUTCOMES:
-            db.run_finished(conn, job_id, outcome, reason, at)
+            db.run_finished(conn, job_id, outcome, reason, at, failure.code if failure else None,
+                            failure.exit if failure else None, failure.status if failure else None)
 
 
 def _retries(job: jobs.Job) -> int:
@@ -327,13 +335,13 @@ def _record_drop(conn: sqlite3.Connection, job: jobs.Job, reason: str, now: floa
     count. Doing it again changes nothing, so a drop interrupted after this is finished by the
     next worker's recovery (`jobs.reclaim_stale`)."""
     with db.transaction(conn):
-        if _run_outcome(conn, job.id) == "done":
+        if _run_outcome(conn, job.id) in FINAL_OUTCOMES:
             return
         applied = _close_applied_run(conn, job, now, PARTIAL_REASON)
         _commit_dropped(conn, job)
         if not applied:
             db.run_closed(conn, job.id, job.account, job.repo_id, job.created, "dropped",
-                          reason, now)
+                          reason, now, json.dumps({"kind": job.kind}))
 
 
 def _waits_for_checkout(job: jobs.Job, exc: Exception, now: float) -> bool:
@@ -350,7 +358,7 @@ def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: floa
     """Apply the retry policy to a failed claim.
 
     Returns "requeued-usage", "requeued-transient", "requeued-unfinished", "requeued-checkout"
-    (a missing checkout, `_waits_for_checkout`), "requeued-lock", "retry", "dropped", or "lost"
+    (a missing checkout, `_waits_for_checkout`), "requeued-config", "requeued-lock", "retry", "dropped", or "lost"
     when another worker now owns the job. With conn, a job to drop has its decision recorded
     (`_record_drop`) before its file is removed, and a usage limit sets the account's
     cooldown."""
@@ -367,10 +375,15 @@ def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: floa
     # The transcript cannot be measured until its last record ends: never a reason to drop.
     unfinished = isinstance(exc, UnfinishedRecord)
     checkout = _waits_for_checkout(job, exc, now)
-    free = usage or transient or unfinished or checkout  # no attempt is counted
+    config_unreadable = isinstance(exc, ConfigUnreadable)
+    free = usage or transient or unfinished or checkout or config_unreadable
     if not free and job.attempts >= MAX_RETRIES:
         if conn is not None:
-            _record_drop(conn, job, type(exc).__name__, now)
+            with db.transaction(conn):
+                _record_drop(conn, job, type(exc).__name__, now)
+                if isinstance(exc, RunnerError) and _run_outcome(conn, job.id) == "dropped":
+                    conn.execute("UPDATE runs SET code=?, exit_code=?, api_status=? WHERE job_id=?",
+                                 (exc.code, exc.exit, exc.status, job.id))
         if jobs.drop(paths, c, "retries-exhausted"):
             return "dropped"
         log(paths, "job-lost", job=job.id, step="drop")
@@ -378,6 +391,11 @@ def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: floa
     retries = _retries(job)
     not_before = now + _delay(exc, retries)
     payload = dict(job.payload, retries=retries + 1)
+    payload.pop("wait", None)
+    if checkout or unfinished:
+        payload["wait"] = "checkout" if checkout else "unfinished"
+    elif config_unreadable:
+        payload["wait"] = "config"
     if isinstance(exc, TransientError):
         payload["transient"] = transients + 1
     c.job = replace(job, payload=payload)
@@ -385,6 +403,7 @@ def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: floa
         outcome = ("requeued-usage" if usage
                    else "requeued-transient" if transient
                    else "requeued-unfinished" if unfinished
+                   else "requeued-config" if config_unreadable
                    else "requeued-checkout" if checkout else "retry")
         log(paths, "job-requeued", job=job.id, outcome=outcome, reason=type(exc).__name__)
         if usage and conn is not None:
@@ -450,11 +469,25 @@ def _delivery(deps: pipeline.Deps, job: jobs.Job, account: str) -> Callable[[Rep
     return materialize
 
 
+def _cli_codes(exc: Exception) -> Dict[str, object]:
+    """The model executable's own codes for a failed run (`RunnerError.code`, `exit` and
+    `status`), the ones it has: fixed codes and numbers, never text, so they may be logged."""
+    if not isinstance(exc, RunnerError):
+        return {}
+    found = {"code": exc.code, "exit": exc.exit, "status": exc.status}  # type: Dict[str, object]
+    return {key: value for key, value in found.items() if value is not None}
+
+
 def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, cfg: Config,
              account: str, c: jobs.Claimed, clock: Callable[[], float]) -> str:
     """Run one claimed job; returns the outcome. A job the hourly budget has no place for
     (`start_run`) is put back unchanged and the outcome is "budget"."""
     job = c.job
+    final = _run_outcome(conn, job.id)
+    if final in FINAL_OUTCOMES:
+        outcome = "already-finished" if jobs.finish(paths, c) else "lost"
+        log(paths, "job-finished", job=job.id, outcome=outcome, reason=final)
+        return outcome
     if _already_done(conn, job):
         _close_moot_run(conn, job, "already-done", clock())
         if jobs.finish(paths, c):
@@ -464,16 +497,13 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
             log(paths, "job-lost", job=job.id, step="finish")
         log(paths, "job-finished", job=job.id, outcome=outcome)
         return outcome
-    if job.kind not in ("segment", "merge"):
+    if job.kind not in ("segment", "merge", polish.KIND):
         if jobs.drop(paths, c, "unsupported-kind"):
             return "dropped"
         log(paths, "job-lost", job=job.id, step="drop")
         return "lost"
-    if job.kind == "merge" and (_close_applied_run(conn, job, clock())
-                                or _run_outcome(conn, job.id) == "done"):
-        # An earlier attempt applied the merge and stopped, or failed, before its done write,
-        # or recorded it done and stopped before its queue file went: asked again, the model
-        # would judge what is left of the group.
+    if job.kind in ("merge", polish.KIND) and _close_applied_run(conn, job, clock()):
+        # An earlier attempt applied its work and stopped before closing the run.
         if jobs.finish(paths, c):
             outcome = "done"
         else:
@@ -487,6 +517,14 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
             _close_moot_run(conn, job, "nothing-to-merge", clock())  # an earlier attempt's run
             outcome = "nothing-to-merge" if jobs.finish(paths, c) else "lost"
             log(paths, "job-finished", job=job.id, outcome=outcome, reason=why)
+            return outcome
+    polish_targets = []
+    if job.kind == polish.KIND:
+        polish_targets = polish.targets(job, conn)
+        if not polish_targets:
+            _close_moot_run(conn, job, "already-done", clock())
+            outcome = "already-done" if jobs.finish(paths, c) else "lost"
+            log(paths, "job-finished", job=job.id, outcome=outcome)
             return outcome
     if isinstance(deps.runner, _GuardedRunner):
         deps = replace(deps, runner=deps.runner.bound_to(c))
@@ -505,16 +543,27 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
             log(paths, "job-lost", job=job.id, step="requeue")
         return "budget"
     reason = None  # type: Optional[str]
+    codes = {}  # type: Dict[str, object]
+    failure = None
+    summary = None
     given_back = False
     try:
         if job.kind == "merge":
             upkeep.process_merge(job, deps)
+        elif job.kind == polish.KIND:
+            changed = polish.process(job, deps, polish_targets)
+            summary = json.dumps({"kind": job.kind, "applied": changed, "nothing": 0, "skipped": {}})
         else:
-            pipeline.process_job(job, replace(deps, materialize=_delivery(deps, job, account)))
+            results = pipeline.process_job(job, replace(deps, materialize=_delivery(deps, job, account)))
+            summary = json.dumps({
+                "kind": job.kind,
+                "applied": sum(r.status == "applied" for r in results),
+                "nothing": sum(r.status == "nothing" for r in results),
+                "skipped": dict(Counter(r.reason or "other" for r in results if r.status == "skipped"))})
         # Recorded, and the job's applied mark forgotten, before the queue file goes: a worker
         # that stops in between leaves the file for recovery, which finds the run done.
         with db.transaction(conn):
-            db.run_finished(conn, job.id, "done", None, clock())
+            db.run_finished(conn, job.id, "done", None, clock(), None, None, None, summary)
             db.forget_job_applied(conn, job.id)
         if jobs.finish(paths, c):
             outcome = "done"
@@ -523,15 +572,18 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
             log(paths, "job-lost", job=job.id, step="finish")
     except Exception as exc:
         reason = type(exc).__name__
+        codes = _cli_codes(exc)
+        failure = exc if isinstance(exc, RunnerError) else None
         failed = clock()  # one time for both, so the give-back and the requeue agree
-        if isinstance(exc, UnfinishedRecord) or _waits_for_checkout(job, exc, failed):
+        if (isinstance(exc, UnfinishedRecord) or _waits_for_checkout(job, exc, failed)
+                or (isinstance(exc, ConfigUnreadable) and not exc.called_model)):
             # Given back before the requeue: a worker that stops in between holds no place.
             _give_back_place(conn, job.id, before)
             given_back = True
         outcome = handle_failure(paths, c, exc, failed, conn)
     if outcome != "done" and not given_back:  # a run given back stays as it was, lost or not
-        _finish_run(conn, job.id, outcome, reason, clock())
-    log(paths, "job-finished", job=job.id, outcome=outcome, reason=reason)
+        _finish_run(conn, job.id, outcome, reason, clock(), failure)
+    log(paths, "job-finished", job=job.id, outcome=outcome, reason=reason, **codes)
     return outcome
 
 
@@ -675,7 +727,8 @@ def _run_worker(paths: StorePaths, env: Mapping[str, str], account: str,
                         2.0 * config.model_timeout_s)
         jobs.reclaim_stale(paths, clock(), reclaim_s, MAX_RETRIES,
                            on_drop=lambda job: _record_drop(conn, job, "retries-exhausted",
-                                                            clock()))
+                                                            clock()),
+                           is_final=lambda job: _run_outcome(conn, job.id) in FINAL_OUTCOMES)
         reason = _loop(paths, conn, deps, config, account, slot, clock, counts)
     except Exception as exc:
         log(paths, "worker-error", reason=type(exc).__name__)
@@ -687,6 +740,6 @@ def _run_worker(paths: StorePaths, env: Mapping[str, str], account: str,
         log(paths, "worker-finished", reason=reason, jobs=sum(counts.values()),
             done=counts["done"], retried=(counts["retry"] + counts["requeued-usage"]
                      + counts["requeued-transient"] + counts["requeued-unfinished"]
-                     + counts["requeued-checkout"]),
+                     + counts["requeued-checkout"] + counts["requeued-config"]),
             dropped=counts["dropped"])
     return 0

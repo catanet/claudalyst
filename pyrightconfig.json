@@ -2,5 +2,6 @@
   "typeCheckingMode": "standard",
   "pythonVersion": "3.9",
   "include": ["claudalyst", "tests", "hooks"],
-  "exclude": ["research", ".superpowers", ".remember", "**/__pycache__"]
+  "extraPaths": ["claudalyst/vendor"],
+  "exclude": ["claudalyst/vendor", "research", ".superpowers", ".remember", "**/__pycache__"]
 }

@@ -80,6 +80,7 @@ class Item:
     stale_flag: bool = False
     revision: int = 0
     forked_from: Optional[str] = None  # the shared item a repository-local copy was made from
+    title: str = ""
     user_pending: bool = False  # a `user` rule held in its origin repository until it is earned
 
 
@@ -154,7 +155,7 @@ def _row_to_item(conn: sqlite3.Connection, row: sqlite3.Row) -> Item:
         id=row["id"], kind=row["kind"], status=row["status"],
         user_scope=bool(row["user_scope"]), repos=repos,
         requirements=list(json.loads(row["requirements"])),
-        origin_repo=row["origin_repo"], text=row["text"], why=row["why"],
+        origin_repo=row["origin_repo"], title=row["title"], text=row["text"], why=row["why"],
         tied_to=row["tied_to"], name=row["name"], description=row["description"],
         body=row["body"], files=dict(json.loads(row["files"])),
         created_by_claudalyst=bool(row["created_by_claudalyst"]),
@@ -176,7 +177,7 @@ def _content(item: Item) -> dict:
     return {
         "status": item.status, "user_scope": item.user_scope, "repos": sorted(item.repos),
         "requirements": list(item.requirements), "origin_repo": item.origin_repo,
-        "text": item.text, "why": item.why, "tied_to": item.tied_to, "name": item.name,
+        "title": item.title, "text": item.text, "why": item.why, "tied_to": item.tied_to, "name": item.name,
         "description": item.description, "body": item.body, "files": dict(item.files),
         "version": item.version,
     }
@@ -189,7 +190,7 @@ def _set_repos(conn: sqlite3.Connection, item_id: str, repos: List[str]) -> None
                      (item_id, repo_id))
 
 
-_CONTENT_FIELDS = ("text", "why", "name", "description", "body", "files", "requirements")
+_CONTENT_FIELDS = ("title", "text", "why", "name", "description", "body", "files", "requirements")
 _ROW_FIELDS = _CONTENT_FIELDS + (
     "status", "user_scope", "origin_repo", "tied_to", "created_by_claudalyst",
     "replaced_by", "stale_flag", "forked_from", "user_pending")
@@ -257,9 +258,9 @@ def put(conn: sqlite3.Connection, item: Item) -> None:
                 "origin_repo, text, why, tied_to, name, description, body, files, "
                 "created_by_claudalyst, version, created, updated, last_evidence, "
                 "evidence_count, confirmations, contradictions, usage_count, "
-                "last_loaded, replaced_by, not_shown, stale_flag, forked_from, user_pending) "
+                "last_loaded, replaced_by, not_shown, stale_flag, forked_from, user_pending, title) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-                "?, ?, ?, ?, ?, ?)",
+                "?, ?, ?, ?, ?, ?, ?)",
                 (item.id, item.kind, item.status, int(item.user_scope),
                  json.dumps(list(item.requirements)), item.origin_repo, item.text,
                  item.why, item.tied_to, item.name, item.description, item.body,
@@ -268,7 +269,7 @@ def put(conn: sqlite3.Connection, item: Item) -> None:
                  item.last_evidence, item.evidence_count, item.confirmations,
                  item.contradictions, item.usage_count, item.last_loaded,
                  item.replaced_by, int(item.not_shown), int(item.stale_flag),
-                 item.forked_from, int(item.user_pending)))
+                 item.forked_from, int(item.user_pending), item.title))
             conn.execute("UPDATE items SET revision = 1 WHERE id = ?", (item.id,))
             action = "created"
         else:
@@ -297,13 +298,13 @@ def put(conn: sqlite3.Connection, item: Item) -> None:
                 "origin_repo = ?, text = ?, why = ?, tied_to = ?, name = ?, "
                 "description = ?, body = ?, files = ?, created_by_claudalyst = ?, "
                 "version = ?, replaced_by = ?, stale_flag = ?, "
-                "forked_from = ?, user_pending = ? WHERE id = ?",
+                "forked_from = ?, user_pending = ?, title = ? WHERE id = ?",
                 (item.status, int(item.user_scope),
                  json.dumps(list(item.requirements)), item.origin_repo, item.text,
                  item.why, item.tied_to, item.name, item.description, item.body,
                  json.dumps(dict(item.files)), int(item.created_by_claudalyst),
                  version, item.replaced_by,
-                 int(item.stale_flag), item.forked_from, int(item.user_pending), item.id))
+                 int(item.stale_flag), item.forked_from, int(item.user_pending), item.title, item.id))
             _bump_revision(conn, item.id, now)
             action = "updated"
             for repo_id in sorted(set(item.repos) - set(old.repos)):

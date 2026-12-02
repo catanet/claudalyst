@@ -55,7 +55,7 @@ class ApplyCase(unittest.TestCase):
         return item
 
     def create(self, **kw):
-        base = dict(candidate=0, text="Prefer small commits, because review is easier.",
+        base = dict(candidate=0, title="Check first", text="Prefer small commits, because review is easier.",
                     why="review", about="repo")  # type: Dict[str, Any]
         base.update(kw)
         return CreateRule(**base)
@@ -65,6 +65,10 @@ class ApplyCase(unittest.TestCase):
 
 
 class ApplyTest(ApplyCase):
+    def test_the_stored_rule_keeps_its_title(self):
+        [a] = apply.apply_operations(self.ctx, [self.create(title="Check first")], [])
+        self.assertEqual(got(self.conn, a.item_id).title, "Check first")
+
     def test_create_repo_rule(self):
         [a] = apply.apply_operations(self.ctx, [self.create()], [])
         self.assertEqual(a.action, "created")

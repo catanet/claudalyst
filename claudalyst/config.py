@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .log import log
 from .paths import store_paths
-from .schemas import MAX_CANDIDATES
+from .schemas import MAX_CANDIDATES, _no_duplicates, _reject_constant
 
 PREFIX_MAX = 16
 _PREFIX = re.compile(r"[a-z0-9]+(-[a-z0-9]+)*-\Z")
@@ -77,7 +77,7 @@ RANGES = {
 LIMIT_RANGE = (1, 10_000_000)
 
 # The settings the person chooses, each with its allowed values (the default first) and what
-# each value does. `config set` takes only these keys.
+# each value does. Other settings accept typed values through `settings.SETTABLE`.
 CHOICES = {
     "shared_edits": ("local", "global"),
     "edits_confirm": ("yes", "no", "propose"),
@@ -157,30 +157,49 @@ def load_config(path: Path) -> Config:
     return Config() if cfg is None else cfg
 
 
-def read_config(path: Path) -> Optional[Config]:
-    """The configuration at `path`, as `load_config` gives it, but None when the file is there
-    and reading it fails (an `OSError` other than its absence): what it holds is then unknown,
-    not the defaults. A file that does not exist, or whose text is not a JSON object, gives
-    the defaults, as every later read of it would."""
+def read_config(path: Path, *, strict: bool = False) -> Optional[Config]:
+    """Read settings, returning defaults for a missing file and None for an I/O failure.
+
+    A strict read requires an unambiguous JSON object with valid exclusion settings.
+    Other readers use defaults when the file cannot be decoded as a JSON object.
+    """
     try:
         with open(str(path), encoding="utf-8") as handle:
-            raw = json.load(handle)
+            raw = (json.load(handle, parse_constant=_reject_constant, object_pairs_hook=_no_duplicates)
+                   if strict else json.load(handle))
     except FileNotFoundError:
-        return Config()
+        return None if strict and path.is_symlink() else Config()
     except OSError:
         return None
     except (ValueError, RecursionError):  # RecursionError: nested past the parser
-        return Config()
+        return None if strict else Config()
     if not isinstance(raw, dict):
-        return Config()
+        return None if strict else Config()
     invalid = []  # type: List[str]
     overrides = _overrides(Config, raw, invalid)
+    if strict and "exclude_globs" in raw and "exclude_globs" not in overrides:
+        return None
     for key in invalid:
         log(store_paths(Path(path).parent), "config-invalid", key=key)
     if "prefix" in raw and not valid_prefix(raw["prefix"]):
         overrides.pop("prefix", None)
         log(store_paths(Path(path).parent), "config-invalid", key="prefix")
     return Config(**overrides)
+
+
+class ConfigUnreadable(Exception):
+    """Wait for the exclusion settings before sending or applying model work."""
+
+    def __init__(self, *, called_model: bool) -> None:
+        super().__init__("config-unreadable")
+        self.called_model = called_model
+
+
+def _required_config(path: Path, *, called_model: bool) -> Config:
+    cfg = read_config(path, strict=True)
+    if cfg is None:
+        raise ConfigUnreadable(called_model=called_model)
+    return cfg
 
 
 def disabled(env: Mapping[str, str]) -> bool:

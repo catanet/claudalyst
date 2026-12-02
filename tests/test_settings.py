@@ -10,7 +10,7 @@ from unittest import mock
 from claudalyst import cli, db, settings
 from claudalyst.config import CHOICES, INITIALIZED, load_config
 from claudalyst.locks import Lock
-from tests.helpers import temp_env
+from tests.helpers import fake_repo, temp_env
 
 
 class _Terminal(io.StringIO):
@@ -54,6 +54,15 @@ class SettingsCase(unittest.TestCase):
 
 
 class ConfigShowTest(SettingsCase):
+    def test_help_lists_settable_keys_without_disclosing_saved_values(self):
+        private_model = "my-private-model-name"
+        self.config.write_text(json.dumps({"screen_model": private_model}), encoding="utf-8")
+        rc, out = self.run_cli("config", "--help")
+        self.assertEqual(rc, 0)
+        keys = {line.split()[0] for line in out.splitlines() if line.strip()}
+        self.assertFalse(settings.SETTABLE.keys() - keys)
+        self.assertNotIn(private_model, out)
+
     def test_lists_each_setting_with_its_value_and_choices(self):
         rc, out = self.run_cli("config")
         self.assertEqual(rc, 0)
@@ -77,6 +86,13 @@ class ConfigShowTest(SettingsCase):
 
 
 class ConfigSetTest(SettingsCase):
+    def test_integer_settings_follow_the_loader_ranges(self):
+        from claudalyst.config import RANGES
+        for key, (low, high) in RANGES.items():
+            for value in (low, high):
+                self.assertIsNone(settings.check(key, str(value)))
+            self.assertEqual(settings.check(key, str(high + 1)), "bad-value")
+
     def test_writes_the_key_and_keeps_every_other_one(self):
         self.config.write_text(json.dumps({"max_workers": 1, "future_key": [1, {"a": 2}]}),
                                encoding="utf-8")
@@ -144,11 +160,11 @@ class ConfigSetTest(SettingsCase):
                              (0, "set git_exclude off\n"))
             self.assertEqual(self.run_cli("init", stdin=_Terminal("global\n"))[0], 0)
         self.assertEqual(self.effective("git_exclude"), "off")
-        self.assertEqual(self.effective("shared_edits"), "global")
+        self.assertEqual(self.effective("shared_edits"), CHOICES["shared_edits"][0])
         self.assertTrue(self.initialized())
 
     def test_refuses_an_unknown_key_or_a_bad_value_and_changes_nothing(self):
-        cases = [("nonsense", "x", "unknown-key"), ("max_workers", "1", "unknown-key"),
+        cases = [("nonsense", "x", "unknown-key"), ("max_workers", "0", "bad-value"),
                  ("shared_edits", "maybe", "bad-value"), ("shared_edits", "Local", "bad-value"),
                  ("git_exclude", "", "bad-value")]
         for key, value, code in cases:
@@ -218,32 +234,28 @@ class InitTest(SettingsCase):
         self.assertEqual(self.stored(), {})
         self.assertTrue(self.initialized())
 
-    def test_on_a_terminal_each_answer_is_applied(self):
-        answers = "global\n\nimmediate\noff\n"  # an empty answer keeps the current value
-        rc, _out = self.run_cli("init", stdin=_Terminal(answers))
-        self.assertEqual(rc, 0)
-        self.assertEqual(self.stored(), {"shared_edits": "global", "personal_rules": "immediate",
-                                         "git_exclude": "off"})
-        self.assertTrue(self.initialized())
-
-    def test_an_invalid_answer_is_asked_again(self):
-        self.run_cli("init", stdin=_Terminal("bogus\nglobal\n\n\n\n"))
-        self.assertEqual(self.effective("shared_edits"), "global")
-
-    def test_an_answer_that_stays_invalid_keeps_the_current_value(self):
-        self.run_cli("init", stdin=_Terminal("x\nx\nx\nx\n\n\n\n"))
+    def test_a_piped_output_does_not_consume_terminal_input(self):
+        stdin = _Terminal("global\n")
+        self.assertEqual(self.run_cli("init", stdin=stdin)[0], 0)
+        self.assertEqual(stdin.tell(), 0)
         self.assertEqual(self.stored(), {})
 
-    def test_input_that_ends_early_keeps_the_rest(self):
-        rc, _out = self.run_cli("init", stdin=_Terminal("global\n"))
-        self.assertEqual(rc, 0)
-        self.assertEqual(self.stored(), {"shared_edits": "global"})
-        self.assertTrue(self.initialized())
+    def test_interactive_setup_applies_all_answers_together(self):
+        from claudalyst.app.ui import ScriptedUi, Ui
+        answers = ["global", "propose", "immediate", "off", "8", False]
+        project = fake_repo(self.env.home / "project")
+        with mock.patch.object(cli, "_cwd", return_value=str(project)), \
+                mock.patch.object(Ui, "for_streams", return_value=ScriptedUi(answers)):
+            self.assertEqual(self.run_cli("init")[0], 0)
+        self.assertEqual(self.effective("hourly_job_budget"), 8)
+        self.assertEqual(self.effective("shared_edits"), "global")
 
-    def test_keeps_other_keys_of_an_existing_file(self):
+    def test_canceling_setup_before_the_last_choice_keeps_existing_settings(self):
+        from claudalyst.app.ui import ScriptedUi, Ui
         self.config.write_text(json.dumps({"max_workers": 1}), encoding="utf-8")
-        self.run_cli("init", stdin=_Terminal("global\n\n\n\n"))
-        self.assertEqual(self.stored(), {"max_workers": 1, "shared_edits": "global"})
+        with mock.patch.object(Ui, "for_streams", return_value=ScriptedUi(["global"])):
+            self.assertEqual(self.run_cli("init")[0], 0)
+        self.assertEqual(self.stored(), {"max_workers": 1})
 
     def test_takes_no_arguments(self):
         self.assertEqual(self.run_cli("init", "now")[0], 2)

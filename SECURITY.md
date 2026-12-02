@@ -55,3 +55,5 @@ Only the latest release receives security fixes.
 ## Hardening already in place
 
 The README's [safety guarantees](README.md#safety-guarantees) list them, and the [coding guidelines](CODING_GUIDELINES.md#1-know-which-inputs-you-cannot-trust) describe how each one is kept. A report that shows one of them failing is in scope.
+
+The interactive terminal app loads pinned UI libraries from `claudalyst/vendor/`. The refresh script verifies the SHA-256 digest of each wheel before installing it. Hook and worker processes use only the standard library. Browse shows verified evidence quotes to the person at the terminal. The plain item view and its JSON output expose evidence counts and dates.

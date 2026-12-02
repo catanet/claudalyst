@@ -7,11 +7,11 @@ description: Use when the person wants to review, confirm, remove, restore or co
 
 ## When to use
 
-The person asks what was learned, wants to change it, save work as a skill, or check status or settings.
+Review or change learnings, capture a skill, or manage settings and status.
 
 ## Steps
 
-Run every command as `sh "<base directory>/../../hooks/launch.sh" <command>`. `<base directory>` is shown as "Base directory for this skill" when the skill loads. If it is missing, stop and tell the person. Default: `review`.
+Run every command as `sh "<base directory>/../../hooks/launch.sh" <command>`. `<base directory>` is shown as "Base directory for this skill" when the skill loads. If it is missing, stop and tell the person. Default: `review`. Browse interactively with `claudalyst` in a terminal.
 
 - `review [--page N]`: prints changes since the last review, then proposed edits (`--page 2`: older ones). Show it as printed; offer to confirm, remove or correct.
 - `confirm --all --receipt R` or `confirm ID...`: confirms items; `R` is the agreed review's receipt.

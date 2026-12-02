@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, cast
 from unittest import mock
 
-from claudalyst import cli, db, deliver, items, jobs, lifetime, transcript, worker
+from claudalyst import cli, db, deliver, items, jobs, lifetime, pipeline, transcript, worker
 from claudalyst.condense import condense
 from claudalyst.config import Config, Limits
 from claudalyst.identity import resolve_repo
@@ -102,6 +102,30 @@ class WorkerCase(unittest.TestCase):
 
 
 class RetryPolicyTests(WorkerCase):
+    def test_unreadable_segment_exclusions_defer_before_the_model_call(self):
+        job_id = self.enqueue(attempts=worker.MAX_RETRIES)
+        env, log = self.stub("success", [SCREEN_EMPTY])
+        self.paths.config.write_bytes(b'{"exclude_globs":')
+        self.work(env, cfg=Config())
+        self.assertFalse(self.stub_calls(log))
+        [job] = self.pending()
+        self.assertEqual((job["id"], job["attempts"]), (job_id, worker.MAX_RETRIES))
+        self.assertIsNone(self.run_row(job_id))
+
+        self.paths.config.unlink()  # a missing settings file uses the defaults
+        self.work(env, clock=self.later(2 * worker.HOUR_S))
+        self.assertTrue(self.stub_calls(log))
+        self.assertEqual(self.run_row(job_id)["outcome"], "done")
+
+    def test_fill_run_keeps_its_kind_while_running_and_after_failure(self):
+        self.enqueue(kind="polish")
+        job = self.claim().job
+        self.assertTrue(worker.start_run(self.conn, job, job.account, 1, time.time()))
+        running = self.run_row(job.id)
+        worker._finish_run(self.conn, job.id, "retry", "RunnerError", time.time())
+        for row in (running, self.run_row(job.id)):
+            self.assertEqual(json.loads(row["summary"] or "{}").get("kind"), job.kind)
+
     def test_success_finishes_job(self):
         self.enqueue()
         env, log = self.stub("success", [SCREEN_EMPTY])
@@ -111,6 +135,14 @@ class RetryPolicyTests(WorkerCase):
         self.assertTrue(self.stub_calls(log))
         self.assertEqual(self.run_row("job-1")["outcome"], "done")
         self.assertEqual(db.ledger_get(self.conn, self.builder.session_id).offset, self.size)
+
+    def test_a_finished_job_records_its_segment_summary(self):
+        self.enqueue()
+        results = [pipeline.SegmentResult("applied"), pipeline.SegmentResult("skipped", "empty")]
+        with mock.patch.object(pipeline, "process_job", return_value=results):
+            self.work(runner=ScriptedRunner([]))
+        self.assertEqual(json.loads(self.run_row("job-1")["summary"]),
+                         {"kind": "segment", "applied": 1, "nothing": 0, "skipped": {"empty": 1}})
 
     def test_usage_limit_requeues_same_account_with_backoff(self):
         self.enqueue()
@@ -135,6 +167,7 @@ class RetryPolicyTests(WorkerCase):
             (job,) = self.pending()
             self.assertEqual((outcome, job["attempts"]), ("requeued-unfinished", 0))
             self.assertGreater(job["not_before"], now)  # never claimed again at once
+            self.assertEqual(job["payload"]["wait"], "unfinished")
             waits.append(job["not_before"] - now)
             now = job["not_before"]
         self.assertEqual(waits, sorted(waits))  # each wait at least as long as the last
@@ -250,6 +283,19 @@ class RetryPolicyTests(WorkerCase):
         self.assertEqual(self.run_row("job-a")["outcome"], "retry")
         self.assertEqual(self.run_row("job-b")["outcome"], "done")
         self.assertNotIn(marker, (self.paths.logs / "claudalyst.log").read_text(encoding="utf-8"))
+
+    def test_a_failed_model_run_logs_the_cli_codes_and_no_text(self):
+        self.enqueue("job-a", created=1.0)
+        failure = RunnerError("model run failed (exit 1) zq7-secret-marker")
+        failure.code, failure.exit, failure.status = "error_max_turns", 1, 400
+        self.assertEqual(self.work(runner=ScriptedRunner([failure])), 0)
+        row = self.run_row("job-a")
+        self.assertEqual((row["code"], row["exit_code"], row["api_status"]), ("error_max_turns", 1, 400))
+        [finished] = self.events("job-finished")
+        self.assertEqual((finished["code"], finished["exit"], finished["status"]),
+                         ("error_max_turns", 1, 400))
+        self.assertNotIn("zq7-secret-marker",
+                         (self.paths.logs / "claudalyst.log").read_text(encoding="utf-8"))
 
     def test_lost_claim_is_logged_and_the_loop_continues(self):
         self.enqueue("job-a", created=1.0, repo_id="some-other-repo")
@@ -418,8 +464,10 @@ class BudgetAndQueueTests(WorkerCase):
         other.write_bytes(self.transcript.read_bytes())
         self.enqueue("job-a", created=1.0)
         self.enqueue("job-b", created=2.0, session_id="other-session", transcript_path=str(other))
-        self.work(runner=ScriptedRunner([TransientError("down")]), cfg=cfg)  # job-a's place
-        fields = ("started", "finished", "outcome", "reason")
+        failure = TransientError("down")
+        failure.code, failure.exit, failure.status = "other", 1, 503
+        self.work(runner=ScriptedRunner([failure]), cfg=cfg)
+        fields = ("started", "finished", "outcome", "reason", "code", "exit_code", "api_status", "summary")
         taken = [self.run_row("job-a")[f] for f in fields]
         waited = {j["id"]: j["not_before"] for j in self.pending()}["job-a"]
         retry = self.later(worker.BACKOFF_S[0])
@@ -444,6 +492,7 @@ class BudgetAndQueueTests(WorkerCase):
 
     def assert_waited_free(self) -> None:
         self.assertEqual([(j["id"], j["attempts"]) for j in self.pending()], [("job-a", 0)])
+        self.assertEqual(self.pending()[0]["payload"]["wait"], "checkout")
         self.assertIsNone(self.run_row("job-a"))  # its place was given back
         self.assertEqual(self.run_row("job-b")["outcome"], "done")  # and the loop went on
 
@@ -469,7 +518,7 @@ class BudgetAndQueueTests(WorkerCase):
     def test_a_retry_given_back_its_place_keeps_the_earlier_run_when_its_requeue_fails(self):
         self.enqueue("job-a", created=1.0)
         self.work(runner=ScriptedRunner([TransientError("down")]))  # the earlier try's run
-        fields = ("started", "finished", "outcome", "reason")
+        fields = ("started", "finished", "outcome", "reason", "code", "exit_code", "api_status", "summary")
         taken = [self.run_row("job-a")[f] for f in fields]
         retry = self.later(worker.BACKOFF_S[0])
         self.append_unfinished(self.transcript, at=retry())  # still being written at the retry
@@ -639,13 +688,15 @@ class BudgetAndQueueTests(WorkerCase):
         self.assertEqual(self.run_row("job-1")["outcome"], "dropped")
 
     def test_a_job_dropped_before_its_run_started_still_records_a_dropped_run(self):
-        self.enqueue(attempts=worker.MAX_RETRIES, created=time.time() - 2 * 3600)
+        self.enqueue(kind="polish", session_id=None, attempts=worker.MAX_RETRIES,
+                     created=time.time() - 2 * 3600)
         c = self.claim(now=time.time())  # its worker stops before `start_run`
         old = time.time() - 3 * 3600
         os.utime(str(c.path), (old, old))
         self.work(runner=ScriptedRunner([]))
         row = self.run_row("job-1")
         self.assertEqual((row["outcome"], row["reason"]), ("dropped", "retries-exhausted"))
+        self.assertEqual(json.loads(row["summary"] or "{}").get("kind"), c.job.kind)
         self.assertEqual(db.runs_since(self.conn, ACCOUNT, time.time() - 3600), 0)
 
     def test_a_drop_interrupted_before_its_ledger_commit_is_finished_at_the_next_start(self):
@@ -955,6 +1006,37 @@ class BudgetAndQueueTests(WorkerCase):
         stored = items.get(self.conn, rest.id)
         assert stored is not None
         self.assertIn(stored.status, items.LIVE)
+
+    def test_recovered_retry_leftover_cannot_rerun_a_dropped_merge(self):
+        job_id = "interrupted"
+        self.merge_job(job_id, attempts=worker.MAX_RETRIES)
+        remove = jobs._remove
+        with mock.patch.object(jobs, "_remove", lambda path: False if path.suffix == ".moving" else remove(path)):
+            self.assertTrue(jobs.retry_now(self.paths, job_id, time.time()))
+        claimed = self.claim()
+        worker.handle_failure(self.paths, claimed, RunnerError("model failed"), time.time(), self.conn)
+        dropped = self.run_row(job_id)
+        self.assertEqual(dropped["outcome"], "dropped")
+        (leftover,) = self.paths.jobs_pending.glob("*.moving")
+        os.utime(leftover, (1, 1))
+        jobs.reclaim_stale(self.paths, time.time(), 1)
+
+        runner = ScriptedRunner([])
+        self.work(runner=runner)
+        self.assertFalse(runner.calls)
+        self.assertEqual(tuple(self.run_row(job_id)), tuple(dropped))
+        self.assertFalse(jobs.queued_jobs(self.paths, ACCOUNT))
+
+    def test_recovery_retires_another_accounts_final_claim_without_requeueing(self):
+        other = str(self.env.home / "other")
+        job_id = self.enqueue(account=other)
+        c = jobs.claim(self.paths, other, time.time())
+        assert c is not None
+        db.run_closed(self.conn, job_id, other, self.repo.id, c.job.created,
+                      "dropped", "last-attempt", time.time())
+        os.utime(c.path, (1, 1))
+        self.work(runner=ScriptedRunner([]))
+        self.assertFalse(jobs.queued_jobs(self.paths, other))
 
     def test_a_merge_applied_before_its_worker_stopped_is_closed_as_done(self):
         real = db.run_finished

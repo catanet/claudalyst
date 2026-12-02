@@ -912,6 +912,8 @@ class TestSmallThings(unittest.TestCase):
         paths = list((root / "claudalyst").rglob("*.py")) + list((root / "tests").rglob("*.py")) \
             + list((root / "claudalyst").rglob("*.md"))
         for path in paths:
+            if (root / "claudalyst" / "vendor") in path.parents:
+                continue
             text = path.read_bytes().decode("utf-8")  # a text read would turn "\r" into "\n"
             wide = set(text) - set(map(chr, range(128)))
             if extra & set(text) or any(unicodedata.category(c) in ("Cf", "Zl", "Zp") for c in wide):

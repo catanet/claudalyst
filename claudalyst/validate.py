@@ -17,6 +17,28 @@ from .operations import (Candidate, CreateRule, CreateSkill, Operation, PatchRul
 from .scrub import find_secret, has_home_path
 from .skillfile import UNCONFIRMED_LINE, safe_relative_path
 
+TITLE_MAX = 160
+TITLE_MAX_WORDS = 16
+RULE_MAX = 200
+WHY_MAX = 160
+
+
+def one_sentence(text: str) -> bool:
+    prose = re.sub(r"`[^`]*`", "", text)
+    for match in re.finditer(r"([.!?])\s+(?=[A-Z])", prose):
+        if match[1] == "." and re.search(r"(?:\b(?:e\.g|i\.e|etc|vs)|\b[A-Z])$", prose[:match.start()]):
+            continue
+        return False
+    return True
+
+
+def format_warnings(title: str, text: str, why: str) -> List[str]:
+    return [reason for invalid, reason in (
+        (title_too_long(title), "title-too-long"), (len(text) > RULE_MAX, "rule-too-long"),
+        (len(why) > WHY_MAX, "why-too-long"), (not one_sentence(text), "not-one-sentence"))
+            if invalid]
+
+
 RULE_MAX_WORDS = 25
 SKILL_MAX_WORDS = 500
 DESCRIPTION_MAX = 300
@@ -77,6 +99,7 @@ class Verdict:
     ok: bool
     reason: Optional[str] = None
     form: bool = False
+    warnings: List[str] = dataclasses.field(default_factory=list)
 
 
 def quote_found(quote: str, user_lines: Mapping[int, str], cited: Sequence[int]) -> bool:
@@ -162,6 +185,15 @@ def _words(text: str) -> int:
     return len(spaced.split())
 
 
+def title_too_long(title: str) -> bool:
+    return len(title) > TITLE_MAX or _words(title) > TITLE_MAX_WORDS
+
+
+def title_is_prefix(title: str, source: str) -> bool:
+    words = re.findall(r"\w+", title.casefold())
+    return bool(words) and words == re.findall(r"\w+", source.casefold())[:len(words)]
+
+
 def scan_problem(text: str, home: str) -> Optional[str]:
     """"secret" or "home-path" when the text holds one, as written or folded; else None."""
     for view in (text, _folded(text)):
@@ -179,7 +211,9 @@ def item_scan_problem(item: items.Item, home: str) -> Optional[str]:
     name, description and body, and every supporting file's name and content. This is the one
     scan of a resulting item for automatic writes, merges and saves from the command line.
     """
-    texts = [item.text, item.why, item.name, item.description, item.body]
+    if has_line_break(item.title):
+        return "bad-text"
+    texts = [item.title, item.text, item.why, item.name, item.description, item.body]
     for name, content in sorted(item.files.items()):
         texts += [name, content]
     for text in texts:
@@ -547,6 +581,10 @@ def check_operation(op: Operation, ctx: OpContext) -> Verdict:
         if problem is not None:
             return Verdict(False, problem)
     if isinstance(op, CreateSkill):
+        if has_line_break(op.title) or not op.title.strip() or title_too_long(op.title):
+            return Verdict(False, "bad-title", form=True)
+        if any(title_is_prefix(op.title, text) for text in (op.description, op.body)):
+            return Verdict(False, "copied-title", form=True)
         return _check_create_skill(op, ctx)
     if isinstance(op, PatchSkill):
         return _check_patch_skill(op, ctx)
@@ -555,7 +593,14 @@ def check_operation(op: Operation, ctx: OpContext) -> Verdict:
     if isinstance(op, Unshare):
         return _check_unshare(op, ctx)
     known = (set(ctx.tags) | {ctx.env_tag}) - {""}
+    if isinstance(op, (CreateRule, PatchRule)) and op.title is not None:
+        if not op.title.strip() or has_line_break(op.title):
+            return Verdict(False, "bad-title", form=True)
     if isinstance(op, CreateRule):
+        if not op.description.strip() or has_line_break(op.description) or len(op.description) > DESCRIPTION_MAX:
+            return Verdict(False, "bad-description", form=True)
+        if any(title_is_prefix(op.title, text) for text in (op.text, op.description)):
+            return Verdict(False, "copied-title", form=True)
         if any(tag not in known for tag in op.requirements):
             return Verdict(False, "unknown-tag")
         if not op.why.strip():
@@ -567,8 +612,12 @@ def check_operation(op: Operation, ctx: OpContext) -> Verdict:
         user_scope = op.about == "user" and op.tied_to is None
         if user_scope and items.stack_bound(op.requirements):
             return Verdict(False, "user-stack", form=True)  # a rule about a stack is `repo`
-        return _check_text(op.text, ctx, user_scope) or Verdict(True)
+        hard = _check_text(op.text, ctx, user_scope)
+        warnings = format_warnings(op.title, op.text, op.why)
+        return hard or (Verdict(False, warnings[0], form=True) if warnings else Verdict(True))
     if isinstance(op, PatchRule):
+        if op.title is not None and title_too_long(op.title):
+            return Verdict(False, "title-too-long", form=True)
         target = _live_rule(ctx, op.id)
         if target is None:
             return Verdict(False, "no-target")

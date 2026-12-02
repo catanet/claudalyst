@@ -419,10 +419,10 @@ _REPLACED_BY = "^(r-[0-9a-f]{12}|candidate:(0|[1-9][0-9]{0,5}))$"
 # Per operation: (required fields, optional fields), besides `op` and `candidate`. The write
 # schema and the parser are both built from this table.
 OPERATION_FIELDS = {
-    "create_rule": (("text", "why", "about"), ("tied_to", "requirements")),
-    "patch_rule": (("id", "old", "new", "effect"), ()),
+    "create_rule": (("title", "description", "text", "why", "about"), ("tied_to", "requirements")),
+    "patch_rule": (("id", "old", "new", "effect"), ("title",)),
     "retire_rule": (("id",), ("replaced_by",)),
-    "create_skill": (("name", "description", "body", "about", "trigger_tests"),
+    "create_skill": (("name", "title", "description", "body", "about", "trigger_tests"),
                      ("requirements", "files")),
     "patch_skill": (("id", "old", "new", "effect"), ("file",)),
     "share": (("id",), ()),
@@ -437,6 +437,7 @@ def _field_schema(op: str, name: str) -> dict:
     if name == "id":
         return _line(14, 14, _ID_PATTERNS[op])
     fields = {
+        "title": _line(240),
         "text": _line(600),
         "why": _line(600),
         "about": {"type": "string", "enum": ["user", "repo"]},

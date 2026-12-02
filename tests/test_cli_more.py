@@ -556,8 +556,9 @@ class CaptureTest(MoreCase):
         runner = ScriptedRunner([])
         with closing(self.te.conn()) as conn:
             deps = pipeline.Deps(paths=self.te.paths, conn=conn,
-                                 cfg=Config(exclude_globs=(str(private),)), runner=runner,
+                                 cfg=Config(), runner=runner,
                                  clock=time.time, home=str(self.te.home))
+            self.exclude(private)
             results = pipeline.process_job(claimed.job, deps)
             committed = db.ledger_get(conn, builder.session_id).offset
         self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "excluded")])
@@ -779,7 +780,8 @@ class PauseTest(MoreCase):
             {"candidates": [{"type": "correction", "title": "Use pathlib", "why": "Recurs.",
                              "lesson": "Use pathlib.", "evidence": [n], "quote": CORRECTION}],
              "purpose": None},
-            {"operations": [{"op": "create_rule", "candidate": 0, "text": rule,
+            {"operations": [{"op": "create_rule", "title": "Check first",
+                             "description": "Choose the project's path library.", "candidate": 0, "text": rule,
                              "why": "the project avoids os.path", "about": "repo"}],
              "skipped": []}])
         self.assertEqual([r.status for r in results], ["applied"])
@@ -1896,6 +1898,21 @@ class BackfillTest(MoreCase):
         self.transcript(builder, root, age_days)
         return builder
 
+    def test_backfill_no_worker_queues_without_spawning(self):
+        from claudalyst.app import data
+        repo, _ = self.repo()
+        self.session(repo, 1)
+        self.cwd = str(repo)
+        ctx = cli._Context(self.te.env)
+        preview = data.backfill_preview(ctx, cli.BACKFILL_DAYS)
+        rc, output = self.run_cli("backfill", "--no-worker")
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(self.pending()), preview.sessions - preview.covered)
+        self.assertTrue(self.pending())
+        self.assertFalse(self.spawned)
+        self.assertIn("claudalyst run", output)
+        self.assertIn("claudalyst queue", output)
+
     def test_backfill_oldest_first_this_account_only(self):
         repo, repo_id = self.repo()
         other, _ = self.repo("other")
@@ -2023,6 +2040,14 @@ class BackfillTest(MoreCase):
 
 
 class PurgeTest(MoreCase):
+    def test_confirmed_purge_of_an_older_store_skips_the_migration_backup(self):
+        with closing(self.te.conn()) as conn:
+            conn.execute("PRAGMA user_version = 10")
+        with mock.patch.object(db, "_backup_before_migrate", side_effect=OSError(errno.ENOSPC, "disk full")):
+            rc, out = self.run_cli("purge", "--yes")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse(self.te.paths.root.exists())
+
     def learned(self, repo: Path, repo_id: str, folder: str, item_id: str, id_in_file: str) -> Path:
         skill = repo / ".claude" / "skills" / folder
         skill.mkdir(parents=True)
@@ -2314,6 +2339,22 @@ class PurgeTest(MoreCase):
         (kept / "notes.md").write_text("mine", encoding="utf-8")
         other = self.learned(repo, repo_id, "learned-b", "s-000000000002", "s-000000000002")
         return kept, other, repo_id
+
+    def test_uninstall_purge_finishes_the_record_after_the_store_root_went(self):
+        from claudalyst import lifecycle
+        kept, _, _ = self.kept_and_removed()
+        with mock.patch.object(cli, "_say_left", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.run_cli("purge", "--yes")
+        self.assertFalse(self.te.paths.root.exists())
+        record = cli._left_path(self.te.paths)
+        self.assertTrue(record.is_file())
+        with mock.patch.object(lifecycle, "uninstall") as uninstall:
+            rc, out = self.run_cli("uninstall", "--purge", "--yes")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(self.named(out, kept.name))
+        self.assertFalse(record.exists())
+        uninstall.assert_called_once()
 
     def test_a_purge_stopped_right_after_keeping_a_folder_names_it_when_one_finishes(self):
         kept, other, _ = self.kept_and_removed()
@@ -3062,6 +3103,29 @@ class PurgeTest(MoreCase):
 
 
 class EntryPointTest(MoreCase):
+    def test_launcher_explains_persistent_and_current_shell_path(self):
+        rc, output = self.run_cli("launcher")
+        self.assertEqual(rc, 0, output)
+        for startup in ("~/.bashrc", "~/.zshrc", "~/.profile"):
+            self.assertIn(startup, output)
+        self.assertIn('export PATH="$HOME/.local/bin:$PATH"', output)
+        self.assertIn("terminal", output.lower())
+        self.te.env["PATH"] += os.pathsep + str(self.te.home / ".local/bin")
+        self.assertNotIn("export PATH", self.run_cli("launcher")[1])
+
+    def test_show_prints_skill_procedure_and_multiline_files(self):
+        skill = items.Item(items.new_id("skill"), "skill", "confirmed", True, [], [], "origin",
+                           name="run-check", description="Check a change", body="Read the log.\nRun the check.",
+                           files={"checks.md": "First check.\nSecond check."})
+        with closing(self.te.conn()) as conn:
+            items.put(conn, skill)
+        rc, output = self.run_cli("show", skill.id)
+        self.assertEqual(rc, 0, output)
+        self.assertIn(skill.body, output)
+        for name, content in skill.files.items():
+            self.assertIn(name, output)
+            self.assertIn(content, output)
+
     def test_the_store_exists_before_the_configuration_is_read(self):
         fresh = self.te.home / "fresh"
         self.te.env["CLAUDALYST_HOME"] = str(fresh)
@@ -3234,7 +3298,7 @@ class LearnSkillTest(unittest.TestCase):
         # The command a step bullet names: at its start, or after "or", "and", "then" or ";".
         named = {word for line in steps.splitlines() if line.startswith("- `")
                  for word in re.findall(r"(?:^- |\bor |\band |\bthen |; )`([a-z]+)[ `]", line)}
-        not_offered = {"worker", "upkeep", "init", "purge"}  # run by the plugin or by hand
+        not_offered = {"worker", "upkeep", "init", "purge", "list", "show", "queue", "retry", "run"}  # run by the plugin or by hand
         self.assertEqual(named, set(cli.COMMANDS) - not_offered)
         self.assertNotIn("purge", steps)  # offered nowhere in the steps
         self.assertRegex(pitfalls, r"(?m)^- .*`purge`")  # a standing prohibition bullet

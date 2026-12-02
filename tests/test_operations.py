@@ -8,7 +8,7 @@ from claudalyst.operations import (Candidate, CreateRule, CreateSkill, PatchRule
                                    RetireRule, Share, Skip, TriggerTests, Unshare)
 from claudalyst.schemas import (MERGE_SCHEMA, SCREEN_SCHEMA, TRIGGER_SCHEMA, WRITE_SCHEMA,
                                 SchemaError, check, parse_json_answer)
-from tests.helpers import typed
+from tests.helpers import temp_env, typed
 
 R1, R2, R9 = "r-" + "0" * 11 + "1", "r-" + "0" * 11 + "2", "r-" + "0" * 11 + "9"
 S1, S2 = "s-" + "0" * 11 + "1", "s-" + "0" * 11 + "2"
@@ -23,14 +23,16 @@ def candidate_dict(**over):
 
 
 def rule_op(**over):
-    value = {"op": "create_rule", "candidate": 0, "text": "Run the tests before saying done.",
+    value = {"op": "create_rule", "title": "Check first", "candidate": 0, "text": "Run the tests before saying done.",
+             "description": "Verify the work before reporting its status.",
              "why": "untested claims waste time", "about": "user", "tied_to": None, "requirements": ["python"]}
     value.update(over)
     return value
 
 
 def skill_op(**over):
-    value = {"op": "create_skill", "candidate": 0, "name": "release-check", "description": "Use when releasing.",
+    value = {"op": "create_skill", "candidate": 0, "name": "release-check", "title": "Release checks",
+             "description": "Use when releasing.",
              "body": "## When to use\nx", "requirements": [], "about": "repo",
              "trigger_tests": {"should": ["a", "b", "c"], "should_not": ["d", "e", "f"]},
              "files": {"notes.md": "text"}}
@@ -50,6 +52,15 @@ def all_schemas():
 
 
 class ParseJsonAnswerTests(unittest.TestCase):
+    def test_write_schema_requires_title_but_leaves_format_to_validation(self):
+        from claudalyst.validate import TITLE_MAX
+        op = rule_op(title="x" * (TITLE_MAX + 20))
+        parsed, _ = operations.parse_write_answer(write_answer(op), 1)
+        self.assertEqual(typed(parsed[0], CreateRule).title, op["title"])
+        del op["title"]
+        with self.assertRaises(SchemaError):
+            operations.parse_write_answer(write_answer(op), 1)
+
     def test_plain_and_fenced_json_are_accepted(self):
         self.assertEqual(parse_json_answer('{"a": 1}'), {"a": 1})
         self.assertEqual(parse_json_answer('```json\n{"a": 1}\n```'), {"a": 1})
@@ -344,7 +355,8 @@ class WriteAnswerTests(unittest.TestCase):
 
     def test_optional_fields_default(self):
         ops, skips = operations.parse_write_answer(write_answer(
-            {"op": "create_rule", "candidate": 0, "text": "t", "why": "w", "about": "repo"},
+            {"op": "create_rule", "title": "Check first", "description": "Review", "candidate": 0,
+             "text": "t", "why": "w", "about": "repo"},
             {"op": "retire_rule", "candidate": 0, "id": R1},
             skipped=[{"candidate": 1, "reason": "r"}]), 2)
         self.assertEqual((typed(ops[0], CreateRule).tied_to, typed(ops[0], CreateRule).requirements),
@@ -400,6 +412,7 @@ class WriteAnswerTests(unittest.TestCase):
                     operations.parse_write_answer(write_answer(
                         {"op": "retire_rule", "candidate": 0, "id": R1, "replaced_by": ref}), 2)
 
+    @temp_env()
     def test_missing_required_field_raises(self):
         full = {"create_rule": rule_op(), "create_skill": skill_op(),
                 "patch_rule": {"op": "patch_rule", "candidate": 0, "id": R1, "old": "a", "new": "b",

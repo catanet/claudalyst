@@ -8,7 +8,7 @@
 </p>
 
 <p>
-  <a href="./README.md"><img src="https://img.shields.io/badge/Claudalyst-v0.1.0%20%C2%B7%20Claude%20Code%20plugin%20%C2%B7%20Python%203.9%2B%20%C2%B7%20Standard%20library%20%C2%B7%20MIT-C1121F?style=for-the-badge&labelColor=0B0B0B" alt="Claudalyst v0.1.0 · Claude Code plugin · Python 3.9+ · Standard library · MIT"></a>
+  <a href="./README.md"><img src="https://img.shields.io/badge/Claudalyst-v0.2.0%20%C2%B7%20Claude%20Code%20plugin%20%C2%B7%20Python%203.9%2B%20%C2%B7%20Bundled%20CLI%20%C2%B7%20MIT-C1121F?style=for-the-badge&labelColor=0B0B0B" alt="Claudalyst v0.2.0 · Claude Code plugin · Python 3.9+ · Bundled CLI · MIT"></a>
 </p>
 
 <p>
@@ -98,28 +98,51 @@ Claudalyst is built and tested on Linux and WSL.
 | Requirement                         | Why Claudalyst needs it                                                                                                 | Get it                                                                                      |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | Claude Code, logged in              | Runs the hooks, and the background worker uses its `claude` command for the model calls.                                | [Claude Code](https://docs.anthropic.com/en/docs/claude-code)                               |
-| Python 3.9 or newer on `PATH` (3.11+ recommended)       | Runs Claudalyst, with the standard library only. The launcher finds `python3`, `python` or the `py` launcher.           | Your distribution's `python3` package.                                                      |
+| Python 3.9 or newer on `PATH` (3.11+ recommended)       | Hooks and workers use the standard library. The terminal app includes pinned UI libraries. The launcher finds `python3`, `python` or the `py` launcher.           | Your distribution's `python3` package.                                                      |
 | SQLite 3.24 or newer                | Holds the store. It is the version built into Python's `sqlite3` module.                                                | Check with `python3 -c 'import sqlite3; print(sqlite3.sqlite_version)'`.                    |
-| Git (optional)                      | Tells repositories and their checkouts apart, read-only. A folder without git still works, identified by its path.      | Your distribution's `git` package.                                                          |
+| Git                                 | Claude Code uses Git to fetch the marketplace. Claudalyst uses it to identify checkouts. A folder outside Git is identified by its path. | Your distribution's `git` package. |
 
-Add this repository as a marketplace and install the plugin:
+**From a terminal.** The installer checks these requirements, installs the plugin through Claude Code, and puts the `claudalyst` command in `~/.local/bin`:
+
+```sh
+curl -fsSL https://github.com/catanet/claudalyst/releases/latest/download/install.sh | sh
+```
+
+To read it before it runs, download it and its checksum from the same release, check it with `sha256sum -c install.sh.sha256`, read it, then run `sh install.sh`. Add `--version v0.3.0` to pin a release on a new install. Running it again brings an existing install up to date.
+
+**From Claude Code.** Add this repository as a marketplace and install the plugin, then add the terminal command:
 
 ```text
-/plugin marketplace add <path or URL of this repository>
+/plugin marketplace add catanet/claudalyst
 /plugin install claudalyst@claudalyst
 ```
 
-Restart Claude Code. The hooks start working at your next session.
+```sh
+sh "<plugin folder>/hooks/launch.sh" launcher
+```
+
+Either way, start Claude Code, or run `/reload-plugins` in a running session. The hooks start working at your next session.
 
 > [!TIP]
 > Once installed, Claudalyst learns in every repository you open. Run `pause` in a repository it should leave alone, or set `CLAUDALYST_DISABLE=1` to switch everything off.
 
 ### First steps
 
-1. **Work as usual.** Correct Claude when it gets something wrong, in your own words. When something took several tries, say what finally worked.
-2. **Start the next session.** Its context opens with the new rules and a one-line notice of how many items changed since your last review.
-3. **Review.** Run `/claudalyst:learn` and ask for a review. Confirm what is right, correct what is close, and remove what is wrong. A removed item is never learned again in that repository unless you restore it.
-4. **Optional:** run `backfill` to learn from the sessions of the last 30 days in this repository.
+1. **Finish setup.** Run `claudalyst` in your repository. The first run walks you through the settings, and Settings lets you repeat it.
+2. **Work as usual.** Correct Claude when it gets something wrong, in your own words. When something took several tries, say what finally worked.
+3. **Start the next session.** Its context opens with the new rules and a one-line notice of how many items changed since your last review.
+4. **Review.** Open Browse learnings in `claudalyst`. Confirm what is right, correct what is close, and remove what is wrong. A removed item is never learned again in that repository unless you restore it.
+
+The terminal app keeps learning counts, queue activity, the last run, and the hourly limit in the footer. Press `?`, or F1 in a text field, to show the current view's keys. Letter keys work the same with Caps Lock on. On Home, `b` opens Browse, `r` opens Queue and runs, `s` opens Settings, `p` pauses or resumes learning in this repository after one question, `l` learns from past sessions, and `q` returns to the shell. Anything you queue starts a worker at once.
+
+- **Browse.** Press `/` to find learnings across all pages of the current filter. Results update as you type. Enter returns focus to the results. Press `f` to open the filter panel under the list. It filters by state, by kind (rules or skills), and by scope (this repository or everywhere), and shows beside each choice how many learnings it would leave. Move with the arrow keys and press Space to apply a choice: the list updates while the panel stays open. Enter applies and closes, `x` clears every filter, and Esc closes the panel. Use `s` for the next sort order, and `[` / `]` or PgUp / PgDn for paging. A page holds as many learnings as the terminal shows and refits when you resize it. Space marks a row, `a` toggles all marks on the page, and Enter opens bulk actions. Marks stay selected across pages, searches, and sort orders. Changing the filter clears them. Esc closes help, clears marks, or clears an applied search before leaving the view.
+- **Queue and runs.** One table lists waiting jobs and recent runs with their kind, status or result, time, and duration, and refreshes itself every two seconds. The focused row shows more detail. Press `/` to find a job, Ctrl+R to refresh now, or `r` to run queued jobs now. Open a job and press `l` for its log, or `r` to run it now. Esc returns to the list.
+- **Settings and edits.** Press `/` in Settings to find a label, configuration key, value, or purpose. During setup and learning edits, Esc revisits the previous field with its draft intact. Review additions and removals before saving. Use PgUp and PgDn to read long previews, diffs, and logs.
+
+The app shows the caret in editable text fields and restores it when you return to your shell. Mouse pointer visibility follows your terminal's hide-while-typing setting. Set `NO_COLOR=1` for monochrome. Selection markers, diff prefixes, and state labels work in both color modes.
+
+Browse offers **Fill missing titles and descriptions** and its `p` shortcut when the current filter includes a learning with a blank title or description. A rule with a blank title displays the opening words of its text until you save or fill its title. After you confirm, the app queues all eligible learnings in repository scope, including everywhere learnings. The worker uses saved learning content, the configured model, and the usual hourly budget. It writes standalone titles of at most 16 words and fills blank descriptions. Open **Queue and runs** to start the worker.
+5. **Optional:** run `backfill` to learn from the sessions of the last 30 days in this repository.
 
 <details>
 <summary><b>Pacing and cost</b></summary>
@@ -166,6 +189,22 @@ In a repository, Claudalyst writes only `.claude/skills/learned-*/` and, unless 
 
 </details>
 
+### Upgrading and rolling back
+
+Before updating, close every Claude Code session and Claudalyst app that uses the store. Wait for workers, upkeep, and other Claudalyst commands to finish. Copy the whole store to a private folder outside it. Include `state.db`, any `state.db-wal` and `state.db-shm` files, and the entire `jobs/` folder. This keeps pending jobs with the database offsets that track them.
+
+Run `claudalyst update` to update each install in its own scope. The launcher in `~/.local/bin/claudalyst` reads the installation record each time it runs. The update reports the version change and refreshes the launcher when needed. Marketplace updates are manual unless you enable auto-update under Marketplaces in `/plugin`.
+
+If `claudalyst update` prints a command list that ends with `purge --yes`, that CLI predates the update command. Run the updater from a current Claudalyst checkout.
+
+```sh
+sh hooks/launch.sh update
+```
+
+Run `claudalyst status` after updating to migrate an older store. A session that opens before migration finishes starts without learned rules. It tells you whether it started a background worker. If the upgrade stays pending, run `claudalyst status` to finish it. A session that ends during the upgrade is not learned automatically. After the upgrade, run `claudalyst backfill --days 1` in its repository to pick it up. Later sessions can load rules once the upgrade finishes. Migration from v10 saves a database copy in `archive/state-v10-<time>.db`. That copy contains only the database.
+
+To roll back from 0.2.0, close the same sessions and apps and wait for writers to finish again. Reinstall 0.1.0 with the sessions still closed. Move the upgraded store aside and put the complete pre-upgrade copy back at its original path before opening a session. Learnings and queued work resume from the snapshot.
+
 ## Settings
 
 Four choices decide how far Claudalyst acts on its own. Run `init` (or ask `/claudalyst:learn` to set Claudalyst up) to pick them; until you do, the defaults below apply and each session start carries a one-line reminder. Change one later with `config set KEY VALUE`, and see them all with `config`.
@@ -181,10 +220,17 @@ Nothing in a file proves whether you or Claude edited it, which is why the edit 
 
 ## Commands
 
-Inside Claude Code, run `/claudalyst:learn` and say what you want; the skill runs these commands for you. From a shell, run the same commands as `sh <plugin folder>/hooks/launch.sh <command>`.
+Inside Claude Code, run `/claudalyst:learn` and say what you want; the skill runs these commands for you. From a shell, use `claudalyst <command>` after setup, or `sh <plugin folder>/hooks/launch.sh <command>`.
+
+Run `claudalyst --help` to list commands by task. Run `claudalyst update --help` or `claudalyst help update` to see the usage and options for one command.
 
 | Command                                | What it does                                                                                                                              |
 | -------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `list [--filter F] [--sort ORDER] [--page N] [--json]` | Browse this repository's rules and skills. Sort by `updated`, `scope`, `newest`, or `oldest`. Outside a repository, browse everywhere rules. |
+| `show ID [--json]` | Read a learning, its scope and evidence dates. Open it in Browse to read the evidence. |
+| `queue [--json]` | See the current account's queue, wait reasons and recent runs. |
+| `retry JOB_ID` | Make a pending job due now and start a worker. Attempts and the account cooldown still apply. |
+| `run` | Start a worker on your Claude plan. It never asks first; `--yes` is still accepted. |
 | `review [--page N]`                    | Shows what changed since the last review, grouped by repository, with pending proposals and the checkout each came from. `--page` reaches older proposals. |
 | `proposal ID`                          | Prints the change a pending proposal would make, before you accept or reject it. |
 | `confirm --all [--receipt R]`, `confirm ID...` | Marks items as confirmed. `--all` confirms only the items a review showed, at the revision it showed: the review whose receipt `R` it names, or the only review waiting. |
@@ -192,12 +238,16 @@ Inside Claude Code, run `/claudalyst:learn` and say what you want; the skill run
 | `restore ID...`                        | Brings a removed item back. `--repo R` limits it to one repository.                                                                       |
 | `edit ID`, `save ID --file PATH`       | Corrects an item. `edit` prints its fields with a `revision`, and `save` takes the corrected fields back.                                 |
 | `capture [--session ID] [--hint TEXT]` | Queues a session's recent part now, with a note on what to look at. With `--session`, that session, refused when it is not this repository's on this account; without it, the most recently started session of this repository on the shell's account. A shell whose account cannot be told needs `--session`. |
-| `init`, `config`, `config set KEY VALUE` | Chooses, shows or changes the settings above. |
+| `init`, `config`, `config set KEY VALUE` | Shows the setup choices or updates a setting, including models, efforts, hourly and rule budgets, and nested `limits.NAME` values. Enter `exclude_globs` as a comma-separated list. |
 | `accept ID`, `reject ID`              | With `edits_confirm` set to `propose`: imports a proposed folder edit, or drops it and restores the stored version at the next session start there. |
 | `status`                               | Prints counts per repository, recent runs and failures, sync conflicts, and where the files are, as JSON.                                  |
 | `pause`, `resume`                      | Stops or restarts learning for the current repository or folder. Work written before the pause is still learned, and session work written while paused is skipped. An edit you make to a learned folder while paused is kept and imported when you resume. |
-| `backfill [--days N] [--session ID]`   | Queues this repository's sessions from the last 30 days (or N) on the current account, oldest first. `--session` names the account, as for `capture`. |
+| `backfill [--days N] [--session ID] [--no-worker]`   | Queues this repository's sessions from the last 30 days (or N) on the current account, oldest first. `--no-worker` queues them for a later run. `--session` names the account, as for `capture`. |
 | `purge --yes`                          | Removes everything Claudalyst wrote (see [Uninstall](#uninstall)). The skill never offers it.                                             |
+| `version`, `--version`                 | Prints the installed version.                                                                                                             |
+| `launcher`                             | Writes the `claudalyst` command to `~/.local/bin`, and says how to add that folder to `PATH` when it is missing.                          |
+| `update`                               | Updates each install of Claudalyst through Claude Code, in its own scope, and refreshes the `claudalyst` command.                         |
+| `uninstall [--purge] [--yes]`          | Uninstalls Claudalyst from Claude Code and removes the `claudalyst` command (see [Uninstall](#uninstall)). In a terminal it asks once; elsewhere it needs `--yes`. |
 
 You can also edit a learned skill's folder in the repository directly. At the next sync, your edit is imported into the store. An edit to a skill that is also used in other repositories follows the `shared_edits` setting: by default it becomes this repository's own copy, and the original stays unchanged everywhere else. While a repository is paused, edits wait and are imported when you resume. With `edits_confirm` at `yes` (the default), an imported edit confirms the skill, and deleting the line that says it is not yet confirmed confirms it; with `no`, that line comes back until you confirm the skill in review; with `propose`, the edit waits in review for you to accept or reject it. Deleting the folder removes the skill from this repository. When every learned folder of a checkout is gone at once, as in a fresh clone, Claudalyst treats it as a wipe and writes them all again. To remove your only learned skill, use `remove`.
 
@@ -206,7 +256,7 @@ You can also edit a learned skill's folder in the repository directly. At the ne
 - **Only your typed words count as evidence.** A correction must quote words you typed in that session, and every lesson must cite a line you typed. A pasted block, a tool result, a file, an accepted prompt suggestion and Claude's replies never count as evidence: the condenser fences them, and the check compares quotes against your typed text in code. The wording of the lesson is the model's (see Known limits).
 - **Scrubbed before any model sees it.** Secrets and home paths are removed before any model sees a transcript, and every item is scanned for them again before it is stored.
 - **Model output is untrusted.** Every answer must match a strict schema. Sizes, forms and quotes are checked in code, and an answer that fails is dropped, never repaired by guesswork.
-- **Model calls run without tools.** Each call runs `claude -p` in single-turn print mode with no tools, no MCP servers and no saved session. The worker marks its own runs, so its sessions are never learned from.
+- **Model calls run without tools.** Each call runs `claude -p` in print mode with no tools, no MCP servers and no saved session, taking at most a few turns so that an answer that does not match the schema can be corrected. The worker marks its own runs, so its sessions are never learned from.
 - **Repositories are written narrowly.** Claudalyst writes only `.claude/skills/learned-*/`, through directory descriptors that never follow a symbolic link. It removes only a folder whose `SKILL.md` carries the id it recorded, and only files it wrote. Folders you made yourself are never touched.
 - **Git commands are read-only.** Claudalyst never commits and never edits `.gitignore`. Its one write to git metadata is the fixed line `/.claude/skills/learned-*/` in the local `info/exclude`, appended once, refused when that file is a link, and skipped when `git_exclude` is `off`.
 - **Your decisions hold.** A removed item stays removed in that repository, and no later patch or merge brings it back. A pause stops learning from sessions there; edits you make meanwhile wait until you resume. A repository's sessions never change another repository's items, and its folder edits do not either unless you set `shared_edits` to `global`.
@@ -238,6 +288,15 @@ You can also edit a learned skill's folder in the repository directly. At the ne
 
 ## Uninstall
 
+Run `claudalyst uninstall`. It asks once.
+
+- It uninstalls the plugin for your user and in each folder where you installed it only for yourself.
+- It keeps an install in a repository's shared settings because it belongs to everyone who uses that repository. It names the install so you can remove it there with `/plugin`.
+- It removes this repository's marketplace if the registered source matches and the inventory shows no plugin using it.
+- It keeps the launcher if the inventory still lists a Claudalyst install or you uninstall from an alternate Claude Code configuration folder. Otherwise it checks the launcher for Claudalyst's ownership marker before removing it.
+
+What Claudalyst learned stays, so a reinstall picks it up. Add `--purge` to delete it first, as `purge --yes` does below. To uninstall by hand instead:
+
 1. **Optional:** run `purge --yes` first.
    - **Which store it acts on:** the folder `CLAUDALYST_HOME` points to, or the default store folder. A relative `CLAUDALYST_HOME` is ignored, and the default location is used. Check that `status` shows the store you mean.
    - **When it refuses:** on a folder that is not a Claudalyst store, and while anything is using the store: a worker, upkeep, another command or a session start. Try again a moment later. On a filesystem whose file locking fails with an error, such as a network share without its lock service, it refuses every time with `store-busy`, while everything else keeps working. Delete such a store and its learned skill folders by hand. A filesystem that reports file locking as not supported is purged as usual.
@@ -247,7 +306,7 @@ You can also edit a learned skill's folder in the repository directly. At the ne
    - **What it keeps:** a learned skill folder holding files or folders you changed or added after Claudalyst wrote it. That includes one whose `SKILL.md` no longer carries the id line Claudalyst wrote, unless it is known to be another folder than the one Claudalyst wrote: then its checkout is skipped instead (see **What it skips**). Purge keeps it, names it on a `kept ...` line after `purged`, and you delete it by hand. A learned skill folder you emptied completely is removed, unless an older version of Claudalyst wrote it, before Claudalyst recorded which folder it wrote: that folder stays, and its checkout is named on a `skipped ...` line.
    - **When a purge stops before it finishes** (incomplete or interrupted): run it again, even when only an empty store folder is left. The purge that finishes still names the folders it kept that are still there. Until then they are recorded in the store's database, and from just before that database goes, in the lock folder next to the store. A purge that stops after it removed the store's database also prints its `kept ...` and `skipped ...` lines itself, before `claudalyst: purge-incomplete`. Once the database is gone, the retry removes only Claudalyst's own folders that are empty, then the store folder if nothing else is in it. Your own files there stay. It does that only in the store folder the stopped purge was removing, which it knows by a mark the purge put on that folder (an extended attribute). When it cannot tell that the folder at the store's path now is that one, the retry touches nothing in it, names it on a `left ...` line, and finishes. That is the case when the store was moved, or deleted and a new folder made there, when the store folder is a link whose folder the stopped purge had already removed, and on a file system that does not keep extended attributes. Delete the old store folder by hand, there or wherever it went. A folder that is a Claudalyst store again, because a session or a command made one at that path since, is different: `purge --yes` purges that store as it purges any store, keeping its changed folders and skipping its missing checkouts by the same rules, and also names the folders and checkouts the stopped purge kept and skipped. When the stopped purge's folder was moved away first, nothing in it is touched and no line names it: delete it by hand where it went. When an entry there has one of Claudalyst's names but is not an empty folder, such as a `logs` folder with your files in it, it refuses with `purge-incomplete` and changes nothing: move them out, or delete that folder by hand, and run it again. It also refuses with `purge-incomplete` while the record in the lock folder cannot be read, and keeps that record. A folder put at a kept folder's path since then is not the one it kept, and it is left alone. When the checkout that held a kept folder was moved since, or another checkout now holds its path, that checkout is named on a `skipped ...` line instead. One case names nothing: when the store folder is a link, and a purge stopped after it removed both the folder the link points to and the link, before it printed its lines, the retry answers `not-a-store`. Its record is then still in the lock folder next to the folder the link pointed to, `.<that folder's name>.lifetime/purge-left.json`: delete the folders it lists by hand.
    - **What it skips:** a checkout, or its `.claude/skills` folder, that is missing at purge time (moved, renamed or unmounted). Also skipped is a checkout where a learned skill folder lacks the id line Claudalyst wrote and is not the folder Claudalyst wrote. This happens when another repository now holds the checkout's path, or when the folder was copied or made again. Purge still succeeds, names the checkout on a `skipped ...` line after `purged`, and you delete its learned skill folders in `.claude/skills` by hand where you find them. A checkout whose remote changed is purged as usual.
-2. Run `/plugin uninstall claudalyst@claudalyst`.
+2. Run `/plugin uninstall claudalyst@claudalyst`, and delete `~/.local/bin/claudalyst`.
 
 Uninstalling alone leaves the store and the learned skill folders in place.
 

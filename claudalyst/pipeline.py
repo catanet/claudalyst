@@ -98,7 +98,7 @@ from . import db, items, jobs, materialized, sharing
 from .accounts import config_root_for
 from .apply import Applied, ApplyContext, apply_operations
 from .condense import Condensed, condense
-from .config import Config
+from .config import Config, _required_config
 from .gate import gate, path_excluded, runs_excluded, segment_stats, skip_reason
 from .identity import Repo, resolve_repo
 from .jobs import Job
@@ -407,6 +407,10 @@ def _epoch(ts: Optional[str]) -> Optional[float]:
 class _Paused(Exception):
     """The segment ends here as `paused`: the repository is paused for its job (`paused_for`),
     or a pause recorded since the segment passed the gate covers one of its records."""
+
+
+class _Excluded(Exception):
+    """The exclusion settings changed and withhold the rest of the job."""
 
 
 @dataclass
@@ -1022,6 +1026,8 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     measured all the same, past the cap (`complete_size`'s `below`), so the shrink is seen
     before that record can end past the offset and hide it.
 
+    The exclusion settings are read before choosing the checkout and before each model call.
+    Unreadable settings defer the job. A newly excluded range is skipped and committed.
     A job that is skipped because of the repository (it is paused since before the job was
     created, or excluded: its folder's repository, the one the folder the session runs in
     resolves to, `gate.runs_excluded`, or a gone or reused folder it was queued from, judged as
@@ -1088,21 +1094,31 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     committed = db.ledger_get(conn, session_id).offset
     start = max(job.start_offset, committed) if committed < end else job.start_offset
 
-    def commit(offset: int, record_id: Optional[str]) -> None:
+    def commit(offset: int, record_id: Optional[str], *, excluded: bool = False) -> None:
         with db.transaction(conn):
             if not stale_generation(conn, job):  # a reset since leaves the new ledger alone
+                if excluded:
+                    db.ledger_keep_skipped(conn, session_id, start, offset)
                 db.ledger_commit(conn, session_id, offset, record_id)
             db.mark_job_applied(conn, job.id)
 
     def skipped_and_committed(reason: str) -> List[SegmentResult]:
-        commit(end, db.ledger_get(conn, session_id).record_id)
+        commit(end, db.ledger_get(conn, session_id).record_id, excluded=reason == "excluded")
         return skipped(reason)
 
     queued = job.cwd  # the checkout the job carries, judged by its path before another runs it
+    globs = _required_config(deps.paths.config, called_model=False).exclude_globs
+    queued_root = None  # a reused checkout with a known Git root is judged by that root alone
+
+    def queued_excluded(exclude_globs: Sequence[str]) -> bool:
+        if queued_root is None:
+            return path_excluded(queued, exclude_globs)
+        return skip_reason({}, None, queued_root, False, exclude_globs) == "excluded"
+
     if not Path(job.cwd).is_dir():
-        if path_excluded(queued, deps.cfg.exclude_globs):
+        if queued_excluded(globs):
             return skipped_and_committed("excluded")  # a removed excluded checkout
-        other = _other_checkout(conn, job, deps.cfg.exclude_globs)
+        other = _other_checkout(conn, job, globs)
         if other is None:
             raise CheckoutMissing("checkout missing")
         job = dataclasses.replace(job, cwd=other)
@@ -1111,32 +1127,46 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
         # A reused path is judged by the top folder git tells for it, its root alone as
         # `_other_checkout` judges one, so a failed identity lookup in an included repository
         # below an excluded folder waits (`RepoMismatch`); by its path only without one.
-        by_root = dataclasses.replace(repo, identity=repo.root)
-        if job.cwd == queued and (
-                skip_reason({}, None, by_root, False, deps.cfg.exclude_globs) is not None
-                if repo.git_top else path_excluded(queued, deps.cfg.exclude_globs)):
+        if repo.git_top and job.cwd == queued:
+            queued_root = dataclasses.replace(repo, identity=repo.root)
+        if job.cwd == queued and queued_excluded(globs):
             return skipped_and_committed("excluded")  # a reused excluded checkout path
-        other = _other_checkout(conn, job, deps.cfg.exclude_globs)
+        other = _other_checkout(conn, job, globs)
         if other is not None:
             job = dataclasses.replace(job, cwd=other)
             repo = resolve_repo(other)
     if repo.id != job.repo_id:
         raise RepoMismatch("the folder no longer resolves to the job's repository")
     row = refresh_profile(conn, repo)
-    reason = skip_reason({}, job.transcript_path, repo,
-                         paused_for(conn, repo.id, row.paused, job), deps.cfg.exclude_globs)
+    reason = skip_reason({}, job.transcript_path, repo, paused_for(conn, repo.id, row.paused, job), globs)
     # The job's folder may be another checkout of the repository than the one the session runs
     # in (a session start's catch-up, `_other_checkout`): exclusion is judged by the session's.
-    if reason is None and runs_excluded(str(path), session_id, deps.cfg.exclude_globs,
-                                        resolved={job.cwd: repo}):
+    resolved = {job.cwd: repo}
+    if reason is None and runs_excluded(str(path), session_id, globs, resolved=resolved):
         reason = "excluded"
     if reason is not None:
         return skipped_and_committed(reason)
+
+    called_model = False
+
+    def check_exclusions() -> None:
+        nonlocal called_model
+        current = _required_config(deps.paths.config, called_model=called_model).exclude_globs
+        if current != globs and ((job.cwd != queued and queued_excluded(current))
+                                 or skip_reason({}, None, repo, False, current)
+                                 or runs_excluded(str(path), session_id, current, resolved=resolved)):
+            raise _Excluded()
+        called_model = True
+
+    deps = dataclasses.replace(deps, runner=_GatedRunner(check_exclusions, deps.runner))
     parsed = parse(path, start, job.end_offset)
     results = []  # type: List[SegmentResult]
     for index, events in enumerate(split_at_compactions(parsed.events)):
         ref = segment_ref(session_id, events, start, parsed.end_offset, index)
-        results.append(run_segment(events, repo, job, ref, deps))
+        try:
+            results.append(run_segment(events, repo, job, ref, deps))
+        except _Excluded:
+            return results + skipped_and_committed("excluded")
         if results[-1].reason == "paused":
             log(deps.paths, "job-stopped", job=job.id, reason="paused")
             return results
