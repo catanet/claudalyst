@@ -61,8 +61,9 @@ billed, or a removed lesson coming back without the person acting.
   up to six times. A transcript whose last record runs unfinished at or past the scan cap
   while it is written never counts, as an attempt or in the hourly budget: its job waits on the
   backoff steps until the record ends or the transcript sits idle (see the scan cap under
-  **Pause**). Any other failure is retried twice, then dropped, and the ledger is committed
-  past it. There is no replay of failed ranges.
+  **Pause**). Such a try gives its budget place back before it is requeued; when the store is
+  busy at that moment, the try counts an attempt instead. Any other failure is retried twice,
+  then dropped, and the ledger is committed past it. There is no replay of failed ranges.
 - **Run history and capture.** There is one run row per job. Backfill orders sessions by file
   modification time. Bare `capture` picks the latest session of the repository on the shell's
   account, while the learn skill always passes `--session`.
@@ -118,22 +119,27 @@ billed, or a removed lesson coming back without the person acting.
     repository, or neither its newest nor its first records name a folder, or the folder is gone
     and judged included. A folder that is gone (a removed checkout) is judged without git by the
     exclude globs on it and on each folder above it, since its top folder can no longer be told,
-    so a removed excluded checkout stays excluded; this may exclude more than git would have.
-    Every other path that picks sessions by repository judges them the same way: a session
-    start's catch-up, a pause queueing what was written before it, and `backfill` treat a
-    session that runs in an excluded folder as an excluded capture (what it wrote is skipped and
-    an unfinished record marked, never queued), and the worker skips a job whose session runs in
-    an excluded folder or that carries an excluded folder (`backfill` queues a session under the
-    folder its first records name, so one that began in an excluded checkout is skipped too). A
-    pause made from an excluded checkout queues a session whose newest records name an included
-    checkout of the repository under that checkout, so its text from before the pause is kept;
-    one whose newest records name no folder that can be read, or one that is gone or now
-    resolves elsewhere, is left to the resume and, like the sessions in the first limit above,
-    loses its text from before the pause when it writes during it. For this judgment a folder is
-    resolved with git only when exclude globs are set, and at most once in a command, a hook or
-    a job, which reuses a folder it resolved already (its own included); a pause resolves its
-    sessions' folders before its write transaction, running git under it only for a folder a
-    transcript named since. Exclusion is judged at each capture and when each job runs, not per
+    so a removed excluded checkout stays excluded; this may exclude more than git would have. A
+    folder that exists but for which git gives no top folder (git failed or timed out, or the
+    folder lies in no repository) is judged the same way. A pause, `backfill` or a session
+    start's catch-up that judged a folder earlier in the same command or hook (its own folder
+    included) reuses that judgment without the parent check, so a git timeout there can queue a
+    job; the worker's own check then skips it. Every other path that
+    picks sessions by repository judges them the same way: a session start's catch-up, a pause
+    queueing what was written before it, and `backfill` treat a session that runs in an excluded
+    folder as an excluded capture (what it wrote is skipped and an unfinished record marked,
+    never queued), and the worker skips a job whose session runs in an excluded folder or that
+    carries an excluded folder (`backfill` queues a session under the folder its first records
+    name, so one that began in an excluded checkout is skipped too). A pause made from an
+    excluded checkout queues a session whose newest records name an included checkout of the
+    repository under that checkout, so its text from before the pause is kept; one whose newest
+    records name no folder that can be read, or one that is gone or now resolves elsewhere, is
+    left to the resume and, like the sessions in the first limit above, loses its text from
+    before the pause when it writes during it. For this judgment a folder is resolved with git
+    only when exclude globs are set, and at most once in a command, a hook or a job, which
+    reuses a folder it resolved already (its own included); a pause resolves its sessions'
+    folders before its write transaction, running git under it only for a folder a transcript
+    named since. Exclusion is judged at each capture and when each job runs, not per
     record, so the promise that what was written while excluded is never learned holds up to the
     last capture made while excluded: what a session writes after that capture and before the
     exclusion ends is learned like any later text.
@@ -152,11 +158,13 @@ billed, or a removed lesson coming back without the person acting.
     record can end past the offset and hide the shrink (a capture declares it as a queued job,
     which does nothing if the worker first runs after that record ended past the offset). For a
     transcript that only grew, the offset's last byte is a line end, so ruling this out reads
-    one byte. Once the transcript has
-    gone `TAIL_IDLE_S` (five minutes) without a write, its writer stopped mid-record, and every
-    measurement scans back past the cap to the last line end, reading the unfinished record each
-    time; that record counts only once it ends. A modification time ahead of the clock counts as
-    idle too, so a clock stepped back never holds a transcript unmeasured. A pause, a command
+    one byte. A worker that saw the shrink resets the ledger; when its measurement under the
+    write lock cannot be made, the reset rolls back and a later try may miss the shrink. Once
+    the transcript has gone `TAIL_IDLE_S` (five minutes) without a write, its writer stopped
+    mid-record, and every measurement scans back past the cap to the last line end, reading the
+    unfinished record each time; that record counts only once it ends. A modification time
+    ahead of the clock counts as idle too, so a clock stepped back never holds a transcript
+    unmeasured. A pause, a command
     with no time budget, always scans back to the last line end: it queues every record complete
     before the unfinished one and leaves that one to the resume, like any record begun before a
     pause (learned once it ends when the session did not run during the pause, skipped with the

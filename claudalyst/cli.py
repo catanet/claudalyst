@@ -599,16 +599,14 @@ def _folders_before_pause(ctx: _Context, repo: Repo, cwd: str) -> Dict[str, Repo
     resolves to now, read before the pause's write transaction, which may wait for the lock:
     this reads transcript tails and runs git, once per folder. The shell's folder `cwd`, which
     resolves to `repo`, is there from the start. Only folders that exist are resolved, and none
-    when no exclude glob is set (no folder is judged then) or the repository is paused already
-    (the pause queues nothing). `_queue_before_pause` judges these folders without git and
-    resolves under the lock only one a transcript named since."""
+    when no exclude glob is set (no folder is judged then). A repository paused already has
+    them resolved too: a resume may end that pause before the write transaction begins.
+    `_queue_before_pause` judges these folders without git and resolves under the lock only one
+    a transcript named since."""
     folders = {cwd: repo}  # type: Dict[str, Repo]
     if not has_exclude_globs(ctx.cfg.exclude_globs):
         return folders
     with closing(ctx.connect()) as conn:
-        row = db.repo_get(conn, repo.id)
-        if row is not None and row.paused:
-            return folders
         grown = [(r["session_id"], db.session_path(r["transcript_path"]))
                  for r in _pause_rows(conn, repo.id) if _grown(conn, r)]
     for session_id, path in grown:

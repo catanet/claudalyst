@@ -390,6 +390,27 @@ class BudgetAndQueueTests(WorkerCase):
         self.assertEqual(self.run_row("job-b")["outcome"], "done")  # the place was free
         self.assertEqual([j["id"] for j in self.pending()], ["job-a"])
 
+    def test_a_worker_stopped_once_an_unfinished_try_is_requeued_holds_no_place(self):
+        cfg = replace(Config(), hourly_job_budget=1)
+        waits = self.env.home / "waits.jsonl"
+        waits.write_bytes(self.transcript.read_bytes())
+        self.append_unfinished(waits)
+        self.enqueue("job-a", created=1.0, session_id="waits", transcript_path=str(waits))
+        self.enqueue("job-b", created=2.0, session_id="other-session")
+        real_requeue = jobs.requeue
+
+        def requeued_then_stopped(*args: Any, **kw: Any) -> bool:
+            real_requeue(*args, **kw)
+            raise SystemExit(1)
+
+        with mock.patch.object(transcript, "TAIL_SCAN_BYTES", 256), \
+                mock.patch.object(jobs, "requeue", requeued_then_stopped), \
+                self.assertRaises(SystemExit):
+            self.work(runner=ScriptedRunner([]), cfg=cfg)
+        self.work(runner=ScriptedRunner([SCREEN_EMPTY]), cfg=cfg)  # the next worker
+        self.assertEqual([j["id"] for j in self.pending()], ["job-a"])  # the place was free
+        self.assertEqual(self.run_row("job-b")["outcome"], "done")
+
     def test_a_place_an_earlier_try_took_stays_when_a_retry_waits_for_an_unfinished_record(
             self):
         cfg = replace(Config(), hourly_job_budget=1)
@@ -398,6 +419,9 @@ class BudgetAndQueueTests(WorkerCase):
         self.enqueue("job-a", created=1.0)
         self.enqueue("job-b", created=2.0, session_id="other-session", transcript_path=str(other))
         self.work(runner=ScriptedRunner([TransientError("down")]), cfg=cfg)  # job-a's place
+        fields = ("started", "finished", "outcome", "reason")
+        taken = [self.run_row("job-a")[f] for f in fields]
+        waited = {j["id"]: j["not_before"] for j in self.pending()}["job-a"]
         retry = self.later(worker.BACKOFF_S[0])
         self.append_unfinished(self.transcript, at=retry())  # still being written at the retry
         runner = ScriptedRunner([SCREEN_EMPTY])
@@ -405,6 +429,9 @@ class BudgetAndQueueTests(WorkerCase):
             self.work(runner=runner, clock=retry, cfg=cfg)
         self.assertEqual(runner.calls, [])  # the hour's place is still job-a's
         self.assertEqual(sorted(j["id"] for j in self.pending()), ["job-a", "job-b"])
+        # The place is the earlier try's, as it was, and the job waits on.
+        self.assertEqual([self.run_row("job-a")[f] for f in fields], taken)
+        self.assertGreater({j["id"]: j["not_before"] for j in self.pending()}["job-a"], waited)
 
     def test_a_ready_retry_holding_a_place_runs_before_an_older_job_without_one(self):
         cfg = replace(Config(), hourly_job_budget=1)

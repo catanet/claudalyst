@@ -403,32 +403,30 @@ def _paused_end(transcript: str, mark: str, end: int, start: int, seen: int,
     when the transcript is smaller now. A record unfinished at the resume was begun while
     paused, so its whole line is paused. The scan reads forward from that byte to the first
     line end, at most `TAIL_SCAN_BYTES` unless `capped` is false (a pause, which has no time
-    budget, reads on to `end`). When that line is not complete within `end`, or the
-    transcript cannot be read, the period ends at `end` and the mark keeps the size for the
-    next measurement. When the line is complete within `end` but its end lies beyond what the
-    scan may read, nothing ends: the period ends at `start` and the mark moves on to the size
-    the scan reached, still inside that line, so the next measurement reads on from there and
-    the lines after it wait, unqueued, until one reaches its end (`enqueue_segment`). A size at
-    or below `start` ends nothing, and the mark goes."""
+    budget, reads on to `end`). When that line is not complete within `end`, the period ends
+    at `end` and the mark keeps the size for the next measurement. When the line is complete
+    within `end` but its end lies beyond what the scan may read, nothing ends: the period ends
+    at `start` and the mark moves on to the size the scan reached, still inside that line, so
+    the next measurement reads on from there and the lines after it wait, unqueued, until one
+    reaches its end (`enqueue_segment`). A size at or below `start` ends nothing, and the mark
+    goes. A transcript the scan cannot read raises `OSError`: the caller leaves the ledger as it
+    is and keeps the mark, which an excluded repository widens (`_unreadable`)."""
     digits = mark[len(_SIZE_AT_RESUME):] if mark.startswith(_SIZE_AT_RESUME) else ""
     limit = min(int(digits), seen) if digits.isascii() and digits.isdigit() else seen
     if limit <= start:
         return start, None
     at = limit - 1  # the last byte seen: its line ends at the first line end from here
     stop = min(end, at + TAIL_SCAN_BYTES) if capped else end
-    try:
-        with open(transcript, "rb") as handle:
-            handle.seek(at)
-            while at < stop:
-                chunk = handle.read(min(RESUME_SCAN_BYTES, stop - at))
-                if not chunk:
-                    break
-                found = chunk.find(b"\n")
-                if found >= 0:
-                    return at + found + 1, None
-                at += len(chunk)
-    except OSError:
-        pass
+    with open(transcript, "rb") as handle:
+        handle.seek(at)
+        while at < stop:
+            chunk = handle.read(min(RESUME_SCAN_BYTES, stop - at))
+            if not chunk:
+                break
+            found = chunk.find(b"\n")
+            if found >= 0:
+                return at + found + 1, None
+            at += len(chunk)
     if stop <= at < end:  # the line ends past what the scan may read: read on from `at` later
         return start, _SIZE_AT_RESUME + str(at)
     return end, _SIZE_AT_RESUME + str(limit)
@@ -556,13 +554,13 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
             # it is queued as usual. A transcript now below the offset was replaced, or shrank
             # and grew: its paused period, measured from its start, is kept for the shrink,
             # and it is declared shorter below.
+            shorter = end < start
             try:
                 seen = os.stat(transcript).st_size
+                cut, left = _paused_end(transcript, mark, end, 0 if shorter else start, seen,
+                                        capped=not before_pause)
             except OSError:
                 return _unreadable(ctx, conn, event, session_id, repo, transcript, reason)
-            shorter = end < start
-            cut, left = _paused_end(transcript, mark, end, 0 if shorter else start, seen,
-                                    capped=not before_pause)
             if left is None:
                 conn.execute("DELETE FROM meta WHERE key = ?", (UNMEASURED + session_id,))
             else:

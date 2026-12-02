@@ -502,10 +502,11 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
             log(paths, "job-lost", job=job.id, step="finish")
     except Exception as exc:
         reason = type(exc).__name__
+        if isinstance(exc, UnfinishedRecord):
+            # Given back before the requeue: a worker that stops in between holds no place.
+            _give_back_place(conn, job.id, before)
         outcome = handle_failure(paths, c, exc, clock(), conn)
-    if outcome == "requeued-unfinished":
-        _give_back_place(conn, job.id, before)
-    elif outcome != "done":
+    if outcome not in ("done", "requeued-unfinished"):
         _finish_run(conn, job.id, outcome, reason, clock())
     log(paths, "job-finished", job=job.id, outcome=outcome, reason=reason)
     return outcome

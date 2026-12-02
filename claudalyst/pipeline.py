@@ -99,7 +99,7 @@ from .accounts import config_root_for
 from .apply import Applied, ApplyContext, apply_operations
 from .condense import Condensed, condense
 from .config import Config
-from .gate import gate, runs_excluded, segment_stats, skip_reason
+from .gate import gate, path_excluded, runs_excluded, segment_stats, skip_reason
 from .identity import Repo, resolve_repo
 from .jobs import Job
 from .knowledge import existing_knowledge
@@ -986,7 +986,8 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     replaced the transcript. The ledger is reset to 0, or past the bytes skipped while paused or
     excluded that the shorter file still holds (`db.ledger_skipped_within`), and the job is
     skipped. The offset and the size are read and measured again under the write lock the reset
-    is written in, so a stretch a resume or a capture skipped meanwhile is never reset below. A
+    is written in, so a stretch a resume or a capture skipped meanwhile is never reset below; a
+    file that grew past the range by then still shrank, and is reset all the same. A
     range that ends before its start over a file that did not shrink holds nothing new and is
     skipped, the ledger untouched. A transcript that cannot be measured now, its last record
     unfinished at or past `transcript.TAIL_SCAN_BYTES` while it is still being written, raises
@@ -998,8 +999,9 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     before that record can end past the offset and hide it.
 
     A job that is skipped because of the repository (it is paused since before the job was
-    created, or excluded: its folder's repository, or the one the folder the session runs in
-    resolves to, `gate.runs_excluded`) commits the ledger to the end of its range, so a later
+    created, or excluded: its folder's repository, the one the folder the session runs in
+    resolves to, `gate.runs_excluded`, or, run against another checkout, the folder it was queued
+    from, `gate.path_excluded`) commits the ledger to the end of its range, so a later
     resume does not learn from that period. A pause found by a segment's apply ends the job
     there: that segment applies nothing, later segments are not run, and the ledger is not
     committed. `RepoMismatch` is raised, with the ledger untouched, when the folder now resolves
@@ -1042,19 +1044,19 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     if size < max(bound, enqueued):
         with db.transaction(conn):
             # Read and measured again under the write lock the reset is written in: a stretch
-            # a resume or a capture skipped meanwhile is kept, never reset below.
+            # a resume or a capture skipped meanwhile is kept, never reset below. A file that
+            # grew past the range since is the shorter one written on: it shrank all the same.
             enqueued = db.ledger_get(conn, session_id).enqueued_offset
             size = complete_size(path, deps.clock, below=max(bound, enqueued))
             stale = stale_generation(conn, job)
-            if size < max(bound, enqueued) and not stale:
+            if not stale:
                 # The next capture queues the replacement from its start, never a skipped
                 # stretch.
                 db.ledger_reset(conn, session_id,
                                 db.ledger_skipped_within(conn, session_id, size))
         if stale:
             return skipped("stale-generation")
-        if size < max(bound, enqueued):
-            return skipped("transcript-shrank")
+        return skipped("transcript-shrank")
     if job.end_offset is not None and job.end_offset < job.start_offset:
         return skipped("no-new-data")  # an inverted range over a file that did not shrink
     end = size if job.end_offset is None else min(job.end_offset, size)
@@ -1071,6 +1073,7 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
         commit(end, db.ledger_get(conn, session_id).record_id)
         return skipped(reason)
 
+    queued = job.cwd  # the checkout the job carries, judged too when another one runs it
     if not Path(job.cwd).is_dir():
         other = _other_checkout(conn, job)
         if other is None:
@@ -1091,6 +1094,10 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     # in (a session start's catch-up, `_other_checkout`): exclusion is judged by the session's.
     if reason is None and runs_excluded(str(path), session_id, deps.cfg.exclude_globs,
                                         resolved={job.cwd: repo}):
+        reason = "excluded"
+    # Run against another checkout, the job still carries its own: judged as a removed checkout
+    # is, by its path and each folder above it.
+    if reason is None and job.cwd != queued and path_excluded(queued, deps.cfg.exclude_globs):
         reason = "excluded"
     if reason is not None:
         return skipped_and_committed(reason)

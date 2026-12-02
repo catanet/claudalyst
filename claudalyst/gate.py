@@ -109,6 +109,14 @@ def has_exclude_globs(exclude_globs: Union[str, Sequence[str]]) -> bool:
     return any(isinstance(g, str) and g.strip() for g in globs)
 
 
+def path_excluded(folder: str, exclude_globs: Union[str, Sequence[str]]) -> bool:
+    """True when `folder` or a folder above it matches an exclude glob, judged without git: the
+    judgment for a folder whose top folder git cannot tell, which may exclude more than git
+    would have."""
+    named = [folder] + [str(parent) for parent in Path(folder).parents]
+    return any(_excluded(Repo("", "path", above, above, None), exclude_globs) for above in named)
+
+
 def runs_excluded(transcript_path: str, session_id: str,
                   exclude_globs: Union[str, Sequence[str]], timeout: Optional[float] = None,
                   known: Optional[Dict[str, bool]] = None,
@@ -118,10 +126,13 @@ def runs_excluded(transcript_path: str, session_id: str,
     read) resolves now to an excluded repository. A session is picked by its repository, which
     two checkouts of it share, so only its own folder tells whether it runs in one excluded by
     its path. A folder that is gone (a removed checkout) has no top folder git can tell, so it
-    counts as excluded, with no git call, when it or a folder above it matches an exclude glob,
-    which may exclude more than git would have (a glob on the repository's identity matches
-    every checkout of it alike, so the caller's own repository answers for that). False when no
-    folder is named, and without exclude globs, when nothing is read and git never runs.
+    counts as excluded, with no git call, when it or a folder above it matches an exclude glob
+    (`path_excluded`), which may exclude more than git would have (a glob on the repository's
+    identity matches every checkout of it alike, so the caller's own repository answers for
+    that). A folder that exists but for which git gives no top folder (git failed or timed out,
+    or the folder lies in no repository) is judged by its path and the folders above it too.
+    False when no folder is named, and without exclude globs, when nothing is read and git
+    never runs.
     `known` keeps, per folder, what was found, so git runs once for each; a caller may seed it
     with a folder it already judged. `resolved` keeps, per folder, what git resolved it to, read
     before git runs. `timeout` bounds each git call, `identity.resolve_repo`'s own
@@ -135,8 +146,7 @@ def runs_excluded(transcript_path: str, session_id: str,
     if known is not None and folder in known:
         return known[folder]
     if not os.path.isdir(folder):  # a removed checkout: only a path glob can tell
-        named = [folder] + [str(parent) for parent in Path(folder).parents]
-        found = any(_excluded(Repo("", "path", above, above, None), globs) for above in named)
+        found = path_excluded(folder, globs)
     else:  # git's own timeout per call (`resolve_repo`) unless the caller gives one
         repo = resolved.get(folder) if resolved is not None else None
         if repo is None:
@@ -144,7 +154,9 @@ def runs_excluded(transcript_path: str, session_id: str,
                     else resolve_repo(folder, timeout=timeout))
             if resolved is not None:
                 resolved[folder] = repo
-        found = _excluded(repo, globs)
+        # A plain-path answer without a git folder: git told no top folder.
+        found = _excluded(repo, globs) or (repo.kind == "path" and repo.common_dir is None
+                                           and path_excluded(folder, globs))
     if known is not None:
         known[folder] = found
     return found

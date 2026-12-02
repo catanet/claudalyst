@@ -1141,6 +1141,26 @@ class TestCapture(HookCase):
         with closing(self.te.conn()) as conn:
             self.assertIsNone(db.meta_get(conn, hook.UNMEASURED + "s1"))
 
+    def test_a_marked_line_the_scan_cannot_read_keeps_the_mark_and_offset(self) -> None:
+        repo, _ = self.repo("a")
+        path = self.transcript("s1", 1)
+        head = path.stat().st_size
+        paused = '{"type": "user", "n": "begun while paused"}\n'
+        with open(str(path), "a", encoding="utf-8") as handle:  # then a line after the resume
+            handle.write(paused + '{"type": "user", "n": 9}\n')
+        with closing(self.te.conn()) as conn:  # the resume saw the paused line begun
+            db.ledger_mark_enqueued(conn, "s1", head)
+            db.meta_set(conn, hook.UNMEASURED + "s1", "size=%d" % (head + 5))
+        payload = self.payload(repo, "s1", path)
+        with mock.patch("claudalyst.hook.open", side_effect=OSError(), create=True):
+            self.capture(payload)
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.enqueued_offset("s1"), head)
+        self.capture(payload)  # readable again: only the paused line is skipped
+        (job,) = self.pending()
+        self.assertEqual((job["start_offset"], job["end_offset"]),
+                         (head + len(paused), complete_size(path)))
+
     def test_an_excluded_capture_skips_what_follows_a_held_mark_however_far_it_reads(
             self) -> None:
         """A mark held back by a line ending past the scan cap never keeps an excluded

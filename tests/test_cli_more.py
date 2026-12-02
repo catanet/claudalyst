@@ -458,6 +458,51 @@ class CaptureTest(MoreCase):
         self.assertEqual([j["cwd"] for j in self.pending()], [str(included)])
         self.assertEqual(under_lock, [])
 
+    def test_a_pause_that_first_finds_its_repository_paused_runs_git_before_its_lock(self):
+        included, private, repo_id = self.two_checkouts()
+        _, path = self.known_session(included, repo_id)
+        self.cwd = str(private)
+        self.assertEqual(self.run_cli("pause")[0], 0)
+        real_look = cli._folders_before_pause
+        held = []  # type: List[bool]
+        under_lock = []  # type: List[str]
+        real_transaction = db.transaction
+
+        def write_on() -> None:
+            with open(str(path), "ab") as handle:
+                handle.write(b'{"type": "summary"}\n')
+
+        def then_resumed(*args: Any) -> Dict[str, Repo]:
+            found = real_look(*args)  # found it paused
+            self.assertEqual(self.run_cli("resume")[0], 0)  # ended before this pause's lock
+            write_on()
+            return found
+
+        write_on()  # the session has grown when the pause first looks
+
+        @contextmanager
+        def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+            held.append(True)
+            try:
+                with real_transaction(conn):
+                    yield conn
+            finally:
+                held.pop()
+
+        def watched(real: Callable[..., Repo]) -> Callable[..., Repo]:
+            def resolve(folder: str, *args: Any, **kw: Any) -> Repo:
+                if held:
+                    under_lock.append(folder)
+                return real(folder, *args, **kw)
+            return resolve
+
+        with mock.patch.object(cli, "_folders_before_pause", then_resumed), \
+                mock.patch.object(db, "transaction", transaction), \
+                mock.patch.object(gate, "resolve_repo", watched(gate.resolve_repo)), \
+                mock.patch.object(cli, "resolve_repo", watched(cli.resolve_repo)):
+            self.assertEqual(self.run_cli("pause")[0], 0)
+        self.assertEqual(under_lock, [])
+
     def test_a_pause_runs_git_once_for_a_folder_a_session_moved_to_after_its_first_look(self):
         included, private, repo_id = self.two_checkouts()
         builder, path = self.known_session(included, repo_id)
@@ -882,10 +927,9 @@ class PauseTest(MoreCase):
             with open(str(path), "ab") as handle:  # written after the resume
                 handle.write(b'{"type": "summary"}\n')
             self.assertEqual(self.run_cli("capture")[0], 0)
-        (start, end), after = self.session_ranges(builder.session_id)
+        before, after = self.session_ranges(builder.session_id)
         # The worker reads every record complete before the pause, and nothing more.
-        self.assertEqual(start, 0)
-        self.assertEqual(transcript.parse(path, start, end).end_offset, written)
+        self.assertEqual(before, (0, written))
         self.assertEqual(after, (paused, complete_size(path)))
 
     def test_a_pause_queues_the_records_before_one_unfinished_past_the_scan_cap(self):
@@ -967,10 +1011,12 @@ class PauseTest(MoreCase):
             self.assertEqual(self.run_cli("resume")[0], 0)
             with open(str(path), "ab") as handle:
                 handle.write(line[cut:] + after)
-            self.run_cli("capture")
+        self.assertEqual(self.run_cli("capture")[0], 0)  # its scan reaches the line's end
         ended = begun + len(line)
         for start, end in self.session_ranges(builder.session_id):
             self.assertTrue(end <= begun or start >= ended, (start, end))
+        # What follows the line is queued: only delayed, never lost.
+        self.assertEqual(self.session_ranges(builder.session_id)[-1], (ended, complete_size(path)))
 
     def pause_unable_to_measure(self) -> None:
         """Pause while no transcript can be measured, so the pause queues nothing."""

@@ -317,6 +317,19 @@ class RunsExcludedCase(Sealed):
             self.assertTrue(gate.runs_excluded(path, "s1", [str(checkout)]))
             self.assertFalse(gate.runs_excluded(path, "s1", [str(self.te.home / "kept" / "*")]))
 
+    def test_a_folder_git_tells_no_top_folder_for_is_judged_by_path_globs_on_its_parents(self):
+        checkout = self.te.home / "proj"
+        folder = str(checkout / "src")
+        path = self.session_in(folder)
+        (checkout / "src").mkdir(parents=True)
+        no_top = Repo("r1", "path", folder, folder, None)  # git failed or timed out
+        with mock.patch.object(gate, "resolve_repo", return_value=no_top):
+            self.assertTrue(gate.runs_excluded(path, "s1", [str(checkout)]))
+            self.assertFalse(gate.runs_excluded(path, "s1", [str(self.te.home / "kept" / "*")]))
+        own = Repo("r2", "path", folder, folder, folder + "/.git")  # its own repository
+        with mock.patch.object(gate, "resolve_repo", return_value=own):
+            self.assertFalse(gate.runs_excluded(path, "s1", [str(checkout)]))
+
     def record(self, folder: str, pad: int = 0) -> str:
         return json.dumps({"type": "user", "cwd": folder, "sessionId": "s1",
                            "pad": "x" * pad}) + "\n"

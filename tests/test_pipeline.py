@@ -759,6 +759,23 @@ class TranscriptStateTest(PipelineCase):
         self.assertEqual((entry.offset, entry.enqueued_offset), (0, size + 500))
         self.assertEqual(db.ledger_generation(self.conn, builder.session_id), generation)
 
+    def test_a_shrink_found_first_is_reset_when_the_file_grew_past_the_range_since(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        size = transcript.complete_size(path)
+        db.ledger_mark_enqueued(self.conn, builder.session_id, size + 500)
+        job = self.job(builder, path, start=0, end=size + 500)
+        generation = db.ledger_generation(self.conn, builder.session_id)
+        # The shorter file's unfinished record ends past the range before the locked check.
+        with mock.patch.object(pipeline, "complete_size", side_effect=[size, size + 600]):
+            results = pipeline.process_job(job, self.deps([]))
+        self.assertEqual([(r.status, r.reason) for r in results],
+                         [("skipped", "transcript-shrank")])
+        entry = db.ledger_get(self.conn, builder.session_id)
+        self.assertEqual((entry.offset, entry.enqueued_offset), (0, 0))
+        self.assertGreater(db.ledger_generation(self.conn, builder.session_id), generation)
+        self.assertEqual(self.runner.calls, [])
+
     def test_a_capture_that_measures_a_grown_transcript_meanwhile_is_no_shrink(self):
         builder, _ = control_correction(str(self.proj))
         path = self.session(builder)
@@ -843,6 +860,19 @@ class TranscriptStateTest(PipelineCase):
         results = pipeline.process_job(self.job(builder, path, cwd=str(tree)), deps)
         self.assertNotEqual([r.reason for r in results], ["repo-missing"])
         self.assertTrue(self.runner.calls)
+        self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
+
+    def test_a_job_run_against_another_checkout_still_skips_its_own_excluded_one(self):
+        builder, _ = control_correction(str(self.proj))  # the session runs in an included one
+        path = self.session(builder)
+        tree = fake_worktree(self.proj, self.env.home / "tree")
+        self.record_checkout(self.proj)
+        shutil.rmtree(tree)
+        cfg = dataclasses.replace(Config(), exclude_globs=(str(tree),))
+        results = pipeline.process_job(self.job(builder, path, cwd=str(tree)),
+                                       self.deps([screen_answer()], cfg))
+        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "excluded")])
+        self.assertEqual(self.runner.calls, [])
         self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
 
     def test_a_recorded_checkout_of_another_repository_is_not_used(self):
