@@ -75,7 +75,7 @@ _GROUPS: Dict[str, Dict[str, _Command]] = {
         "uninstall": _Command("Uninstall user and local copies of the plugin.", ("[--purge] [--yes]",),
                               (("--purge", "Also delete Claudalyst's stored learnings."),
                                ("--yes", "Skip the confirmation prompt. Required outside a terminal."))),
-        "purge": _Command("Delete Claudalyst's store and the learned files it owns.", ("--yes",),
+        "purge": _Command("Delete Claudalyst's store and the learned files it can safely remove.", ("--yes",),
                           (("--yes", "Required. Confirm deletion."),)),
         "help": _Command("Show help for all commands or one command.", ("[COMMAND]",),
                          (("COMMAND", "Command to look up, for example update."),)),

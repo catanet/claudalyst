@@ -1932,7 +1932,7 @@ def _lifecycle_command(command: str, args: Sequence[str], env: Mapping[str, str]
         if not (_is_terminal(stdin) and _is_terminal(stdout)):
             raise review.Refused("needs-yes")
         say("Uninstall Claudalyst")
-        say("  Delete Claudalyst's store and the learned files it owns." if purge else
+        say("  Delete Claudalyst's store and the learned files it can safely remove." if purge else
             "  Keep what Claudalyst learned in " + _shown_path(root, home))
         stdout.write("\nContinue? [y/N] ")
         stdout.flush()
