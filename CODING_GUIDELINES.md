@@ -46,11 +46,12 @@ Keep their running time in mind: a hook's cost is paid on every session, by ever
 
 ## 6. Portability
 
-- Python 3.9 or newer, standard library only, at runtime and in tests.
-- No syntax newer than 3.9: no `match`, and no `X | Y` unions evaluated at runtime. Use `typing.Optional`, `List` and `Dict`.
+- Python 3.9 or newer is supported and 3.11 or newer is recommended; standard library only, at runtime and in tests.
+- No syntax or standard-library feature newer than 3.9: no `match`, and no `X | Y` unions evaluated at runtime. Use `typing.Optional`, `List` and `Dict`. Pyright targets 3.9, so it reports anything newer.
 - Use `pathlib` for paths, and open text files with `encoding="utf-8"`.
 - Run `subprocess` with argument lists, never `shell=True`.
 - No `fork` and no `fcntl`. A POSIX-only call sits behind an `os.name == "nt"` or `sys.platform` check.
+  - One exception is approved: the store-lifetime lock in `lifetime.py` holds an `flock` for the whole life of a purge. It imports `fcntl` inside the function that needs it. It goes without the OS lock only where locking is unsupported (no `fcntl` module, or `EOPNOTSUPP`). Any other error counts as held: purge refuses, and an operation backs off while a purge's exclusive lock file is there and its process is not known to be gone.
 - The launcher, `hooks/launch.sh`, is POSIX `sh`, not Bash.
 
 ## 7. Types

@@ -1,0 +1,11 @@
+{
+  "name": "claudalyst",
+  "owner": {"name": "Catalyst", "email": "catanet@pm.me"},
+  "plugins": [
+    {
+      "name": "claudalyst",
+      "source": "./",
+      "description": "Learns rules and skills from your sessions and keeps them current."
+    }
+  ]
+}

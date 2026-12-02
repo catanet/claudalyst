@@ -36,7 +36,7 @@ python3 -m unittest tests.test_sync.<Class>.<test> -v   # one test
 npx --yes pyright@1.1.414                               # the type check (needs Node.js)
 ```
 
-- **Python versions.** Run the suite on Python 3.9, the oldest supported version, and on a current one. A syntax or library feature newer than 3.9 fails on 3.9 even when it passes on yours.
+- **Python versions.** Python 3.9 is the oldest supported version and 3.11 the recommended one. Run the suite on 3.9 (for example `uv run --python 3.9 python -m unittest discover -s tests`) and on a current Python: a syntax or library feature newer than 3.9 fails there even when it passes on yours. CI runs 3.9 and the newest release.
 - **Pyright.** The check runs in standard mode, configured in `pyrightconfig.json`. The version is pinned so every contributor and the editor's Pylance give the same result. It must report 0 errors.
 - **Isolation.** The suite is sealed. It never touches your real store, your home folder, your Claude Code configuration or this repository's own `.git/`, and it never starts the real `claude`. A test that does any of these is a bug.
 
@@ -50,7 +50,7 @@ Installing a development build makes it learn in every repository you open. Keep
 4. **Work in a scratch repository**, not a real project.
 5. **Watch what happens:** `status`, `review` and the store's `logs/claudalyst.log`.
 
-Remove it afterwards with `purge --yes` (it acts on the store `CLAUDALYST_HOME` names) and `/plugin uninstall claudalyst@claudalyst`.
+Remove it afterward with `purge --yes` (it acts on the store `CLAUDALYST_HOME` names) and `/plugin uninstall claudalyst@claudalyst`.
 
 ## Project layout
 

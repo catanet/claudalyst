@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://docs.coderabbit.ai/schema/schema.v3.json
 # CodeRabbit configuration (V3). Reference: https://docs.coderabbit.ai/reference/configuration-v3
 #
-# Claudalyst is a Claude Code plugin (Python 3.9+, standard library only) that learns rules and
+# Claudalyst is a Claude Code plugin (Python 3.9+ supported, 3.11+ recommended; standard library only) that learns rules and
 # skills from session transcripts. Its guarantees are stated in README.md, SECURITY.md and
 # CODING_GUIDELINES.md and pinned by the test suite and Pyright (see .github/workflows/ci.yml).
 # Review guidance lives in .coderabbit/instructions/; there are no custom checks in this file.

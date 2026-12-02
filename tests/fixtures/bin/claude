@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Stub `claude` for tests: prints a canned print-mode envelope, driven by environment."""
+import json
+import os
+import sys
+import time
+
+stdin = sys.stdin.read()
+mode = os.environ.get("CLAUDALYST_STUB_MODE", "success")
+log = os.environ.get("CLAUDALYST_STUB_LOG")
+index = 0
+if log:
+    if os.path.exists(log):
+        with open(log, encoding="utf-8") as fh:
+            index = sum(1 for _ in fh)
+    keys = ("CLAUDALYST_WORKER", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_EFFORT_LEVEL")
+    with open(log, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps({
+            "argv": sys.argv[1:], "stdin": stdin, "cwd": os.getcwd(),
+            "pid": os.getpid(),
+            "CLAUDALYST_WORKER": os.environ.get("CLAUDALYST_WORKER"),
+            "CLAUDE_CONFIG_DIR": os.environ.get("CLAUDE_CONFIG_DIR"),
+            "env": {k: os.environ.get(k) for k in keys}}) + "\n")
+
+if mode == "slow":
+    time.sleep(30)
+elif mode in ("flood-stdout", "flood-stderr"):
+    out = sys.stdout if mode == "flood-stdout" else sys.stderr
+    try:
+        for _ in range(64):
+            out.write("x" * 4096)
+            out.flush()
+    except OSError:
+        pass
+    time.sleep(30)
+elif mode == "malformed":
+    print("this is not json {")
+elif mode == "usage-limit":
+    reset = int(time.time()) + 3600
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": True,
+                      "api_error_status": 429,
+                      "result": "Claude AI usage limit reached|%d" % reset}))
+    sys.exit(1)
+else:
+    answers = json.loads(os.environ.get("CLAUDALYST_STUB_ANSWERS", "[]"))
+    answer = answers[index] if index < len(answers) else {}
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
+                      "result": json.dumps(answer), "structured_output": answer}))
