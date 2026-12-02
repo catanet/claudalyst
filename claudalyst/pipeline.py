@@ -260,7 +260,17 @@ class Deps:
 class RepoMismatch(Exception):
     """The repository resolved from the job's folder is not the job's repository.
 
-    The worker retries the job; the ledger is left as it was.
+    The worker handles it as a missing checkout (`CheckoutMissing`); the ledger is left as it
+    was.
+    """
+
+
+class CheckoutMissing(FileNotFoundError):
+    """The job's folder is gone and no other recorded checkout of its repository is usable.
+
+    The worker requeues the job without counting an attempt until the job is
+    `worker.CHECKOUT_WAIT_S` old, then counts it as any other failure; the ledger is left as
+    it was.
     """
 
 
@@ -932,11 +942,18 @@ def _recorded_checkouts(conn: Any, repo_id: str) -> List[str]:
     return list(dict.fromkeys(roots))
 
 
-def _other_checkout(conn: Any, job: Job) -> Optional[str]:
+def _other_checkout(conn: Any, job: Job, exclude_globs: Sequence[str]) -> Optional[str]:
     """Another recorded checkout of the job's repository (`_recorded_checkouts`) that exists
-    now and, resolved again, is that repository."""
+    now, resolved again, is that repository and is not excluded by its root, judged as
+    `skip_reason` judges a checkout. An exclusion by the repository's identity covers every
+    checkout of it alike, so it is left to the caller's judgment of the checkout returned."""
     for root in _recorded_checkouts(conn, job.repo_id):
-        if root != job.cwd and Path(root).is_dir() and resolve_repo(root).id == job.repo_id:
+        if root == job.cwd or not Path(root).is_dir():
+            continue
+        repo = resolve_repo(root)
+        by_root = dataclasses.replace(repo, identity=repo.root)  # its root alone
+        if (repo.id == job.repo_id
+                and skip_reason({}, None, by_root, False, exclude_globs) is None):
             return root
     return None
 
@@ -972,11 +989,17 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     there, as a pause found by the apply does.
 
     A job whose working folder is gone runs against another recorded checkout of the same
-    repository (its `repos` root, or one with learned-folder rows or proposals) that exists now
-    and still resolves to it; with none, it raises `FileNotFoundError` like a missing
-    transcript, so a removed worktree or a checkout that is moved away for a while never loses the
-    range. A working folder that now resolves to another repository (its path was reused) runs
-    the same way against such a checkout.
+    repository (its `repos` root, or one with learned-folder rows or proposals) that exists now,
+    still resolves to it and is not excluded by its root, so an excluded checkout never skips
+    the range of an included one. With none, it raises `CheckoutMissing` with the ledger
+    untouched, and the worker requeues it without counting an attempt or taking a place in the
+    hourly budget: the range of a removed worktree or of a checkout moved away for a while
+    waits up to `worker.CHECKOUT_WAIT_S` from the job's creation for a checkout to come back,
+    then the job counts as a failure. A working folder that now resolves to another repository
+    (its path was reused) runs the same way against such a checkout; with none, it raises
+    `RepoMismatch` (below), which the worker handles as a missing checkout. A gone or reused
+    working folder that is itself excluded by its path or a folder above it
+    (`gate.path_excluded`) is skipped as excluded without looking for another.
 
     A transcript whose complete size, measured when the job runs, is below the range's start,
     below the end of a range that does not end before its start, or below the ledger's
@@ -1000,12 +1023,13 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
 
     A job that is skipped because of the repository (it is paused since before the job was
     created, or excluded: its folder's repository, the one the folder the session runs in
-    resolves to, `gate.runs_excluded`, or, run against another checkout, the folder it was queued
-    from, `gate.path_excluded`) commits the ledger to the end of its range, so a later
+    resolves to, `gate.runs_excluded`, or a gone or reused folder it was queued from, before any
+    other checkout is sought, `gate.path_excluded`) commits the ledger to the end of its range, so a later
     resume does not learn from that period. A pause found by a segment's apply ends the job
     there: that segment applies nothing, later segments are not run, and the ledger is not
     committed. `RepoMismatch` is raised, with the ledger untouched, when the folder now resolves
-    to another repository and no other recorded checkout of the job's repository does.
+    to another repository and no other recorded checkout of the job's repository that is not
+    excluded by its root does.
 
     A segment's apply records in the same transaction that this job applied part of its work,
     and a commit that ends the job (of its range, or of a skip because of the repository) that
@@ -1073,15 +1097,19 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
         commit(end, db.ledger_get(conn, session_id).record_id)
         return skipped(reason)
 
-    queued = job.cwd  # the checkout the job carries, judged too when another one runs it
+    queued = job.cwd  # the checkout the job carries, judged by its path before another runs it
     if not Path(job.cwd).is_dir():
-        other = _other_checkout(conn, job)
+        if path_excluded(queued, deps.cfg.exclude_globs):
+            return skipped_and_committed("excluded")  # a removed excluded checkout
+        other = _other_checkout(conn, job, deps.cfg.exclude_globs)
         if other is None:
-            raise FileNotFoundError("checkout missing")
+            raise CheckoutMissing("checkout missing")
         job = dataclasses.replace(job, cwd=other)
     repo = resolve_repo(job.cwd)
     if repo.id != job.repo_id:
-        other = _other_checkout(conn, job)
+        if path_excluded(queued, deps.cfg.exclude_globs):
+            return skipped_and_committed("excluded")  # a reused excluded checkout path
+        other = _other_checkout(conn, job, deps.cfg.exclude_globs)
         if other is not None:
             job = dataclasses.replace(job, cwd=other)
             repo = resolve_repo(other)
@@ -1094,10 +1122,6 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     # in (a session start's catch-up, `_other_checkout`): exclusion is judged by the session's.
     if reason is None and runs_excluded(str(path), session_id, deps.cfg.exclude_globs,
                                         resolved={job.cwd: repo}):
-        reason = "excluded"
-    # Run against another checkout, the job still carries its own: judged as a removed checkout
-    # is, by its path and each folder above it.
-    if reason is None and job.cwd != queued and path_excluded(queued, deps.cfg.exclude_globs):
         reason = "excluded"
     if reason is not None:
         return skipped_and_committed(reason)

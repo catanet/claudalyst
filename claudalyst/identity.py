@@ -14,13 +14,15 @@ from claudalyst.git import run_git
 class Repo:
     """A repository. `root` and `common_dir` are the real paths (a name that is not valid
     UTF-8 keeps its escaped bytes) and are the ones to open. Text written to a database
-    or a file goes through `storable`, which is lossy and never read back as a path."""
+    or a file goes through `storable`, which is lossy and never read back as a path.
+    `git_top` is false when git gave no top folder (`root` is then the folder asked from)."""
 
     id: str
     kind: str  # "remote" | "root-commit" | "path"
     identity: str
     root: str
     common_dir: Optional[str]
+    git_top: bool = True
 
     @property
     def stored_identity(self) -> str:
@@ -116,8 +118,9 @@ def _path_identity(path: str) -> str:
     return real.casefold() if _folds_case(real) else real
 
 
-def _repo(identity: str, kind: str, root: str, common_dir: Optional[str]) -> Repo:
-    return Repo(repo_id_for(identity), kind, identity, root, common_dir)
+def _repo(identity: str, kind: str, root: str, common_dir: Optional[str],
+          git_top: bool = True) -> Repo:
+    return Repo(repo_id_for(identity), kind, identity, root, common_dir, git_top)
 
 
 def inside(root: str, folder: str) -> bool:
@@ -138,7 +141,7 @@ def resolve_repo(cwd: str, git: Callable[..., Optional[str]] = run_git,
     top = git(cwd, "rev-parse", "--show-toplevel", timeout=timeout)
     if not top:
         identity = _path_identity(cwd)
-        return _repo(identity, "path", os.path.realpath(cwd), None)
+        return _repo(identity, "path", os.path.realpath(cwd), None, git_top=False)
     root = os.path.realpath(top)
     common = git(cwd, "rev-parse", "--git-common-dir", timeout=timeout)
     common_dir = os.path.realpath(os.path.join(cwd, common)) if common else None

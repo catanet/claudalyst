@@ -13,11 +13,16 @@ bound, does a segment job whose transcript cannot be measured now because its la
 unfinished at or past the scan cap while it is still being written
 (`transcript.UnfinishedRecord`): its range waits, on the backoff steps, for that record to end
 or the file to sit idle (`transcript.TAIL_IDLE_S`), is never dropped for it, and such a try,
-which never reaches the model, takes no place in the hourly budget (`_give_back_place`). Any
-other failure counts an attempt and requeues, and after `MAX_RETRIES` retries the job is
-dropped. The retry counter that picks the backoff step lives in the job's payload. A usage limit
-applies to the whole account: it ends the loop and sets an account-wide cooldown (a `meta` key)
-that every worker of the account checks before it claims. A transient failure ends the loop too.
+which never reaches the model, takes no place in the hourly budget (`_give_back_place`). A
+segment job whose checkout is missing (`pipeline.CheckoutMissing`: its folder is gone, or
+`pipeline.RepoMismatch`: it now resolves to another repository, and no other recorded checkout
+is usable) waits the same way, never reaching the model and taking no place in the budget,
+until it is `CHECKOUT_WAIT_S` old (from `job.created`, judged by the worker's clock); after
+that it counts as any other failure. Any other failure counts an attempt and requeues, and
+after `MAX_RETRIES` retries the job is dropped. The retry counter that picks the backoff step
+lives in the job's payload. A usage limit applies to the whole account: it ends the loop and
+sets an account-wide cooldown (a `meta` key) that every worker of the account checks before it
+claims. A transient failure ends the loop too.
 The hourly budget counts distinct jobs, not model calls: a job that is retried keeps one run
 row, which does not count against its own retry, and is claimed before the jobs that have no
 place in the budget yet.
@@ -92,6 +97,8 @@ STORE_BUSY_TIMEOUT_S = 30.0
 # A requeue never asks for more than the queue accepts (jobs caps not_before at one day).
 MAX_DELAY_S = min(MAX_RETRY_AFTER, jobs.MAX_NOT_BEFORE_AHEAD_S)
 WAIT_S = 60.0  # how long a job waits for an earlier range of its session
+# How long after its creation a segment job waits, without counting attempts, for its checkout.
+CHECKOUT_WAIT_S = 7 * 24 * 3600.0
 
 
 class LockLost(RunnerError):
@@ -155,8 +162,9 @@ def _give_back_place(conn: sqlite3.Connection, job_id: str,
                      before: Optional[sqlite3.Row]) -> None:
     """Put the job's run row back as it was before `start_run` (`before`; None: it had none),
     for a try that never reached the model: its transcript could not be measured yet
-    (`transcript.UnfinishedRecord`, raised before the pipeline changes anything). So the try
-    takes no place in the hourly budget, while a place an earlier try of the job took stays."""
+    (`transcript.UnfinishedRecord`) or its checkout is missing (`_waits_for_checkout`), both
+    raised before the pipeline changes anything. So the try takes no place in the hourly
+    budget, while a place an earlier try of the job took stays."""
     with db.transaction(conn):
         if before is None:
             conn.execute("DELETE FROM runs WHERE job_id = ?", (job_id,))
@@ -328,14 +336,24 @@ def _record_drop(conn: sqlite3.Connection, job: jobs.Job, reason: str, now: floa
                           reason, now)
 
 
+def _waits_for_checkout(job: jobs.Job, exc: Exception, now: float) -> bool:
+    """True when a segment job failed because its checkout is missing
+    (`pipeline.CheckoutMissing`, `pipeline.RepoMismatch`) and, judged at `now`, it is less than
+    `CHECKOUT_WAIT_S` old: the try waits for the checkout without counting an attempt."""
+    return (job.kind == "segment"
+            and isinstance(exc, (pipeline.CheckoutMissing, pipeline.RepoMismatch))
+            and now - job.created < CHECKOUT_WAIT_S)
+
+
 def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: float,
                    conn: Optional[sqlite3.Connection] = None) -> str:
     """Apply the retry policy to a failed claim.
 
-    Returns "requeued-usage", "requeued-transient", "requeued-unfinished", "requeued-lock",
-    "retry", "dropped", or "lost" when another worker now owns the job. With conn, a job to
-    drop has its decision recorded (`_record_drop`) before its file is removed, and a usage
-    limit sets the account's cooldown."""
+    Returns "requeued-usage", "requeued-transient", "requeued-unfinished", "requeued-checkout"
+    (a missing checkout, `_waits_for_checkout`), "requeued-lock", "retry", "dropped", or "lost"
+    when another worker now owns the job. With conn, a job to drop has its decision recorded
+    (`_record_drop`) before its file is removed, and a usage limit sets the account's
+    cooldown."""
     job = c.job
     if isinstance(exc, LockLost):
         if jobs.requeue(paths, c, now, count_attempt=False):
@@ -348,7 +366,8 @@ def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: floa
     transient = isinstance(exc, TransientError) and transients < MAX_TRANSIENT
     # The transcript cannot be measured until its last record ends: never a reason to drop.
     unfinished = isinstance(exc, UnfinishedRecord)
-    free = usage or transient or unfinished  # no attempt is counted
+    checkout = _waits_for_checkout(job, exc, now)
+    free = usage or transient or unfinished or checkout  # no attempt is counted
     if not free and job.attempts >= MAX_RETRIES:
         if conn is not None:
             _record_drop(conn, job, type(exc).__name__, now)
@@ -365,7 +384,8 @@ def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: floa
     if jobs.requeue(paths, c, not_before, count_attempt=not free):
         outcome = ("requeued-usage" if usage
                    else "requeued-transient" if transient
-                   else "requeued-unfinished" if unfinished else "retry")
+                   else "requeued-unfinished" if unfinished
+                   else "requeued-checkout" if checkout else "retry")
         log(paths, "job-requeued", job=job.id, outcome=outcome, reason=type(exc).__name__)
         if usage and conn is not None:
             db.meta_set(conn, _cooldown_key(job.account), repr(not_before))
@@ -485,6 +505,7 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
             log(paths, "job-lost", job=job.id, step="requeue")
         return "budget"
     reason = None  # type: Optional[str]
+    given_back = False
     try:
         if job.kind == "merge":
             upkeep.process_merge(job, deps)
@@ -502,11 +523,13 @@ def _run_job(paths: StorePaths, conn: sqlite3.Connection, deps: pipeline.Deps, c
             log(paths, "job-lost", job=job.id, step="finish")
     except Exception as exc:
         reason = type(exc).__name__
-        if isinstance(exc, UnfinishedRecord):
+        failed = clock()  # one time for both, so the give-back and the requeue agree
+        if isinstance(exc, UnfinishedRecord) or _waits_for_checkout(job, exc, failed):
             # Given back before the requeue: a worker that stops in between holds no place.
             _give_back_place(conn, job.id, before)
-        outcome = handle_failure(paths, c, exc, clock(), conn)
-    if outcome not in ("done", "requeued-unfinished"):
+            given_back = True
+        outcome = handle_failure(paths, c, exc, failed, conn)
+    if outcome != "done" and not given_back:  # a run given back stays as it was, lost or not
         _finish_run(conn, job.id, outcome, reason, clock())
     log(paths, "job-finished", job=job.id, outcome=outcome, reason=reason)
     return outcome
@@ -663,6 +686,7 @@ def _run_worker(paths: StorePaths, env: Mapping[str, str], account: str,
             slot.release()
         log(paths, "worker-finished", reason=reason, jobs=sum(counts.values()),
             done=counts["done"], retried=(counts["retry"] + counts["requeued-usage"]
-                     + counts["requeued-transient"] + counts["requeued-unfinished"]),
+                     + counts["requeued-transient"] + counts["requeued-unfinished"]
+                     + counts["requeued-checkout"]),
             dropped=counts["dropped"])
     return 0

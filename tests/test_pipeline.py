@@ -584,8 +584,9 @@ class TranscriptStateTest(PipelineCase):
         builder, _ = control_correction(str(self.proj))
         job = self.job(builder, self.folder / "gone.jsonl", end=100)
         deps = self.deps([])
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaises(FileNotFoundError) as caught:
             pipeline.process_job(job, deps)
+        self.assertNotIsInstance(caught.exception, pipeline.CheckoutMissing)  # it counts
         self.assertEqual(self.ledger_rows(), 0)
         self.assertEqual(self.runner.calls, [])
 
@@ -839,12 +840,12 @@ class TranscriptStateTest(PipelineCase):
         rows = materialized.Rows(self.conn, self.repo.id, str(root))
         rows.put(materialized.Row("item-1", "learned-x", "h", 1, {}, materialized.DONE))
 
-    def test_a_missing_working_folder_with_no_other_checkout_is_a_counted_failure(self):
+    def test_a_missing_working_folder_with_no_other_checkout_is_a_missing_checkout(self):
         builder, _ = control_correction(str(self.proj))
         path = self.session(builder)
         deps = self.deps([])
         job = self.job(builder, path, cwd=str(self.env.home / "deleted"))
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaises(pipeline.CheckoutMissing):
             pipeline.process_job(job, deps)
         self.assertEqual(self.ledger_rows(), 0)
         self.assertEqual(self.runner.calls, [])
@@ -875,13 +876,81 @@ class TranscriptStateTest(PipelineCase):
         self.assertEqual(self.runner.calls, [])
         self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
 
+    def test_a_gone_checkout_below_an_excluded_folder_is_skipped_without_a_substitute(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        outer = self.env.home / "outer"
+        cfg = dataclasses.replace(Config(), exclude_globs=(str(outer),))
+        results = pipeline.process_job(self.job(builder, path, cwd=str(outer / "tree")),
+                                       self.deps([screen_answer()], cfg))
+        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "excluded")])
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
+
+    def test_a_gone_checkout_of_a_repository_excluded_by_identity_is_skipped(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        tree = fake_worktree(self.proj, self.env.home / "tree")
+        self.record_checkout(self.proj)
+        shutil.rmtree(tree)
+        cfg = dataclasses.replace(Config(), exclude_globs=("example.test/*",))
+        results = pipeline.process_job(self.job(builder, path, cwd=str(tree)),
+                                       self.deps([screen_answer()], cfg))
+        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "excluded")])
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
+
+    def test_a_checkout_excluded_by_its_path_never_runs_an_included_ones_job(self):
+        tree = fake_worktree(self.proj, self.env.home / "tree")
+        builder, _ = control_correction(str(tree))  # the session runs in the included one
+        path = self.session(builder)
+        self.record_checkout(self.proj)
+        shutil.rmtree(tree)
+        cfg = dataclasses.replace(Config(), exclude_globs=(str(self.proj),))
+        with self.assertRaises(pipeline.CheckoutMissing):
+            pipeline.process_job(self.job(builder, path, cwd=str(tree)),
+                                 self.deps([screen_answer()], cfg))
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(self.ledger_offset(builder), 0)
+
+    def test_an_included_checkout_runs_the_job_over_an_excluded_one(self):
+        tree = fake_worktree(self.proj, self.env.home / "tree")
+        builder, _ = control_correction(str(tree))
+        path = self.session(builder)
+        work = fake_worktree(self.proj, self.env.home / "work")
+        for root in (self.proj, work):
+            self.record_checkout(root)
+        shutil.rmtree(tree)
+        cfg = dataclasses.replace(Config(), exclude_globs=(str(self.proj),))
+        results = pipeline.process_job(self.job(builder, path, cwd=str(tree)),
+                                       self.deps([screen_answer()], cfg))
+        self.assertNotIn("excluded", [r.reason for r in results])
+        self.assertTrue(self.runner.calls)
+        self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
+
+    def test_a_checkout_below_an_excluded_folder_but_not_excluded_itself_runs_the_job(self):
+        tree = fake_worktree(self.proj, self.env.home / "tree")
+        builder, _ = control_correction(str(tree))
+        path = self.session(builder)
+        outer = self.env.home / "outer"
+        outer.mkdir()
+        work = fake_worktree(self.proj, outer / "work")  # git tells its top folder
+        self.record_checkout(work)
+        shutil.rmtree(tree)
+        cfg = dataclasses.replace(Config(), exclude_globs=(str(outer),))
+        results = pipeline.process_job(self.job(builder, path, cwd=str(tree)),
+                                       self.deps([screen_answer()], cfg))
+        self.assertNotIn("excluded", [r.reason for r in results])
+        self.assertTrue(self.runner.calls)
+        self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
+
     def test_a_recorded_checkout_of_another_repository_is_not_used(self):
         builder, _ = control_correction(str(self.proj))
         path = self.session(builder)
         other = fake_repo(self.env.home / "other", remote="https://example.test/org/other.git")
         self.record_checkout(other)
         job = self.job(builder, path, cwd=str(self.env.home / "deleted"))
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaises(pipeline.CheckoutMissing):
             pipeline.process_job(job, self.deps([]))
         self.assertEqual(self.ledger_rows(), 0)
 
@@ -908,7 +977,7 @@ class TranscriptStateTest(PipelineCase):
             id=self.repo.id, kind=self.repo.kind, identity=self.repo.stored_identity,
             root=str(other), common_dir=None))
         job = self.job(builder, path, cwd=str(self.env.home / "deleted"))
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaises(pipeline.CheckoutMissing):
             pipeline.process_job(job, self.deps([]))
         self.assertEqual(self.ledger_rows(), 0)
 
@@ -917,7 +986,7 @@ class TranscriptStateTest(PipelineCase):
         path = self.session(builder)
         away = self.env.home / "away"
         self.proj.rename(away)
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaises(pipeline.CheckoutMissing):
             pipeline.process_job(self.job(builder, path), self.deps([]))
         self.assertEqual(self.ledger_rows(), 0)
         away.rename(self.proj)
@@ -950,6 +1019,21 @@ class TranscriptStateTest(PipelineCase):
         with self.assertRaises(pipeline.RepoMismatch):
             pipeline.process_job(job, self.deps([]))
         self.assertEqual((self.ledger_rows(), self.runner.calls), (0, []))
+
+    def test_a_reused_checkout_path_never_runs_against_a_checkout_excluded_by_its_root(self):
+        _builder, _path, job = self.reused_checkout(record=True)
+        cfg = dataclasses.replace(Config(), exclude_globs=(str(self.proj),))
+        with self.assertRaises(pipeline.RepoMismatch):
+            pipeline.process_job(job, self.deps([screen_answer()], cfg))
+        self.assertEqual((self.ledger_rows(), self.runner.calls), (0, []))
+
+    def test_a_reused_checkout_path_that_is_excluded_skips_its_included_substitute(self):
+        builder, path, job = self.reused_checkout(record=True)
+        cfg = dataclasses.replace(Config(), exclude_globs=(job.cwd,))
+        results = pipeline.process_job(job, self.deps([screen_answer()], cfg))
+        self.assertEqual([(r.status, r.reason) for r in results], [("skipped", "excluded")])
+        self.assertEqual(self.runner.calls, [])
+        self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
 
     def test_a_different_repository_is_a_retryable_error(self):
         builder, _ = control_correction(str(self.proj))

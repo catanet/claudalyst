@@ -62,8 +62,11 @@ billed, or a removed lesson coming back without the person acting.
   while it is written never counts, as an attempt or in the hourly budget: its job waits on the
   backoff steps until the record ends or the transcript sits idle (see the scan cap under
   **Pause**). Such a try gives its budget place back before it is requeued; when the store is
-  busy at that moment, the try counts an attempt instead. Any other failure is retried twice,
-  then dropped, and the ledger is committed past it. There is no replay of failed ranges.
+  busy at that moment, the try counts an attempt instead. A segment job whose checkout is
+  missing (its folder gone or now another repository, and no other recorded checkout usable)
+  waits the same way for up to seven days from its creation, then counts as any other failure.
+  Any other failure is retried twice, then dropped, and the ledger is committed past it. There
+  is no replay of failed ranges.
 - **Run history and capture.** There is one run row per job. Backfill orders sessions by file
   modification time. Bare `capture` picks the latest session of the repository on the shell's
   account, while the learn skill always passes `--session`.

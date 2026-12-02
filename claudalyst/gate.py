@@ -154,9 +154,8 @@ def runs_excluded(transcript_path: str, session_id: str,
                     else resolve_repo(folder, timeout=timeout))
             if resolved is not None:
                 resolved[folder] = repo
-        # A plain-path answer without a git folder: git told no top folder.
-        found = _excluded(repo, globs) or (repo.kind == "path" and repo.common_dir is None
-                                           and path_excluded(folder, globs))
+        # Judged by its path and the folders above it too only when git told no top folder.
+        found = _excluded(repo, globs) or (not repo.git_top and path_excluded(folder, globs))
     if known is not None:
         known[folder] = found
     return found

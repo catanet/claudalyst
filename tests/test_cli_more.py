@@ -467,6 +467,7 @@ class CaptureTest(MoreCase):
         held = []  # type: List[bool]
         under_lock = []  # type: List[str]
         real_transaction = db.transaction
+        resumed = []  # type: List[int]
 
         def write_on() -> None:
             with open(str(path), "ab") as handle:
@@ -475,6 +476,7 @@ class CaptureTest(MoreCase):
         def then_resumed(*args: Any) -> Dict[str, Repo]:
             found = real_look(*args)  # found it paused
             self.assertEqual(self.run_cli("resume")[0], 0)  # ended before this pause's lock
+            resumed.append(path.stat().st_size)
             write_on()
             return found
 
@@ -502,6 +504,9 @@ class CaptureTest(MoreCase):
                 mock.patch.object(cli, "resolve_repo", watched(cli.resolve_repo)):
             self.assertEqual(self.run_cli("pause")[0], 0)
         self.assertEqual(under_lock, [])
+        # What was written after the resume is queued, under the included checkout.
+        self.assertIn((str(included), resumed[0], complete_size(path)),
+                      [(j["cwd"], j["start_offset"], j["end_offset"]) for j in self.pending()])
 
     def test_a_pause_runs_git_once_for_a_folder_a_session_moved_to_after_its_first_look(self):
         included, private, repo_id = self.two_checkouts()

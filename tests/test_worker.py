@@ -233,8 +233,8 @@ class RetryPolicyTests(WorkerCase):
         self.work(env, clock=self.later(worker.MAX_DELAY_S + 10))
         self.assertEqual(len(self.stub_calls(log)), 2)
 
-    def test_repo_mismatch_counts_an_attempt(self):
-        self.enqueue(repo_id="some-other-repo")
+    def test_repo_mismatch_past_the_checkout_wait_counts_an_attempt(self):
+        self.enqueue(repo_id="some-other-repo", created=time.time() - worker.CHECKOUT_WAIT_S - 60)
         runner = ScriptedRunner([])
         self.work(runner=runner)
         self.assertEqual([j["attempts"] for j in self.pending()], [1])
@@ -432,6 +432,51 @@ class BudgetAndQueueTests(WorkerCase):
         # The place is the earlier try's, as it was, and the job waits on.
         self.assertEqual([self.run_row("job-a")[f] for f in fields], taken)
         self.assertGreater({j["id"]: j["not_before"] for j in self.pending()}["job-a"], waited)
+
+    def beside_another_session(self, age: float, **kw: Any) -> None:
+        """Run job-a (`kw` set on it), created `age` seconds ago, and then job-b of another
+        session under a budget of one place."""
+        made = time.time() - age
+        self.enqueue("job-a", created=made, **kw)
+        self.enqueue("job-b", created=made + 0.5, session_id="other-session")
+        self.work(runner=ScriptedRunner([SCREEN_EMPTY]),
+                  cfg=replace(Config(), hourly_job_budget=1))
+
+    def assert_waited_free(self) -> None:
+        self.assertEqual([(j["id"], j["attempts"]) for j in self.pending()], [("job-a", 0)])
+        self.assertIsNone(self.run_row("job-a"))  # its place was given back
+        self.assertEqual(self.run_row("job-b")["outcome"], "done")  # and the loop went on
+
+    def test_a_gone_checkout_waits_without_an_attempt_or_a_place_within_the_limit(self):
+        self.beside_another_session(worker.CHECKOUT_WAIT_S / 2, cwd=str(self.env.home / "gone"))
+        self.assert_waited_free()
+
+    def test_a_reused_checkout_path_waits_without_an_attempt_or_a_place_within_the_limit(self):
+        self.beside_another_session(worker.CHECKOUT_WAIT_S / 2, repo_id="some-other-repo")
+        self.assert_waited_free()
+
+    def test_a_gone_checkout_counts_an_attempt_past_the_limit(self):
+        self.beside_another_session(worker.CHECKOUT_WAIT_S + 60,
+                                    cwd=str(self.env.home / "gone"))
+        self.assertEqual({j["id"]: j["attempts"] for j in self.pending()}["job-a"], 1)
+        self.assertEqual(self.run_row("job-a")["outcome"], "retry")
+
+    def test_a_missing_transcript_counts_an_attempt_within_the_checkout_limit(self):
+        self.beside_another_session(worker.CHECKOUT_WAIT_S / 2,
+                                    transcript_path=str(self.env.home / "gone.jsonl"))
+        self.assertEqual({j["id"]: j["attempts"] for j in self.pending()}["job-a"], 1)
+
+    def test_a_retry_given_back_its_place_keeps_the_earlier_run_when_its_requeue_fails(self):
+        self.enqueue("job-a", created=1.0)
+        self.work(runner=ScriptedRunner([TransientError("down")]))  # the earlier try's run
+        fields = ("started", "finished", "outcome", "reason")
+        taken = [self.run_row("job-a")[f] for f in fields]
+        retry = self.later(worker.BACKOFF_S[0])
+        self.append_unfinished(self.transcript, at=retry())  # still being written at the retry
+        with mock.patch.object(transcript, "TAIL_SCAN_BYTES", 256), \
+                mock.patch.object(jobs, "requeue", return_value=False):
+            self.work(runner=ScriptedRunner([]), clock=retry)
+        self.assertEqual([self.run_row("job-a")[f] for f in fields], taken)
 
     def test_a_ready_retry_holding_a_place_runs_before_an_older_job_without_one(self):
         cfg = replace(Config(), hourly_job_budget=1)

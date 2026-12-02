@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from typing import Any, Dict, Optional, cast
 from unittest import mock
 
-from claudalyst import gate, transcript
+from claudalyst import gate, identity, transcript
 from claudalyst.gate import SegmentStats
 from claudalyst.identity import Repo
 from claudalyst.transcript import parse
@@ -322,13 +322,26 @@ class RunsExcludedCase(Sealed):
         folder = str(checkout / "src")
         path = self.session_in(folder)
         (checkout / "src").mkdir(parents=True)
-        no_top = Repo("r1", "path", folder, folder, None)  # git failed or timed out
+        no_top = identity.resolve_repo(folder, git=lambda *a, **kw: None)  # git failed
         with mock.patch.object(gate, "resolve_repo", return_value=no_top):
             self.assertTrue(gate.runs_excluded(path, "s1", [str(checkout)]))
             self.assertFalse(gate.runs_excluded(path, "s1", [str(self.te.home / "kept" / "*")]))
         own = Repo("r2", "path", folder, folder, folder + "/.git")  # its own repository
         with mock.patch.object(gate, "resolve_repo", return_value=own):
             self.assertFalse(gate.runs_excluded(path, "s1", [str(checkout)]))
+
+    def test_a_repository_git_tells_the_top_folder_of_is_not_judged_by_folders_above_it(self):
+        """Git named the top folder but gave nothing more (a slow git, a repository with no
+        remote or commit): a glob on a folder above it does not exclude it."""
+        above = self.te.home / "private"
+        nested = above / "nested"
+        nested.mkdir(parents=True)
+        path = self.session_in(str(nested))
+        repo = identity.resolve_repo(
+            str(nested), git=lambda cwd, *a, **kw: str(nested) if "--show-toplevel" in a else None)
+        with mock.patch.object(gate, "resolve_repo", return_value=repo):
+            self.assertFalse(gate.runs_excluded(path, "s1", [str(above)]))
+            self.assertTrue(gate.runs_excluded(path, "s1", [str(nested)]))
 
     def record(self, folder: str, pad: int = 0) -> str:
         return json.dumps({"type": "user", "cwd": folder, "sessionId": "s1",

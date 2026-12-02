@@ -409,8 +409,9 @@ def _paused_end(transcript: str, mark: str, end: int, start: int, seen: int,
     at `start` and the mark moves on to the size the scan reached, still inside that line, so
     the next measurement reads on from there and the lines after it wait, unqueued, until one
     reaches its end (`enqueue_segment`). A size at or below `start` ends nothing, and the mark
-    goes. A transcript the scan cannot read raises `OSError`: the caller leaves the ledger as it
-    is and keeps the mark, which an excluded repository widens (`_unreadable`)."""
+    goes. A transcript the scan cannot read, or finds shorter than `end`, raises `OSError`: the
+    caller leaves the ledger as it is and keeps the mark, which an excluded repository widens
+    (`_unreadable`)."""
     digits = mark[len(_SIZE_AT_RESUME):] if mark.startswith(_SIZE_AT_RESUME) else ""
     limit = min(int(digits), seen) if digits.isascii() and digits.isdigit() else seen
     if limit <= start:
@@ -421,8 +422,8 @@ def _paused_end(transcript: str, mark: str, end: int, start: int, seen: int,
         handle.seek(at)
         while at < stop:
             chunk = handle.read(min(RESUME_SCAN_BYTES, stop - at))
-            if not chunk:
-                break
+            if not chunk:  # shorter than measured: measured again by a later capture
+                raise OSError("transcript shrank during the scan")
             found = chunk.find(b"\n")
             if found >= 0:
                 return at + found + 1, None

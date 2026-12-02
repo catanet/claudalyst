@@ -1161,6 +1161,38 @@ class TestCapture(HookCase):
         self.assertEqual((job["start_offset"], job["end_offset"]),
                          (head + len(paused), complete_size(path)))
 
+    def test_a_transcript_that_shrinks_while_its_marked_line_is_read_keeps_the_mark_and_offset(
+            self) -> None:
+        repo, _ = self.repo("a")
+        path = self.transcript("s1", 1)
+        head = path.stat().st_size
+        paused = '{"type": "user", "n": "begun while paused"}\n'
+        later = '{"type": "user", "n": 9}\n'
+        with open(str(path), "a", encoding="utf-8") as handle:  # then a line after the resume
+            handle.write(paused + later)
+        with closing(self.te.conn()) as conn:  # the resume saw the paused line begun
+            db.ledger_mark_enqueued(conn, "s1", head)
+            db.meta_set(conn, hook.UNMEASURED + "s1", "size=%d" % (head + 5))
+        payload = self.payload(repo, "s1", path)
+        measure = hook.complete_size
+
+        def then_shrinks(*args: Any, **kw: Any) -> int:
+            size = measure(*args, **kw)
+            with open(str(path), "r+b") as handle:  # cut back once measured
+                handle.truncate(head + 5)
+            return size
+
+        with mock.patch.object(hook, "complete_size", then_shrinks):
+            self.capture(payload)
+        self.assertEqual(self.pending(), [])
+        self.assertEqual(self.enqueued_offset("s1"), head)
+        with open(str(path), "a", encoding="utf-8") as handle:  # grows past that size again
+            handle.write(paused[5:] + later + later)
+        self.capture(payload)  # only the paused line is skipped
+        (job,) = self.pending()
+        self.assertEqual((job["start_offset"], job["end_offset"]),
+                         (head + len(paused), complete_size(path)))
+
     def test_an_excluded_capture_skips_what_follows_a_held_mark_however_far_it_reads(
             self) -> None:
         """A mark held back by a line ending past the scan cap never keeps an excluded
