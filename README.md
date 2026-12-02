@@ -195,10 +195,17 @@ Before updating, close every Claude Code session and Claudalyst app that uses th
 
 Run `claudalyst update` to update each install in its own scope. It sees the installs of one Claude Code configuration folder, so run it again with `CLAUDE_CONFIG_DIR` set for each other folder that uses the store. If it reports a failed install, rerun it before opening a session: an install left on 0.1.0 cannot open a store that a newer install upgraded. The launcher in `~/.local/bin/claudalyst` reads the installation record each time it runs. The update reports the version change and refreshes the launcher when needed. Marketplace updates are manual unless you enable auto-update under Marketplaces in `/plugin`.
 
-If the shell cannot find `claudalyst`, or `claudalyst update` prints a command list that ends with `purge --yes`, the install predates the update command. Run the installer again: it updates the install and adds the command.
+If the shell cannot find `claudalyst`, or `claudalyst update` prints a command list that ends with `purge --yes`, the install predates the update command. Run the installer again: it updates the user install and adds the command.
 
 ```sh
 curl -fsSL https://github.com/catanet/claudalyst/releases/latest/download/install.sh | sh
+```
+
+The installer adds a user install where none exists. To keep a project or local install from 0.1.0 in its own scope, update it from its repository instead, with `CLAUDE_CONFIG_DIR` set when it lives in another configuration folder. Use `-s local` for a local install.
+
+```sh
+claude plugin marketplace update claudalyst
+claude plugin update claudalyst@claudalyst -s project
 ```
 
 Run `claudalyst status` after updating to migrate an older store. A session that opens before migration finishes starts without learned rules. It tells you whether it started a background worker. If the upgrade stays pending, run `claudalyst status` to finish it. A session that ends during the upgrade is not learned automatically. After the upgrade, run `claudalyst backfill --days 1` in its repository to pick it up. Later sessions can load rules once the upgrade finishes. Migration from v10 saves a database copy in `archive/state-v10-<time>.db`. That copy contains only the database.
