@@ -201,11 +201,12 @@ If the shell cannot find `claudalyst`, or `claudalyst update` prints a command l
 curl -fsSL https://github.com/catanet/claudalyst/releases/latest/download/install.sh | sh
 ```
 
-The installer adds a user install where none exists. To keep a project or local install from 0.1.0 in its own scope, update it from its repository instead, with `CLAUDE_CONFIG_DIR` set when it lives in another configuration folder. Use `-s local` for a local install.
+The installer adds a user install where none exists. To keep a project or local install from 0.1.0 in its own scope, update it from its repository instead, with `CLAUDE_CONFIG_DIR` set when it lives in another configuration folder. Use `-s local` for a local install. The last line adds the `claudalyst` command, which a 0.1.0 install lacks; the plugin folder is the install's `installPath` in `claude plugin list --json`.
 
 ```sh
 claude plugin marketplace update claudalyst
 claude plugin update claudalyst@claudalyst -s project
+sh "<plugin folder>/hooks/launch.sh" launcher
 ```
 
 Run `claudalyst status` after updating to migrate an older store. A session that opens before migration finishes starts without learned rules. It tells you whether it started a background worker. If the upgrade stays pending, run `claudalyst status` to finish it. A session that ends during the upgrade is not learned automatically. After the upgrade, run `claudalyst backfill --days 1` in its repository to pick it up. Later sessions can load rules once the upgrade finishes. Migration from v10 saves a database copy in `archive/state-v10-<time>.db`. That copy contains only the database.
