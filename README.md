@@ -311,7 +311,7 @@ Run `claudalyst uninstall`. It asks once.
 - It uninstalls the plugin for your user and in each folder where you installed it only for yourself.
 - It keeps an install in a repository's shared settings because it belongs to everyone who uses that repository. It names the install so you can remove it there with `/plugin`.
 - It removes this repository's marketplace if the registered source matches and the inventory shows no plugin using it.
-- It keeps the launcher if the inventory still lists a Claudalyst install or you uninstall from an alternate Claude Code configuration folder. Otherwise it checks the launcher for Claudalyst's ownership marker before removing it.
+- It keeps the launcher if the inventory still lists a Claudalyst install or you uninstall from an alternate Claude Code configuration folder. Otherwise it checks the launcher for Claudalyst's ownership marker before removing it. The inventory covers one configuration folder, so if another folder still has Claudalyst installed, add the command back from there with `sh "<plugin folder>/hooks/launch.sh" launcher`.
 
 What Claudalyst learned stays, so a reinstall picks it up. Add `--purge` to delete it first, as `purge --yes` does below. To uninstall by hand instead:
 
