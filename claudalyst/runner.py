@@ -59,9 +59,32 @@ TRANSIENT_PATTERNS = (
 
 _RESET_EPOCH = re.compile(r"\|\s*(\d{9,13})\b")
 
+# Turns one model call may take. An answer that does not match `--json-schema` is sent back
+# for the model to correct, which takes another turn; with one turn only, such a call ends as
+# `error_max_turns` instead. No tool is available, so a turn can do nothing else.
+MAX_TURNS = 3
+
 
 class RunnerError(Exception):
-    """A model step failed."""
+    """A model step failed. A failed `claude` run (`classify_failure`) carries the CLI's own
+    codes for it, each None when absent: `code`, the envelope's `subtype` (`failure_code`),
+    `exit`, the exit code, and `status`, the API error status."""
+
+    code = None  # type: Optional[str]
+    exit = None  # type: Optional[int]
+    status = None  # type: Optional[int]
+
+
+# A result with the success subtype can still carry an API error.
+_CODE = frozenset({"success", "error_during_execution", "error_max_turns",
+                   "error_max_budget_usd", "error_max_structured_output_retries"})
+
+
+def failure_code(value: Any) -> Optional[str]:
+    """Return a known CLI result subtype, `other` for an unknown value, or None if absent."""
+    if value is None or value == "":
+        return None
+    return value if isinstance(value, str) and value in _CODE else "other"
 
 
 class UsageLimitError(RunnerError):
@@ -102,9 +125,10 @@ class ModelRunner(Protocol):
 
 def print_mode_argv(command: Sequence[str], model: str, effort: str,
                     schema: dict) -> List[str]:
-    """The argument list for one tool-less, single-turn, sessionless print-mode call."""
+    """The argument list for one tool-less, sessionless print-mode call of at most `MAX_TURNS`
+    turns."""
     return [*command, "-p", "--model", model, "--effort", effort,
-            "--max-turns", "1", "--tools", "", "--disallowedTools", "mcp__*",
+            "--max-turns", str(MAX_TURNS), "--tools", "", "--disallowedTools", "mcp__*",
             "--output-format", "json",
             "--json-schema", json.dumps(wire(schema), separators=(",", ":")),
             "--no-session-persistence"]
@@ -139,15 +163,21 @@ def classify_failure(returncode: int, stdout: str, stderr: str) -> RunnerError:
     limited = bool(envelope.get("is_error")) and envelope.get("api_error_status") == 429
     if not limited and returncode != 0:
         limited = any(re.search(p, text, re.IGNORECASE) for p in USAGE_LIMIT_PATTERNS)
-    if limited:
-        return UsageLimitError("usage limit reached", _retry_after(text))
     status = envelope.get("api_error_status")
     server_side = (isinstance(status, int) and not isinstance(status, bool)
                    and 500 <= status <= 599)
-    if server_side or any(re.search(p, text, re.IGNORECASE) for p in TRANSIENT_PATTERNS):
-        return TransientError("model call failed before an answer")
-    detail = str(envelope.get("subtype") or envelope.get("result") or stderr or "").strip()
-    return RunnerError("model run failed (exit %s) %s" % (returncode, detail[:200]))
+    if limited:
+        error: RunnerError = UsageLimitError("usage limit reached", _retry_after(text))
+    elif server_side or any(re.search(p, text, re.IGNORECASE) for p in TRANSIENT_PATTERNS):
+        error = TransientError("model call failed before an answer")
+    else:
+        detail = str(envelope.get("subtype") or envelope.get("result") or stderr or "").strip()
+        error = RunnerError("model run failed (exit %s) %s" % (returncode, detail[:200]))
+    error.code = failure_code(envelope.get("subtype"))
+    error.exit = returncode if isinstance(returncode, int) else None
+    error.status = (status if isinstance(status, int) and not isinstance(status, bool)
+                    and 100 <= status <= 599 else None)
+    return error
 
 
 def parse_output(stdout: str) -> dict:

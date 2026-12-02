@@ -29,7 +29,7 @@ MAX_NOT_BEFORE_AHEAD_S = 86400.0
 class Job:
     """A unit of work. It holds no environment values and no credentials."""
     id: str
-    kind: str  # segment | merge
+    kind: str  # segment | merge | polish
     account: str
     cwd: str
     repo_id: str
@@ -156,7 +156,7 @@ def _set_aside(paths: StorePaths, path: Path, why: str) -> None:
     log(paths, "job_unreadable", reason=why)
 
 
-def _list(paths: StorePaths, folder: Path, kind: str) -> List[Path]:
+def _list(paths: StorePaths, folder: Path, kind: str, repair: bool = True) -> List[Path]:
     """Regular files of the right shape for this folder. A *.json file with any other
     name is set aside; a link, FIFO, temporary or foreign file is never opened."""
     found = []
@@ -175,19 +175,20 @@ def _list(paths: StorePaths, folder: Path, kind: str) -> List[Path]:
             continue
         if _NAME_RE[kind].match(p.name):
             found.append(p)
-        elif kind != "moving":
+        elif repair and kind != "moving":
             _set_aside(paths, p, "unexpected name")
     return found
 
 
-def _scan(paths: StorePaths, folder: Path, kind: str) -> Iterator[Tuple[Path, Job]]:
+def _scan(paths: StorePaths, folder: Path, kind: str, repair: bool = True) -> Iterator[Tuple[Path, Job]]:
     """Yield (path, job) for each valid job file. A file with bad content is set aside;
     one that cannot be read right now is skipped and left for the next round."""
-    for path in _list(paths, folder, kind):
+    for path in _list(paths, folder, kind, repair):
         try:
             yield path, _load(path, check_name=kind != "moving")
         except ValueError as exc:  # includes JSON and encoding errors
-            _set_aside(paths, path, type(exc).__name__)
+            if repair:
+                _set_aside(paths, path, type(exc).__name__)
         except OSError:
             continue
 
@@ -275,10 +276,9 @@ def claim(paths: StorePaths, account: str, now: float,
     return None
 
 
-def _own(c_path: Path) -> Optional[Path]:
-    """Take exclusive hold of a running file under a name that no scan lists, stamped
-    with the wall clock; None if the file is already gone."""
-    mine = c_path.with_name("%s.%s.moving" % (_id_of(c_path), uuid.uuid4().hex))
+def _own(c_path: Path, folder: Optional[Path] = None) -> Optional[Path]:
+    """Take exclusive hold of a queue file under a name stamped with the wall clock."""
+    mine = (folder or c_path.parent) / ("%s.%s.moving" % (_id_of(c_path), uuid.uuid4().hex))
     try:
         stamp = time.time()
         os.utime(str(c_path), (stamp, stamp))
@@ -288,10 +288,11 @@ def _own(c_path: Path) -> Optional[Path]:
     return mine
 
 
-def _move_to_pending(paths: StorePaths, held: Path, job: Job) -> Path:
+def _move_to_pending(paths: StorePaths, held: Path, job: Job) -> Optional[Path]:
     """Publish the job from its owned file into pending/ without replacing a pending
-    job of the same id (the moved job gets a fresh id then). The new content is written
-    to a temporary file first; only then is ownership confirmed by renaming the held
+    job of the same id. A running job gets a fresh id on collision. A reschedule
+    keeps the published copy and returns None. The new content is written to a
+    temporary file first; only then is ownership confirmed by renaming the held
     file to a name nobody else knows (OSError if the claim was lost meanwhile), the
     content put in place and the file linked into pending. The held path is never
     re-created. A stall of more than max_age_s inside the few calls after the
@@ -315,27 +316,37 @@ def _move_to_pending(paths: StorePaths, held: Path, job: Job) -> Path:
         if _publish(mine, target):
             _remove(mine)
             return target
+        if held.parent == paths.jobs_pending:
+            _remove(mine)
+            return None
         job.id = new_job_id()
     raise OSError("could not move job to pending")
 
 
 def reclaim_stale(paths: StorePaths, now: float, max_age_s: float,
                   max_attempts: Optional[int] = None,
-                  on_drop: Optional[Callable[[Job], None]] = None) -> int:
+                  on_drop: Optional[Callable[[Job], None]] = None,
+                  is_final: Optional[Callable[[Job], bool]] = None) -> int:
     """Return running jobs older than max_age_s to pending/, counting an attempt for
     each; with max_attempts, a job that exceeds it is dropped. An owned (.moving) file
-    older than max_age_s, whose owner died between steps, is recovered the same way. A job
+    in running/ older than max_age_s is recovered the same way. An owned file in pending/
+    is an interrupted reschedule and becomes eligible without using an attempt, unless
+    its published copy already carries the work. A job
     to drop that has another file running, being moved or pending (`_queued_besides`) is not
-    dropped: that file carries it, and the stale one is removed.
+    dropped: that file carries it, and the stale one is removed. A leftover name for the very
+    file being dropped is not another file: the drop is recorded, and the leftover is removed
+    as final when it goes stale.
     Returns how many were put back. now is the caller's clock, the same one claim() was
     given; owned and temporary files are stamped and judged with the wall clock.
 
+    A job that `is_final` recognizes is removed without using another attempt.
     `on_drop` records a drop's outcome before the job's last file is removed; when it
     raises, the file stays owned, and a later call recovers it and drops it again, so
     `on_drop` must be idempotent."""
     moved = 0
-    candidates = _list(paths, paths.jobs_running, "running") + \
-        _list(paths, paths.jobs_running, "moving")
+    candidates = (_list(paths, paths.jobs_running, "running")
+                  + _list(paths, paths.jobs_running, "moving")
+                  + _list(paths, paths.jobs_pending, "moving"))
     wall = time.time()
     for path in candidates:
         try:
@@ -360,9 +371,27 @@ def reclaim_stale(paths: StorePaths, now: float, max_age_s: float,
             continue
         except OSError:
             continue
-        job.attempts += 1
-        if max_attempts is not None and job.attempts > max_attempts:
-            if _queued_besides(paths, job.id, held):  # the copy runs, and decides the drop
+        if is_final is not None and is_final(job):
+            _remove(held)
+            continue
+        rescheduling = path.parent == paths.jobs_pending
+        if rescheduling:
+            copy = _queued_besides(paths, job.id, held)
+            if copy is not None:
+                if copy.suffix == ".json":
+                    _remove(held)
+                    continue
+                # Let a worker's requeue or another live reschedule publish first.
+                try:
+                    if copy.parent == paths.jobs_running or wall - copy.lstat().st_mtime <= max_age_s:
+                        continue
+                except OSError:
+                    continue
+            job.not_before = min(job.not_before, now)
+        else:
+            job.attempts += 1
+        if not rescheduling and max_attempts is not None and job.attempts > max_attempts:
+            if _queued_besides(paths, job.id, held, other_file=True):  # the copy runs, and decides the drop
                 _remove(held)
                 continue
             if on_drop is not None:
@@ -375,8 +404,8 @@ def reclaim_stale(paths: StorePaths, now: float, max_age_s: float,
             _remove(held)
             continue
         try:
-            _move_to_pending(paths, held, job)
-            moved += 1
+            if _move_to_pending(paths, held, job) is not None:
+                moved += 1
         except OSError:
             continue
     for folder in (paths.jobs_pending, paths.jobs_running):
@@ -430,6 +459,30 @@ def drop(paths: StorePaths, c: Claimed, reason: str) -> bool:
     return True
 
 
+def queued_jobs(paths: StorePaths, account: Optional[str]) -> List[Tuple[str, Job]]:
+    found = {}
+    for folder, kind in _scan_order(paths) + ((paths.jobs_running, "running"),):
+        for _, job in _scan(paths, folder, kind, repair=False):
+            if account is None or account == job.account:
+                found[job.id] = ("pending" if kind == "pending" else "running", job)
+    return sorted(found.values(), key=lambda entry: (entry[1].created, entry[1].id))
+
+
+def retry_now(paths: StorePaths, job_id: str, now: float) -> bool:
+    if not _PENDING_NAME.fullmatch(job_id + ".json"):
+        return False
+    path = paths.jobs_pending / (job_id + ".json")
+    held = _own(path)
+    if held is None:
+        return False
+    try:
+        job = _load(held)
+        job.not_before = now
+        return _move_to_pending(paths, held, job) is not None
+    except FileNotFoundError:
+        return False
+
+
 def find_queued(paths: StorePaths, job_id: str) -> Optional[Job]:
     """The job with this id when it is pending, being moved or running, else None."""
     for folder, how in _scan_order(paths):
@@ -446,7 +499,8 @@ def has_pending_file(paths: StorePaths) -> bool:
     try:
         with os.scandir(str(paths.jobs_pending)) as entries:
             for entry in entries:
-                if _PENDING_NAME.match(entry.name) and entry.is_file(follow_symlinks=False):
+                if ((_PENDING_NAME.match(entry.name) or _MOVING_NAME.match(entry.name))
+                        and entry.is_file(follow_symlinks=False)):
                     return True
     except OSError:
         return False
@@ -463,15 +517,33 @@ def _scan_order(paths: StorePaths) -> Tuple[Tuple[Path, str], ...]:
     queue (running, then moving, then pending), so a job requeued during the scan is seen in
     whichever folder the scan has reached."""
     return ((paths.jobs_running, "running"), (paths.jobs_running, "moving"),
-            (paths.jobs_pending, "pending"))
+            (paths.jobs_pending, "moving"), (paths.jobs_pending, "pending"))
 
 
-def _queued_besides(paths: StorePaths, job_id: str, held: Path) -> bool:
-    """True when a file of this job id other than `held` is running, being moved or pending.
-    A copy whose move was published and later moved on leaves a held file of one link, like a
-    move never published; the copy carries the job, so `held` is not the job's to drop."""
-    return any(job.id == job_id and path != held
-               for folder, how in _scan_order(paths) for path, job in _scan(paths, folder, how))
+def _file_of(path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        info = os.lstat(str(path))
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _queued_besides(paths: StorePaths, job_id: str, held: Path,
+                    other_file: bool = False) -> Optional[Path]:
+    """Another file carrying this job, preferring a published copy, then a worker's move.
+    With other_file, another name for held's own file, such as the owned name a publication
+    left behind, does not count: it carries nothing held does not."""
+    own = _file_of(held) if other_file else None
+    moving = None
+    for folder, how in _scan_order(paths) + ((paths.jobs_running, "running"),):
+        for path, job in _scan(paths, folder, how):
+            if job.id != job_id or path == held or own is not None and _file_of(path) == own:
+                continue
+            if how != "moving":
+                return path
+            if moving is None or folder == paths.jobs_running:
+                moving = path
+    return moving
 
 
 def _has_job(paths: StorePaths, account: Optional[str], kind: str, key: str) -> bool:

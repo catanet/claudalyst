@@ -473,6 +473,30 @@ class OwnChangesTest(ReviewCase):
 
 
 class RemoveRestoreTest(ReviewCase):
+    def test_restore_keeps_both_removals_if_the_displayed_revision_changes(self):
+        item = self.rule(user_scope=True, repos=[])
+        review.remove(self.conn, self.env.paths, item.id, "repo-a")
+        displayed = got(self.conn, item.id).revision
+        with self.interfere_once(lambda: items.tombstone(self.conn, item, None)):
+            with self.assertRaises(review.Refused) as refused:
+                review.restore(self.conn, self.env.paths, item.id, "repo-a",
+                               expected_revision=displayed)
+        self.assertEqual(refused.exception.code, "stale")
+        self.assertEqual({t.repo_id for t in items.tombstones_for(self.conn, "repo-a")},
+                         {"repo-a", None})
+
+    def test_restore_requires_the_displayed_scope(self):
+        item = self.rule()
+        review.remove(self.conn, self.env.paths, item.id, None)
+        displayed = got(self.conn, item.id).revision
+        with self.assertRaises(review.Refused) as refused:
+            review.restore(self.conn, self.env.paths, item.id, "repo-a",
+                           expected_revision=displayed)
+        self.assertEqual(refused.exception.code, "stale")
+        self.assertEqual(got(self.conn, item.id).status, "removed")
+        review.restore(self.conn, self.env.paths, item.id, None, expected_revision=displayed)
+        self.assertEqual(got(self.conn, item.id).status, "unconfirmed")
+
     def test_remove_then_restore(self):
         item = self.rule()
         review.remove(self.conn, self.env.paths, item.id, None)
@@ -673,6 +697,17 @@ class UndoFitTest(ReviewCase):
 
 
 class SaveRuleTest(ReviewCase):
+    def test_retry_distinguishes_which_optional_fields_were_supplied(self):
+        item = self.rule()
+        base = dict(text=item.text, why=item.why, revision=item.revision)
+        label = "Lint before committing"
+        self.assertTrue(self.save(item, **base, title=label).ok)
+        self.assertTrue(self.save(item, **base, title=label).ok)
+        self.assertEqual(self.verdict(item, **base, description=label), (False, "stale"))
+        self.assertEqual(self.verdict(item, **base, title=label, description=""), (False, "stale"))
+        stored = got(self.conn, item.id)
+        self.assertEqual((stored.title, stored.description), (label, ""))
+
     def verdict(self, item: items.Item, **fields: Any):
         v = self.save(item, **fields)
         return v.ok, v.reason
@@ -820,12 +855,51 @@ class SaveScopeTest(ReviewCase):
 
 
 class SaveSkillTest(ReviewCase):
+    def test_legacy_save_receipt_survives_title_migration(self):
+        import hashlib
+        import json
+        item = self.rule()
+        base = item.revision
+        fields = {"revision": base, "text": "Check first.", "why": "Avoid stale results."}
+        self.assertTrue(self.save(item, **fields).ok)
+        stored = got(self.conn, item.id)
+        digest = hashlib.sha256(json.dumps([fields["text"], fields["why"]]).encode()).hexdigest()
+        review._record_save(self.conn, item.id, base, digest)
+        self.assertTrue(self.save(stored, **fields).ok)
+        self.assertFalse(self.save(stored, **dict(fields, title="Different")).ok)
+
+    def test_legacy_receipt_with_both_metadata_fields_can_be_retried(self):
+        import hashlib
+        import json
+        item = self.rule()
+        fields = review.edit_fields(item)
+        fields.update(title="Lint first", description="Check formatting before publishing.")
+        self.assertTrue(self.save(item, **fields).ok)
+        values = [fields[key] for key in ("text", "why", "title", "description")]
+        digest = hashlib.sha256(json.dumps(values).encode()).hexdigest()
+        review._record_save(self.conn, item.id, fields["revision"], digest)
+        self.assertTrue(self.save(item, **fields).ok)
+
+    def test_title_edit_warns_and_marks_only_the_displayed_item(self):
+        from claudalyst.validate import TITLE_MAX
+        item = self.rule()
+        other = self.rule()
+        fields = review.edit_fields(item)
+        fields["title"] = "x" * (TITLE_MAX + 1)
+        verdict = self.save(item, **fields)
+        self.assertTrue(verdict.ok)
+        self.assertIn("title-too-long", verdict.warnings)
+        self.assertEqual(self.save(got(self.conn, item.id), **fields).warnings, verdict.warnings)
+        self.assertEqual(review.edit_fields(got(self.conn, item.id))["title"], fields["title"])
+        review.mark_seen(self.conn, [item.id])
+        self.assertEqual([r["item_id"] for r in db.review_pending(self.conn)], [other.id])
+
     def test_edit_fields_are_what_save_takes(self):
         s = self.skill()
         fields = review.edit_fields(s)
-        self.assertEqual(set(fields), {"name", "description", "body", "files", "revision"})
+        self.assertEqual(set(fields), {"name", "title", "description", "body", "files", "revision"})
         self.assertEqual(fields["files"], ["scripts/run.sh"])
-        self.assertEqual(set(review.edit_fields(self.rule())), {"text", "why", "revision"})
+        self.assertEqual(set(review.edit_fields(self.rule())), {"title", "description", "text", "why", "revision"})
 
     def test_valid_edit_versions_archives_and_mirrors(self):
         s = self.skill()

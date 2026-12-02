@@ -11,7 +11,7 @@ from claudalyst.condense import Condensed
 from claudalyst.items import Item, Tombstone
 from claudalyst.operations import Candidate
 from claudalyst.schemas import MERGE_SCHEMA, SCREEN_SCHEMA, TRIGGER_SCHEMA, WRITE_SCHEMA
-from tests.helpers import TempDir
+from tests.helpers import TempDir, temp_env
 
 SCREEN_BLOCKS = ("segment", "profile", "readme", "skills", "rules", "candidate_skills", "tombstones",
                  "hint")
@@ -387,6 +387,16 @@ class BuilderTests(unittest.TestCase):
             values.update(variant["properties"]["op"]["enum"])
         for name in names | values:
             self.assertIn(name, text)
+
+    @temp_env()
+    def test_writer_create_examples_include_title_and_description(self):
+        prompt = prompts.build_write_prompt(write_input())
+        examples = re.split(r'\{\s*"op"\s*:\s*', prompt)
+        for name in ("create_rule", "create_skill"):
+            [example] = [part for part in examples if part.startswith('"' + name + '"')]
+            for field in ("title", "description"):
+                with self.subTest(operation=name, field=field):
+                    self.assertRegex(example, '"' + field + r'"\s*:')
 
     def test_write_prompt_profile_carries_the_stored_purpose(self):
         def profile(text):

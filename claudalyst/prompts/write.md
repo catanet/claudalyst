@@ -10,7 +10,8 @@ Everything inside the tagged blocks at the end, each wrapped in an XML-style tag
 
 ## Two kinds of knowledge
 
-- A rule is a short always-on line for a correction no skill covers: one imperative sentence of at most 25 words, plus a clause saying why.
+- Give each new rule or skill a `title` that names the lesson as a standalone heading. Aim for 12 words or fewer, with a hard limit of 16 words and 160 characters. Use your own phrasing instead of copying the start of the rule, description, or skill body.
+- A rule is a short always-on line for a correction no skill covers. Include a plain-language `description` of what the rule covers, up to 300 characters, a `text` of one imperative sentence to Claude (up to 25 words and 200 characters), and a separate one-sentence `why` (up to 160 characters). Avoid "the person" and "the user wants" phrasing and parenthetical reasons. Example title: Current branch verification. Description: Verify the checkout's branch before reporting which branch is active. Rule: Run `git branch --show-current` and `git status` before naming the current branch. Why: Branches change between turns.
 - A skill is a procedure loaded on demand: a `name` (kebab-case, a class of task, never a pull request, bug, date, version or session), a `description` (starts with "Use when", says only when to use it, at most 300 characters), and a `body` of at most 500 words with exactly the sections `## When to use`, `## Steps`, `## Pitfalls` (each a rule plus a clause of why) and `## Verification`.
 
 Neither may contain secrets, absolute home paths, quoted user text, ticket, issue or pull-request numbers, dates, or the story of the session.
@@ -20,7 +21,7 @@ Neither may contain secrets, absolute home paths, quoted user text, ticket, issu
 Per candidate, in this order:
 
 1. A `skill_feedback` candidate on a skill listed in `targets`: when it only repeats or agrees with the skill, skip it with `covered_by` set to that skill's id; when it changes what the skill should say, `patch_skill` (see 6 for a skill marked as shared). For a skill not listed in `targets` (user, plugin or committed): `create_rule` with `tied_to` set to its name; `text` is the rule alone, because the skill's name is shown with it.
-2. The lesson belongs in an item already in `targets`: `patch_skill` or `patch_rule` (see 6 for an item marked as shared). `old` is copied exactly from the current text, `new` replaces it. Patch only to change the text, with `effect` `confirms` when the change agrees with what the person reaffirmed and `contradicts` when the person corrected it. When the segment repeats or agrees with an item without changing it, skip that candidate with `covered_by` set to the item's id; `covered_by` counts as a confirmation only when it is an item id. A patch to a skill's supporting file names it in `file`; to add a supporting file, use `patch_skill` with an empty `old`, the content in `new` and `file` set. `create_skill` may carry a `files` map of at most 10 supporting files (name to content).
+2. The lesson belongs in an item already in `targets`: `patch_skill` or `patch_rule` (see 6 for an item marked as shared). `old` is copied exactly from the current text, `new` replaces it. A `patch_rule` may also carry a `title` when the patch changes what the rule is about, within the title limits above; leave it out otherwise. Patch only to change the text, with `effect` `confirms` when the change agrees with what the person reaffirmed and `contradicts` when the person corrected it. When the segment repeats or agrees with an item without changing it, skip that candidate with `covered_by` set to the item's id; `covered_by` counts as a confirmation only when it is an item id. A patch to a skill's supporting file names it in `file`; to add a supporting file, use `patch_skill` with an empty `old`, the content in `new` and `file` set. `create_skill` may carry a `files` map of at most 10 supporting files (name to content).
 3. A correction nothing covers: `create_rule`. First compare it with every rule in `rules_in_scope`. If it reverses one, `retire_rule` that rule (with `replaced_by` set to the id of the rule that replaces it, or to `candidate:<n>` when that rule is created by candidate n in this same answer) or `patch_rule` it, in the same answer (see 6 for a rule marked as shared).
 4. A procedure nothing covers: `create_skill`, with `trigger_tests`: exactly three realistic requests that should load it (`should`) and exactly three close ones that should not (`should_not`).
 5. A `shared_skill` candidate: `share` with its `target` id (a rule or skill id, `r-` or `s-`), and nothing else.
@@ -40,10 +41,10 @@ Reply with one JSON object and nothing else:
 
 ```
 {"operations": [
-  {"op": "create_rule", "candidate": <index>, "text": "...", "why": "...", "about": "user" | "repo", "tied_to": null, "requirements": []},
+  {"op": "create_rule", "title": "...", "description": "...", "candidate": <index>, "text": "...", "why": "...", "about": "user" | "repo", "tied_to": null, "requirements": []},
   {"op": "patch_rule", "candidate": <index>, "id": "...", "old": "...", "new": "...", "effect": "confirms" | "contradicts"},
   {"op": "retire_rule", "candidate": <index>, "id": "...", "replaced_by": null},
-  {"op": "create_skill", "candidate": <index>, "name": "...", "description": "Use when ...", "body": "## When to use\n...", "about": "repo", "requirements": [], "trigger_tests": {"should": [], "should_not": []}, "files": {}},
+  {"op": "create_skill", "candidate": <index>, "name": "...", "title": "...", "description": "Use when ...", "body": "## When to use\n...", "about": "repo", "requirements": [], "trigger_tests": {"should": [], "should_not": []}, "files": {}},
   {"op": "patch_skill", "candidate": <index>, "id": "...", "old": "...", "new": "...", "effect": "confirms" | "contradicts", "file": null},
   {"op": "share", "candidate": <index>, "id": "..."},
   {"op": "unshare", "candidate": <index>, "id": "..."}

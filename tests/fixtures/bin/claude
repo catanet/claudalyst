@@ -22,6 +22,106 @@ if log:
             "CLAUDE_CONFIG_DIR": os.environ.get("CLAUDE_CONFIG_DIR"),
             "env": {k: os.environ.get(k) for k in keys}}) + "\n")
 
+
+def plugin(args):
+    """`claude plugin ...` acted out on a real-format install record under the config folder.
+    CLAUDALYST_STUB_PLUGIN_ROOT is the folder an install points at, CLAUDALYST_STUB_LATEST the
+    version an update brings, CLAUDALYST_STUB_PLUGIN_FAIL the subcommand that fails."""
+    config = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.environ["HOME"], ".claude")
+    folder = os.path.join(config, "plugins")
+    os.makedirs(folder, exist_ok=True)
+    record_path = os.path.join(folder, "installed_plugins.json")
+    markets_path = os.path.join(folder, "known_marketplaces.json")
+    load = lambda path, empty: json.load(open(path)) if os.path.exists(path) else empty
+    record = load(record_path, {"version": 2, "plugins": {}})
+    markets = load(markets_path, {})
+    words = [a for a in args if not a.startswith("-")]
+    scope = args[args.index("-s") + 1] if "-s" in args else "user"
+    cwd = os.path.realpath(os.getcwd())
+
+    def save():
+        json.dump(record, open(record_path, "w"))
+        json.dump(markets, open(markets_path, "w"))
+
+    def matching(plugin_id):
+        return [e for e in record["plugins"].get(plugin_id, [])
+                if e["scope"] == scope and (scope == "user" or e.get("projectPath") == cwd)]
+
+    command = " ".join(words[:2]) if words[0] == "marketplace" else words[0]
+    if os.environ.get("CLAUDALYST_STUB_PLUGIN_FAIL") in (words[0], command):
+        print("Error: %s failed" % command, file=sys.stderr)
+        return 1
+    if words[0] == "list":
+        rows = [dict(id=key, enabled=True, **e) for key, found in record["plugins"].items() for e in found]
+        print(os.environ.get("CLAUDALYST_STUB_PLUGIN_LIST", json.dumps(rows)))
+        return 0
+    if words[:2] == ["marketplace", "list"]:
+        rows = []
+        for name, location in markets.items():
+            repo, _, ref = location.partition("#")
+            if os.path.isabs(repo):
+                row = dict(name=name, source="directory", path=repo)
+            elif "://" in repo:
+                row = dict(name=name, source="git" if repo.endswith(".git") else "url", url=repo)
+            else:
+                row = dict(name=name, source="github", repo=repo)
+            if ref:
+                row["ref"] = ref
+            rows.append(row)
+        print(json.dumps(rows))
+        return 0
+
+    def plugin_release(plugin_id):
+        market = markets[plugin_id.partition("@")[2]]
+        ref = market.partition("#")[2]
+        root = json.loads(os.environ.get("CLAUDALYST_STUB_PLUGIN_REFS", "{}")).get(
+            ref, os.environ["CLAUDALYST_STUB_PLUGIN_ROOT"])
+        with open(os.path.join(root, ".claude-plugin/plugin.json"), encoding="utf-8") as manifest:
+            return root, json.load(manifest)["version"]
+
+    if words[:2] == ["marketplace", "add"]:
+        if markets.get("claudalyst") == words[2]:
+            print("Marketplace 'claudalyst' already on disk")
+            return 0
+        markets["claudalyst"] = words[2]
+    elif words[:2] == ["marketplace", "update"]:
+        if words[2:] and words[2] not in markets:
+            return 1
+    elif words[:2] == ["marketplace", "remove"]:
+        if markets.pop(words[2], None) is None:
+            return 1
+        record["plugins"] = {k: v for k, v in record["plugins"].items() if not k.endswith("@" + words[2])}
+    elif words[0] == "install":
+        if words[1].partition("@")[2] not in markets:
+            return 1
+        if matching(words[1]):
+            print("Plugin %s is already installed (scope: %s)" % (words[1], scope))
+            return 0
+        root, version = plugin_release(words[1])
+        entry = dict(scope=scope, installPath=root, version=version)
+        if scope != "user":
+            entry["projectPath"] = cwd
+        record["plugins"].setdefault(words[1], []).append(entry)
+    elif words[0] in ("update", "uninstall"):
+        found = matching(words[1])
+        if not found:
+            print("Failed to %s plugin %s" % (words[0], words[1]))
+            return 1
+        if words[0] == "uninstall":
+            record["plugins"][words[1]].remove(found[0])
+        else:
+            root, version = plugin_release(words[1])
+            found[0].update(installPath=root, version=os.environ.get("CLAUDALYST_STUB_LATEST") or version)
+    else:
+        return 1
+    save()
+    print("ok: " + " ".join(args))
+    return 0
+
+
+if sys.argv[1:2] == ["plugin"]:
+    sys.exit(plugin(sys.argv[2:]))
+
 if mode == "slow":
     time.sleep(30)
 elif mode in ("flood-stdout", "flood-stderr"):

@@ -10,15 +10,21 @@ parameterized.
 import json
 import math
 import os
+import re
 import sqlite3
+import stat
+import subprocess
+import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 
+from claudalyst import safedir
+
 BUSY_TIMEOUT_S = 10.0
-SCHEMA_VERSION = 10
+SCHEMA_VERSION = 11
 MATERIALIZED_SINCE = 3  # the version that gave `materialized` its checkout columns
 ITEM_COLUMNS_SINCE = 4  # the version that gave `items` `forked_from` and `user_pending`
 SEGMENTS_SINCE = 5  # the version that added `applied_segments` and `proposals`
@@ -32,6 +38,10 @@ MIN_SQLITE = (3, 24, 0)  # upsert syntax
 
 class SchemaTooNew(Exception):
     """The database was written by a newer schema than this code knows."""
+
+
+class UpgradePending(Exception):
+    """A hook found a store that a command or worker must upgrade."""
 
 
 def is_busy(exc: BaseException) -> bool:
@@ -460,9 +470,86 @@ def _pauses_from_meta(conn: sqlite3.Connection) -> None:
     conn.execute("DELETE FROM meta WHERE substr(key, 1, ?) = ?", (len(_PAUSED_IN), _PAUSED_IN))
 
 
-def migrate(conn: sqlite3.Connection) -> None:
+def derive_title(text: str) -> str:
+    clause = re.split(r";|:| \(|\. ", text, maxsplit=1)[0].strip() or text.strip()
+    if len(clause) <= 60:
+        return clause
+    cut = clause.rfind(" ", 0, 58)
+    return clause[:cut if cut > 0 else 57].rstrip() + "..."
+
+
+@contextmanager
+def _backup_before_migrate(conn: sqlite3.Connection) -> Iterator[None]:
+    """Publish the pre-upgrade image and keep it when the migration commits."""
+    filename = conn.execute("PRAGMA database_list").fetchone()[2]
+    if not filename:
+        yield
+        return
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    archive = Path(filename).parent / "archive"
+    archive.mkdir(mode=0o700, exist_ok=True)
+    with safedir.Dir.root(str(archive.parent)) as root:
+        try:
+            folder = root.child(archive.name)
+        except safedir.Unsafe as exc:
+            raise OSError("unsafe backup folder") from exc
+        if folder is None:
+            raise FileNotFoundError("missing backup folder")
+        with folder:
+            if os.name == "nt" and archive.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise OSError("unsafe backup folder")
+            identity = folder.identity()
+            # A reader may hold older WAL pages. Only copy once all commits are in state.db.
+            with closing(sqlite3.connect(filename)) as checkpoint:
+                busy, frames, copied = checkpoint.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            if busy or frames != copied:
+                raise sqlite3.OperationalError("database is busy")
+            name = "state-v%d-%d.db" % (version, time.time_ns())
+            tmp = "." + name + ".tmp"
+            source = tmp if folder.fd is not None else str(archive / tmp)
+            fd = os.open(source, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=folder.fd)
+            with os.fdopen(fd, "wb") as handle:
+                created = os.fstat(fd)
+                owned = tmp
+                try:
+                    # Closing a raw descriptor for state.db in this process can drop SQLite's
+                    # POSIX locks. The child only reads it and writes to the open private file.
+                    proc = subprocess.run(
+                        [sys.executable, "-I", "-S", "-c",
+                         "import shutil, sys\nwith open(sys.argv[1], 'rb') as db:\n"
+                         "    shutil.copyfileobj(db, sys.stdout.buffer)", filename],
+                        stdout=handle, stderr=subprocess.DEVNULL)
+                    if proc.returncode:
+                        raise OSError("database backup failed")
+                    os.fsync(handle.fileno())
+                    if os.name == "nt":
+                        handle.close()  # Windows requires the file closed for rename.
+                    current = root.stat(archive.name)
+                    if current is None or (current.st_dev, current.st_ino) != identity:
+                        raise OSError("backup folder moved")
+                    if folder.stat(name) is not None:
+                        raise FileExistsError("backup name already in use")
+                    folder.rename(tmp, folder, name)
+                    owned = name
+                    if folder.fd is not None:
+                        os.fsync(folder.fd)
+                    yield
+                except BaseException:
+                    if os.name == "nt":
+                        handle.close()
+                    with suppress(FileNotFoundError):
+                        if folder.identity() == identity:
+                            entry = folder.stat(owned)
+                            if entry is not None and os.path.samestat(entry, created):
+                                folder.unlink(owned)
+                    raise
+
+
+def migrate(conn: sqlite3.Connection, upgrade: bool = True, *, backup: bool = True) -> None:
     """Create or upgrade the schema; safe to call repeatedly and from several processes.
 
+    With upgrade disabled, initialize a new store but raise UpgradePending on an old store.
+    A confirmed purge can skip the backup while it holds the store exclusively.
     A store older than MATERIALIZED_SINCE has its `materialized` table rebuilt in the
     per-checkout shape (`_materialized_per_checkout`): each row moves to the checkout at its
     repository's recorded root, so the folders written there stay owned. A store older than
@@ -480,14 +567,18 @@ def migrate(conn: sqlite3.Connection) -> None:
         if version > SCHEMA_VERSION:
             raise SchemaTooNew("database schema %d is newer than supported %d"
                                % (version, SCHEMA_VERSION))
+        if 0 < version < SCHEMA_VERSION and not upgrade:
+            raise UpgradePending()
         return version
 
     if current() == SCHEMA_VERSION:
         return
-    with transaction(conn):
+    with ExitStack() as backups, transaction(conn):
         found = current()
         if found == SCHEMA_VERSION:
             return
+        if found and backup:
+            backups.enter_context(_backup_before_migrate(conn))
         old_rows = _old_materialized(conn) if 0 < found < MATERIALIZED_SINCE else None
         for statement in _SCHEMA:
             conn.execute(statement)
@@ -520,6 +611,14 @@ def migrate(conn: sqlite3.Connection) -> None:
         if 0 < found < SESSION_REPOS_SINCE:
             conn.execute("INSERT OR IGNORE INTO session_repos (session_id, repo_id) "
                          "SELECT session_id, repo_id FROM sessions")
+        for table, columns in (
+                ("items", (("title", "TEXT NOT NULL DEFAULT ''"),)),
+                ("runs", (("code", "TEXT"), ("exit_code", "INTEGER"),
+                          ("api_status", "INTEGER"), ("summary", "TEXT")))):
+            existing = {row[1] for row in conn.execute("PRAGMA table_info(%s)" % table)}
+            for column, kind in columns:
+                if column not in existing:
+                    conn.execute("ALTER TABLE %s ADD COLUMN %s %s" % (table, column, kind))
         conn.execute("PRAGMA user_version = %d" % SCHEMA_VERSION)
 
 
@@ -649,8 +748,15 @@ def ledger_skip(conn: sqlite3.Connection, session_id: str, offset: int) -> None:
         else:
             skips.append((start, offset))
         _set_skips(conn, session_id, skips)
-        key = LEDGER_SKIPPED_PREFIX + session_id
-        _set_pairs(conn, key, _joined(_pairs(conn, key) + [(start, offset)]))
+        ledger_keep_skipped(conn, session_id, start, offset)
+
+
+def ledger_keep_skipped(conn: sqlite3.Connection, session_id: str, start: int, end: int) -> None:
+    """Keep skipped bytes across a later shrink without moving either ledger offset."""
+    if end > start:
+        with transaction(conn):
+            key = LEDGER_SKIPPED_PREFIX + session_id
+            _set_pairs(conn, key, _joined(_pairs(conn, key) + [(start, end)]))
 
 
 def ledger_skip_shorter(conn: sqlite3.Connection, session_id: str, offset: int) -> None:
@@ -659,11 +765,7 @@ def ledger_skip_shorter(conn: sqlite3.Connection, session_id: str, offset: int) 
     its enqueued offset, so replaced by a shorter file or shrunk and grown again. Neither
     offset moves: the next capture declares the transcript shorter, and the ledger restarts
     past the stretch. What the shorter file kept from before is not learned again."""
-    if offset <= 0:
-        return
-    with transaction(conn):
-        key = LEDGER_SKIPPED_PREFIX + session_id
-        _set_pairs(conn, key, _joined(_pairs(conn, key) + [(0, offset)]))
+    ledger_keep_skipped(conn, session_id, 0, offset)
 
 
 def ledger_skipped_within(conn: sqlite3.Connection, session_id: str, size: int) -> int:
@@ -754,35 +856,40 @@ def ledger_reset(conn: sqlite3.Connection, session_id: str, offset: int) -> None
 # runs
 
 def run_started(conn: sqlite3.Connection, job_id: str, account: str,
-                repo_id: Optional[str], at: float) -> None:
+                repo_id: Optional[str], at: float, summary: Optional[str] = None) -> None:
     with transaction(conn):
         conn.execute(
-            "INSERT INTO runs (job_id, account, repo_id, started) VALUES (?, ?, ?, ?) "
+            "INSERT INTO runs (job_id, account, repo_id, started, summary) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT (job_id) DO UPDATE SET account = excluded.account, "
             "repo_id = excluded.repo_id, started = excluded.started, "
-            "finished = NULL, outcome = NULL, reason = NULL",
-            (job_id, account_value(account), repo_id, at))
+            "finished = NULL, outcome = NULL, reason = NULL, code = NULL, exit_code = NULL, "
+            "api_status = NULL, summary = excluded.summary",
+            (job_id, account_value(account), repo_id, at, summary))
 
 
 def run_finished(conn: sqlite3.Connection, job_id: str, outcome: str,
-                 reason: Optional[str], at: float) -> None:
+                 reason: Optional[str], at: float, code: Optional[str] = None,
+                 exit_code: Optional[int] = None, api_status: Optional[int] = None,
+                 summary: Optional[str] = None) -> None:
     with transaction(conn):
-        conn.execute(
-            "UPDATE runs SET finished = ?, outcome = ?, reason = ? WHERE job_id = ?",
-            (at, outcome, reason, job_id))
+        conn.execute("UPDATE runs SET finished = ?, outcome = ?, reason = ?, code = ?, "
+                     "exit_code = ?, api_status = ?, summary = COALESCE(?, summary) WHERE job_id = ?",
+                     (at, outcome, reason, code, exit_code, api_status, summary, job_id))
 
 
 def run_closed(conn: sqlite3.Connection, job_id: str, account: str, repo_id: Optional[str],
-               started: float, outcome: str, reason: Optional[str], at: float) -> None:
+               started: float, outcome: str, reason: Optional[str], at: float,
+               summary: Optional[str] = None) -> None:
     """`run_finished`, adding the row first when the job never reached `run_started`; an
     added row's start is `started`."""
     with transaction(conn):
         conn.execute(
-            "INSERT INTO runs (job_id, account, repo_id, started, finished, outcome, reason) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "INSERT INTO runs (job_id, account, repo_id, started, finished, outcome, reason, summary) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (job_id) DO UPDATE SET finished = excluded.finished, "
-            "outcome = excluded.outcome, reason = excluded.reason",
-            (job_id, account_value(account), repo_id, started, at, outcome, reason))
+            "outcome = excluded.outcome, reason = excluded.reason, "
+            "summary = COALESCE(runs.summary, excluded.summary)",
+            (job_id, account_value(account), repo_id, started, at, outcome, reason, summary))
 
 
 JOB_APPLIED_PREFIX = "job-applied:"  # meta key prefix: a job that applied its own work
@@ -1063,9 +1170,11 @@ def account_key(value: object) -> str:
 
 
 def session_seen(conn: sqlite3.Connection, session_id: str, transcript_path: str,
-                 repo_id: str, account: str, at: float) -> None:
+                 repo_id: str, account: str, at: float, *, started: bool = True) -> None:
     """Record a session; a transcript path or an account key that is not valid UTF-8 is kept
-    as its bytes. The row keeps the latest repository, and `session_repos` every one."""
+    as its bytes. The row keeps the latest repository, and `session_repos` every one.
+    A capture without an observed start keeps first_seen at infinity, so every repository's
+    pauses count until a session start supplies its timestamp."""
     with transaction(conn):
         conn.execute("INSERT OR IGNORE INTO session_repos (session_id, repo_id) VALUES (?, ?)",
                      (session_id, repo_id))
@@ -1073,6 +1182,8 @@ def session_seen(conn: sqlite3.Connection, session_id: str, transcript_path: str
             "INSERT INTO sessions (session_id, transcript_path, repo_id, account, "
             "first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?) "
             "ON CONFLICT (session_id) DO UPDATE SET "
+            "first_seen = CASE WHEN sessions.first_seen = ? THEN excluded.first_seen "
+            "ELSE sessions.first_seen END, "
             "transcript_path = CASE WHEN excluded.last_seen >= sessions.last_seen "
             "THEN excluded.transcript_path ELSE sessions.transcript_path END, "
             "repo_id = CASE WHEN excluded.last_seen >= sessions.last_seen "
@@ -1081,7 +1192,7 @@ def session_seen(conn: sqlite3.Connection, session_id: str, transcript_path: str
             "THEN excluded.account ELSE sessions.account END, "
             "last_seen = MAX(sessions.last_seen, excluded.last_seen)",
             (session_id, _path_value(str(transcript_path)), repo_id, account_value(account),
-             at, at))
+             at if started else math.inf, at, math.inf))
 
 
 def session_repo(conn: sqlite3.Connection, session_id: str) -> Optional[str]:

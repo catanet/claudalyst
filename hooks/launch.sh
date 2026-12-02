@@ -20,11 +20,11 @@ fail() {
 }
 
 PY=
-if command -v python3 >/dev/null 2>&1 && python3 -c "$CHECK" >/dev/null 2>&1; then
+if command -v python3 >/dev/null 2>&1 && python3 -I -c "$CHECK" >/dev/null 2>&1; then
     PY=python3
-elif command -v python >/dev/null 2>&1 && python -c "$CHECK" >/dev/null 2>&1; then
+elif command -v python >/dev/null 2>&1 && python -I -c "$CHECK" >/dev/null 2>&1; then
     PY=python
-elif command -v py >/dev/null 2>&1 && py -3 -c "$CHECK" >/dev/null 2>&1; then
+elif command -v py >/dev/null 2>&1 && py -3 -I -c "$CHECK" >/dev/null 2>&1; then
     PY=py
 fi
 
@@ -44,6 +44,6 @@ fi
 [ -f "$ROOT/hooks/run.py" ] || fail "$1" no-entry-script
 
 if [ "$PY" = "py" ]; then
-    exec py -3 "$ROOT/hooks/run.py" "$@"
+    exec py -3 -I "$ROOT/hooks/run.py" "$@"
 fi
-exec "$PY" "$ROOT/hooks/run.py" "$@"
+exec "$PY" -I "$ROOT/hooks/run.py" "$@"

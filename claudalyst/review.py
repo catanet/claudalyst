@@ -33,8 +33,8 @@ from .paths import StorePaths
 from .rules import NAME_LIMIT, TEXT_LIMIT, WHY_LIMIT, one_line
 from .scrub import find_secret, has_home_path
 from .config import Config
-from .validate import (WHY_MAX_CHARS, OpContext, Verdict, check_operation, check_skill_content,
-                       item_scan_problem, name_taken, rule_text_problem)
+from .validate import (DESCRIPTION_MAX, WHY_MAX_CHARS, OpContext, Verdict, check_operation, check_skill_content,
+                       format_warnings, has_line_break, item_scan_problem, name_taken, rule_text_problem)
 
 LISTED_PREFIX = "review-listed:"  # meta key prefix: the ids a review printed, by receipt
 RECEIPTS_KEY = "review-receipts"  # meta key: the receipts not yet used, oldest first
@@ -55,8 +55,8 @@ _DEFAULT_MAX_SKILLS = Config().max_skills_per_repo
 _ID_SHAPE = re.compile(r"\A[rs]-[0-9a-f]{12}\Z")
 _PROPOSAL_SHAPE = re.compile(r"\Ap-[0-9a-f]{12}\Z")
 _RECEIPT_SHAPE = re.compile(r"\A[0-9a-f]{8}\Z")
-_RULE_FIELDS = ("text", "why")
-_SKILL_FIELDS = ("name", "description", "body")
+_RULE_FIELDS = ("text", "why", "title", "description")
+_SKILL_FIELDS = ("name", "description", "body", "title")
 
 
 class Refused(Exception):
@@ -81,6 +81,7 @@ class ReviewLine:
     stale: bool
     tied_to: Optional[str]
     not_shown_in: List[str] = dataclasses.field(default_factory=list)  # repositories left out
+    title: str = ""
     held: bool = False  # a `user` rule held in its origin repository until confirmed
 
 
@@ -133,10 +134,10 @@ def _changes(p: db.Proposal, item: items.Item) -> List[str]:
     return changes
 
 
-def proposal_lines(conn: sqlite3.Connection, page_no: int = 1) -> Tuple[List[ProposalLine], int]:
+def proposal_lines(conn: sqlite3.Connection, page_no: int = 1, repo_id: Optional[str] = None) -> Tuple[List[ProposalLine], int]:
     """The proposals of page `page_no` (MAX_PROPOSALS each, newest first), and how many older
     ones there are after it."""
-    found = db.proposals(conn)
+    found = [p for p in db.proposals(conn) if repo_id is None or p.repo_id == repo_id]
     start = (max(page_no, 1) - 1) * MAX_PROPOSALS
     lines = []  # type: List[ProposalLine]
     for p in found[start:start + MAX_PROPOSALS]:
@@ -232,7 +233,7 @@ def _line(item: items.Item, not_shown_in: Sequence[str] = ()) -> ReviewLine:
         confirmations=item.confirmations, contradictions=item.contradictions,
         status=item.status, not_shown=item.not_shown, stale=item.stale_flag,
         tied_to=tied or None, not_shown_in=[one_line(r, NAME_LIMIT) for r in not_shown_in],
-        held=item.user_pending)
+        held=item.user_pending, title=one_line(item.title, TEXT_LIMIT))
 
 
 def _repo_label(conn: sqlite3.Connection, repo_id: str) -> str:
@@ -360,6 +361,8 @@ def render(groups: Sequence[ReviewGroup]) -> str:
             kind = "skill " if line.kind == "skill" else ""
             text = "- %s [%s] %s%s" % (one_line(line.item_id, NAME_LIMIT),
                                        one_line(line.status, NAME_LIMIT), kind, what)
+            if line.title:
+                text += " [" + line.title + "]"
             if why:
                 text += " (%s)" % why
             out.append(text + " | " + _flags(line))
@@ -390,6 +393,12 @@ def _receipts(conn: sqlite3.Connection) -> List[str]:
 
 def _set_receipts(conn: sqlite3.Connection, receipts: List[str]) -> None:
     db.meta_set(conn, RECEIPTS_KEY, json.dumps(receipts))
+
+
+def mark_seen(conn: sqlite3.Connection, item_ids: Sequence[str]) -> None:
+    with db.transaction(conn):
+        for item_id in item_ids:
+            db.review_mark_set(conn, item_id, db.newest_change(conn, item_id))
 
 
 def commit_review(conn: sqlite3.Connection, pg: Page) -> str:
@@ -710,9 +719,11 @@ def check_restores(conn: sqlite3.Connection, item_ids: Sequence[str], repo_id: O
 
 
 def restore(conn: sqlite3.Connection, paths: StorePaths, item_id: str,
-            repo_id: Optional[str], max_skills: int = _DEFAULT_MAX_SKILLS) -> Restored:
+            repo_id: Optional[str], max_skills: int = _DEFAULT_MAX_SKILLS, *,
+            expected_revision: Optional[int] = None) -> Restored:
     """Lift the tombstone for the same scope it was made for, or revive an archived item.
 
+    When the caller supplies the displayed revision, the same removal must still exist.
     An item that a merge absorbed is revived by undoing the whole merge: the kept item and
     every absorbed item go back to their state before it, and that state is checked as a whole
     (`_undo_problem`: names, the cap and tombstones for each of them in every repository it
@@ -722,6 +733,11 @@ def restore(conn: sqlite3.Connection, paths: StorePaths, item_id: str,
     path, checks included, is one transaction. The store files the restore queued are written
     after it commits; a failure there is logged, and they stay queued for the next sync."""
     with db.transaction(conn):
+        if expected_revision is not None and conn.execute(
+                "SELECT 1 FROM items JOIN tombstones ON items.id=tombstones.item_id "
+                "WHERE items.id=? AND items.revision=? AND tombstones.repo_id IS ?",
+                (item_id, expected_revision, repo_id)).fetchone() is None:
+            raise Refused("stale")
         merge, restored, left = _restore_in(conn, item_id, repo_id, max_skills)
     _files(conn, paths, [item_id] + ([merge[1]] + restored if merge is not None else []))
     if merge is None:
@@ -759,14 +775,15 @@ def reject(conn: sqlite3.Connection, paths: StorePaths, proposal_id: str) -> Non
 
 
 def edit_fields(item: items.Item) -> Dict[str, Any]:
-    """The fields a person may correct: text and why for a rule; the rest for a skill.
+    """The fields a person may correct, plus the fixed skill name and file names.
 
     `revision` is the stored revision they were read at; `save` refuses a file read at another.
     """
     if item.kind == "skill":
-        return {"name": item.name, "description": item.description, "body": item.body,
+        return {"name": item.name, "title": item.title, "description": item.description, "body": item.body,
                 "files": sorted(item.files), "revision": item.revision}
-    return {"text": item.text, "why": item.why, "revision": item.revision}
+    return {"title": item.title, "description": item.description, "text": item.text,
+            "why": item.why, "revision": item.revision}
 
 
 def _field_problem(item: items.Item, fields: Mapping[str, Any]) -> Optional[Verdict]:
@@ -791,10 +808,14 @@ def _field_problem(item: items.Item, fields: Mapping[str, Any]) -> Optional[Verd
     return None
 
 
-def _request_digest(item: items.Item, fields: Mapping[str, Any]) -> str:
+def _request_digest(item: items.Item, fields: Mapping[str, Any], *, legacy: bool = False) -> str:
     """A digest of the contents a save requested: the editable fields, without the revision."""
     names = _SKILL_FIELDS if item.kind == "skill" else _RULE_FIELDS
-    data = json.dumps([fields[n] for n in names])  # ascii-escaped: total for any str
+    supplied = {n: fields[n] for n in names if n in fields}
+    if "files" in fields and not legacy:
+        # The file names are fixed and checked before a retry can succeed.
+        supplied["files"] = sorted(item.files)
+    data = json.dumps(list(supplied.values()) if legacy else supplied)
     return hashlib.sha256(data.encode("utf-8")).hexdigest()
 
 
@@ -814,9 +835,15 @@ def _already_saved(conn: sqlite3.Connection, item: items.Item,
         record = json.loads(db.meta_get(conn, SAVED_PREFIX + item.id) or "null")
     except ValueError:
         return False
-    return (isinstance(record, dict) and record.get("base") == fields["revision"]
-            and record.get("revision") == item.revision
-            and record.get("digest") == _request_digest(item, fields))
+    if (not isinstance(record, dict) or record.get("base") != fields["revision"]
+            or record.get("revision") != item.revision):
+        return False
+    if record.get("digest") == _request_digest(item, fields):
+        return True
+    # A value-only rule receipt with one optional field could mean title or description.
+    if item.kind == "rule" and ("title" in fields) != ("description" in fields):
+        return False
+    return record.get("digest") == _request_digest(item, fields, legacy=True)
 
 
 def _context_for(conn: sqlite3.Connection, ctx: OpContext, repo_id: str) -> OpContext:
@@ -853,7 +880,12 @@ def _why_problem(why: str, home: str) -> Optional[Verdict]:
 
 def _check_rule(conn: sqlite3.Connection, item: items.Item, fields: Mapping[str, Any],
                 ctx: OpContext) -> Verdict:
-    changed = False
+    changed = fields["title"] != item.title or fields["description"] != item.description
+    if has_line_break(fields["title"]):
+        return Verdict(False, "bad-text")
+    if fields["description"] != item.description and (
+            has_line_break(fields["description"]) or len(fields["description"]) > DESCRIPTION_MAX):
+        return Verdict(False, "bad-description")
     if fields["text"] != item.text:
         changed = True
         op = PatchRule(candidate=0, id=item.id, old=item.text, new=fields["text"],
@@ -877,14 +909,17 @@ def _check_skill(item: items.Item, fields: Mapping[str, Any], ctx: OpContext) ->
     if not item.created_by_claudalyst:
         return Verdict(False, "no-target")
     changed = [n for n in ("description", "body") if fields[n] != getattr(item, n)]
-    if not changed:
+    if not changed and fields["title"] == item.title:
         return Verdict(False, "no-change")
     for name in changed:
         found = _scan_problem(fields[name], ctx.home)
         if found is not None:
             return found
-    return check_skill_content(fields["description"], fields["body"], sorted(item.files)) \
-        or Verdict(True)
+    if changed:
+        problem = check_skill_content(fields["description"], fields["body"], sorted(item.files))
+        if problem is not None:
+            return problem
+    return Verdict(True)
 
 
 def save(conn: sqlite3.Connection, paths: StorePaths, item_id: str,
@@ -911,8 +946,11 @@ def save(conn: sqlite3.Connection, paths: StorePaths, item_id: str,
         return Verdict(False, "unknown-id")
     if item.status not in items.LIVE:
         return Verdict(False, "no-target")
+    request = fields
+    optional_metadata = ("title", "description") if item.kind == "rule" else ("title",)
+    fields = {**{name: getattr(item, name) for name in optional_metadata}, **fields}
     problem = _field_problem(item, fields)
-    if problem is not None and problem.reason == "stale" and _already_saved(conn, item, fields):
+    if problem is not None and problem.reason == "stale" and _already_saved(conn, item, request):
         # A retry is still a request: it must be in scope, a target and shaped as a fresh one.
         if item_id not in ctx.in_scope:
             return Verdict(False, "not-in-scope")
@@ -920,7 +958,7 @@ def save(conn: sqlite3.Connection, paths: StorePaths, item_id: str,
             return Verdict(False, "no-target")
         if item.kind == "skill" and "files" in fields and fields["files"] != sorted(item.files):
             return Verdict(False, "files-fixed")
-        return _write_files(conn, paths, item_id)
+        return _saved_result(conn, paths, item)
     if problem is not None:
         return problem
     seen = ctx.in_scope.get(item_id)
@@ -959,9 +997,16 @@ def save(conn: sqlite3.Connection, paths: StorePaths, item_id: str,
         items.promote_pending(conn, item_id)
         items.queue_files(conn, item, before if item.version != before.version else None)
         _mark_own(conn, item_id, before_marks)
-        _record_save(conn, item_id, before.revision, _request_digest(item, fields))
+        _record_save(conn, item_id, before.revision, _request_digest(item, request))
     log(paths, "item-saved", item=item_id)
-    return _write_files(conn, paths, item_id)
+    return _saved_result(conn, paths, item)
+
+
+def _saved_result(conn: sqlite3.Connection, paths: StorePaths, item: items.Item) -> Verdict:
+    result = _write_files(conn, paths, item.id)
+    if item.kind == "rule":
+        result.warnings = format_warnings(item.title, item.text, item.why)
+    return result
 
 
 def _write_files(conn: sqlite3.Connection, paths: StorePaths, item_id: str) -> Verdict:

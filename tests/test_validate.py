@@ -7,6 +7,7 @@ from claudalyst import items
 from claudalyst.condense import condense
 from claudalyst.config import Limits
 from claudalyst.items import Item
+from claudalyst import validate
 from claudalyst.operations import Candidate, CreateRule, PatchRule, RetireRule, Share, Unshare
 from claudalyst.transcript import parse
 from claudalyst.skillfile import UNCONFIRMED_LINE
@@ -222,10 +223,28 @@ class TestCheckOperation(unittest.TestCase):
         return OpContext(**base)
 
     def create(self, **kw):
-        base = dict(candidate=0, text="Run the linter before every commit.", why="keeps style stable",
-                    about="repo")  # type: Dict[str, Any]
+        base = dict(candidate=0, title="Check first", text="Run the linter before every commit.", why="keeps style stable",
+                    about="repo", description="Check formatting before saving changes.")  # type: Dict[str, Any]
         base.update(kw)
         return CreateRule(**base)
+
+    def test_model_rule_format(self):
+        self.assertFalse(check_operation(self.create(title="   "), self.ctx()).ok)
+        for description in ("", " "):
+            self.assertFalse(check_operation(self.create(description=description), self.ctx()).ok)
+        long_title = " ".join(["word"] * (validate.TITLE_MAX_WORDS + 1))
+        self.assertFalse(check_operation(self.create(title=long_title), self.ctx()).ok)
+        copied = self.create(title="Run the checks", text="Run the checks before sharing the change.",
+                             description="Verify a change is ready to share.")
+        self.assertTrue(check_operation(copied, self.ctx()).form)
+        self.assertIsNotNone(validate.item_scan_problem(make_rule(title="Two\nlines"), HOME))
+        for key, limit in (("title", validate.TITLE_MAX), ("text", validate.RULE_MAX),
+                           ("why", validate.WHY_MAX)):
+            result = check_operation(self.create(**{key: "x" * (limit + 1)}), self.ctx())
+            self.assertEqual((result.ok, result.form), (False, True))
+        self.assertFalse(check_operation(self.create(text="Read first. Then write."), self.ctx()).ok)
+        for text in ("Check `a. B`.", "Use e.g. This", "Use U.S. English", "Use version 3.9"):
+            self.assertTrue(validate.one_sentence(text))
 
     def test_valid_create(self):
         self.assertTrue(check_operation(self.create(requirements=["tool:hardhat", "env:linux"]),
@@ -272,7 +291,7 @@ class TestCheckOperation(unittest.TestCase):
                    {"why": " ".join(["word"] * 300)}):
             v = check_operation(self.create(**kw), self.ctx())
             self.assertEqual((v.ok, v.form, v.reason), (False, True, "too-long"), list(kw))
-        self.assertTrue(check_operation(self.create(why="a" * 200), self.ctx()).ok)
+        self.assertTrue(check_operation(self.create(why="a" * validate.WHY_MAX), self.ctx()).ok)
 
     def test_zero_width_only_text_is_empty(self):
         v = check_operation(self.create(text="\u200b\u2060"), self.ctx())

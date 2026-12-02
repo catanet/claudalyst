@@ -35,7 +35,8 @@ class TestArgv(unittest.TestCase):
     def test_argv_is_exact(self):
         self.assertEqual(
             print_mode_argv(["claude"], "sonnet", "low", {"type": "object"}),
-            ["claude", "-p", "--model", "sonnet", "--effort", "low", "--max-turns", "1",
+            ["claude", "-p", "--model", "sonnet", "--effort", "low",
+             "--max-turns", str(runner.MAX_TURNS),
              "--tools", "", "--disallowedTools", "mcp__*", "--output-format", "json",
              "--json-schema", '{"type":"object"}', "--no-session-persistence"])
 
@@ -195,6 +196,7 @@ class TestClassifyAndParse(unittest.TestCase):
         out = json.dumps({"type": "result", "is_error": True, "api_error_status": 429,
                           "result": "slow down"})
         self.assertIsInstance(classify_failure(1, out, ""), UsageLimitError)
+        self.assertEqual(classify_failure(1, out, "").status, 429)
 
     def test_limit_wording_with_failure_exit_is_usage_limit(self):
         err = classify_failure(1, "", "Usage limit reached")
@@ -208,6 +210,22 @@ class TestClassifyAndParse(unittest.TestCase):
         err = classify_failure(1, out, "")
         self.assertIs(type(err), RunnerError)
 
+    def test_a_failed_run_carries_the_cli_codes_but_never_free_text(self):
+        cases = [({"subtype": "error_max_turns", "api_error_status": 400}, 1,
+                  ("error_max_turns", 1, 400)),
+                 ({"subtype": "Prompt is too long, PLANTED", "result": "PLANTED"}, 1,
+                  ("other", 1, None)),
+                 ({"subtype": "private_identifier"}, 1, ("other", 1, None)),
+                 ({"subtype": ["error_max_turns"]}, 1, ("other", 1, None)),
+                 ({"subtype": "success"}, 1, ("success", 1, None)),
+                 ({"result": "PLANTED"}, 2, (None, 2, None))]
+        for envelope, returncode, codes in cases:
+            with self.subTest(envelope=envelope):
+                out = json.dumps(dict({"type": "result", "is_error": True}, **envelope))
+                err = classify_failure(returncode, out, "PLANTED on stderr")
+                self.assertIs(type(err), RunnerError)
+                self.assertEqual((err.code, err.exit, err.status), codes)
+
     def test_limit_wording_with_success_exit_is_not(self):
         self.assertNotIsInstance(classify_failure(0, "usage limit", ""), UsageLimitError)
 
@@ -216,6 +234,7 @@ class TestClassifyAndParse(unittest.TestCase):
             out = json.dumps({"type": "result", "is_error": True, "api_error_status": status,
                               "result": "something went wrong"})
             self.assertIsInstance(classify_failure(1, out, ""), TransientError, status)
+            self.assertEqual(classify_failure(1, out, "").status, status)
 
     def test_connection_failures_are_transient(self):
         for text in ("connect ECONNREFUSED 127.0.0.1:443", "getaddrinfo ENOTFOUND host",

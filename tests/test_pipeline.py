@@ -17,12 +17,12 @@ from claudalyst.config import Config, Limits
 from claudalyst.identity import Repo, resolve_repo
 from claudalyst.jobs import Job
 from claudalyst.profile import scan
-from claudalyst.runner import MalformedOutput, UsageLimitError
+from claudalyst.runner import CliRunner, MalformedOutput, UsageLimitError
 from claudalyst.transcript import Event
 from claudalyst.schemas import SCREEN_SCHEMA, TRIGGER_SCHEMA, WRITE_SCHEMA, SchemaError
 from tests.fixtures.sessions import (CORRECTION, PLANTS, SessionBuilder, control_correction,
                                      poisoned_session)
-from tests.helpers import ScriptedRunner, fake_repo, fake_worktree, temp_env
+from tests.helpers import ScriptedRunner, fake_repo, fake_worktree, stub_env, temp_env
 from tests.test_trigger import requests_in
 
 REMOTE = "https://example.test/org/proj.git"
@@ -47,7 +47,8 @@ def candidate(quote, evidence, title="Use pathlib", lesson="Use pathlib for file
 
 
 def create_op(candidate=0, text=RULE, why="the project avoids os.path", about="repo"):
-    return {"op": "create_rule", "candidate": candidate, "text": text, "why": why, "about": about}
+    return {"op": "create_rule", "title": "Check first", "description": "Verify a change before sharing it.",
+            "candidate": candidate, "text": text, "why": why, "about": about}
 
 
 def write_answer(*operations, skipped=()):
@@ -71,6 +72,9 @@ class PipelineCase(unittest.TestCase):
 
     def deps(self, answers, cfg=None):
         self.runner = ScriptedRunner(answers)
+        if cfg and cfg.exclude_globs:
+            self.env.paths.config.write_text(json.dumps({"exclude_globs": cfg.exclude_globs}),
+                                             encoding="utf-8")
         return pipeline.Deps(paths=self.env.paths, conn=self.conn, cfg=cfg or Config(),
                              runner=self.runner, clock=lambda: 1000.0, home=str(self.env.home),
                              materialize=self.materialized.append)
@@ -835,6 +839,43 @@ class TranscriptStateTest(PipelineCase):
                 self.assertEqual(self.runner.calls, [])
                 self.assertEqual(self.ledger_offset(builder), transcript.complete_size(path))
                 db.ledger_reset(self.conn, builder.session_id, 0)
+
+    def test_a_new_exclusion_skips_the_job_before_sending_its_transcript(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        env, log = stub_env(self.env.env, "success", [screen_answer()])
+        deps = dataclasses.replace(self.deps([]), runner=CliRunner(env, self.env.home))
+        self.env.paths.config.write_text(json.dumps({"exclude_globs": [str(self.proj)]}), encoding="utf-8")
+        results = pipeline.process_job(self.job(builder, path), deps)
+        self.assertFalse(log.exists())
+        self.assertEqual(results[-1].reason, "excluded")
+        self.assertEqual(self.ledger_offset(builder), path.stat().st_size)
+
+    def test_a_shrink_keeps_the_bytes_excluded_by_the_worker(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        lines = path.read_bytes().splitlines(keepends=True)
+        start = len(lines[0])
+        db.ledger_commit(self.conn, builder.session_id, start, None)
+        job = self.job(builder, path, start=start)
+        deps = self.deps([], cfg=Config(exclude_globs=(str(self.proj),)))
+        pipeline.process_job(job, deps)
+        self.assertEqual(db.ledger_skipped_within(self.conn, builder.session_id, start), 0)
+        self.env.paths.config.unlink()
+        path.write_bytes(b"".join(lines[:2]))
+        pipeline.process_job(job, deps)
+        self.assertEqual(self.ledger_offset(builder), path.stat().st_size)
+
+    def test_exclusion_set_by_screen_stops_the_writer(self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        def exclude():
+            self.env.paths.config.write_text(json.dumps({"exclude_globs": [str(self.proj)]}), encoding="utf-8")
+        runner = PausingRunner([self.screen_for(path), write_answer(create_op())], exclude, schema=SCREEN_SCHEMA)
+        results = pipeline.process_job(self.job(builder, path), dataclasses.replace(self.deps([]), runner=runner))
+        self.assertNotIn(WRITE_SCHEMA, [call["schema"] for call in runner.calls])
+        self.assertEqual(results[-1].reason, "excluded")
+        self.assertEqual(self.ledger_offset(builder), path.stat().st_size)
 
     def record_checkout(self, root):
         rows = materialized.Rows(self.conn, self.repo.id, str(root))
@@ -1825,7 +1866,7 @@ CONFIRM = "great, it installs fine in a clean folder, thanks"
 
 
 def skill_op(candidate=0, name=SKILL_NAME, body=SKILL_BODY, files=None):
-    return {"op": "create_skill", "candidate": candidate, "name": name,
+    return {"op": "create_skill", "candidate": candidate, "name": name, "title": "Package publication",
             "description": SKILL_DESCRIPTION, "body": body, "about": "repo", "requirements": [],
             "trigger_tests": {"should": list(SHOULD), "should_not": list(SHOULD_NOT)},
             "files": dict(files or {})}

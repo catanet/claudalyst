@@ -9,10 +9,12 @@ the allowed values, never stored text.
 import json
 import sqlite3
 import time
+from dataclasses import fields
+from functools import partial
 from pathlib import Path
 from typing import Callable, Dict, List, Mapping, Optional, TextIO
 
-from .config import CHOICES, INITIALIZED, MEANINGS, Config
+from .config import CHOICES, INITIALIZED, MEANINGS, Config, Limits, _overrides, valid_prefix
 from .fsutil import atomic_write_text
 from .locks import Lock
 from .paths import store_paths
@@ -91,11 +93,40 @@ def _marked_in_database(path: Path) -> bool:
     return row is not None and row[0] not in (None, "", "0")
 
 
+def _parse_value(key: str, raw: str) -> object:
+    nested = key.startswith("limits.")
+    name = key[7:] if nested else key
+    cls = Limits if nested else Config
+    default = getattr(cls(), name)
+    value: object = raw
+    if isinstance(default, bool):
+        if raw.lower() not in ("true", "false"):
+            raise ValueError()
+        value = raw.lower() == "true"
+    elif isinstance(default, int):
+        value = int(raw)
+    elif name == "exclude_globs":
+        value = [part.strip() for part in raw.split(",") if part.strip()]
+    elif name == "prefix" and not valid_prefix(raw):
+        raise ValueError()
+    if name not in _overrides(cls, {name: value}):
+        raise ValueError()
+    return value
+
+
+_KEYS = [f.name for f in fields(Config) if f.name != "limits"] + ["limits." + f.name for f in fields(Limits)]
+SETTABLE: Dict[str, Callable[[str], object]] = {k: partial(_parse_value, k) for k in _KEYS}
+
+
 def check(key: str, value: str) -> Optional[str]:
     """A reason code when `key` is not a setting or `value` is not one of its choices."""
-    if key not in CHOICES:
+    if key not in SETTABLE:
         return "unknown-key"
-    return None if value in CHOICES[key] else "bad-value"
+    try:
+        SETTABLE[key](value)
+    except (ValueError, TypeError):
+        return "bad-value"
+    return None
 
 
 def write(path: Path, changes: Mapping[str, str], lock_path: Path,
@@ -120,7 +151,14 @@ def write(path: Path, changes: Mapping[str, str], lock_path: Path,
         data = _read(path)
         if data is None:
             return "config-unreadable"
-        data.update(changes)
+        for key, value in changes.items():
+            if key.startswith("limits."):
+                previous = data.get("limits")
+                nested = dict(previous) if isinstance(previous, dict) else {}
+                nested[key[7:]] = SETTABLE[key](value)
+                data["limits"] = nested
+            else:
+                data[key] = SETTABLE[key](value)
         data[INITIALIZED] = True
         if not lock.held():  # taken over as stale while this change waited: write nothing
             return "store-busy"

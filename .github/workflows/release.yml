@@ -1,0 +1,51 @@
+# Attaches the installer to each published release, with its SHA-256, so that
+# releases/latest/download/install.sh always serves the latest release's copy. The release's
+# tag must name the version in .claude-plugin/plugin.json (tag v0.3.0 for version 0.3.0),
+# because that version is what Claude Code installs and updates by.
+name: release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  installer:
+    name: attach install.sh
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.release.tag_name }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check the tag names the plugin's version
+        run: |
+          version=$(python3 -c 'import json; print(json.load(open(".claude-plugin/plugin.json"))["version"])')
+          if [ "$TAG" != "v$version" ]; then
+            echo "The tag $TAG does not name the plugin's version $version: tag it v$version."
+            exit 1
+          fi
+      - name: Check the installer's syntax
+        run: sh -n install.sh
+      - name: Attach the installer and its checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum install.sh > install.sh.sha256
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha)
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "The tag $TAG moved since the release was published." >&2
+            exit 1
+          fi
+          gh release upload "$TAG" install.sh install.sh.sha256 --clobber --repo "$GITHUB_REPOSITORY"

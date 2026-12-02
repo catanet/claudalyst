@@ -684,7 +684,7 @@ class SharedEditTest(ChangesCase):
         self.assertEqual(self.copies(), [])
 
     def test_with_shared_edits_local_an_edit_in_the_origin_stays_there(self):
-        shared = self.valid("shared", repos=[self.repo.id, self.repo2.id])
+        shared = self.valid("shared", title="Shared procedure", repos=[self.repo.id, self.repo2.id])
         self.run_sync()
         self.run_sync(repo=self.repo2)
         there = self.there().read_text(encoding="utf-8")
@@ -692,6 +692,7 @@ class SharedEditTest(ChangesCase):
         self.assertEqual(self.run_sync().imported, [PREFIX + "shared"])
         [copy] = self.copies()
         self.assertEqual((copy.forked_from, copy.repos), (shared.id, [self.repo.id]))
+        self.assertEqual(copy.title, shared.title)
         self.assertIn("with care", copy.body)
         self.assertEqual(self.get(shared).body, shared.body)
         self.assertNotIn(shared.id, [i.id for i in items.in_scope(self.conn, self.repo.id)])
@@ -1410,7 +1411,7 @@ class ProposeTest(ChangesCase):
             with self.subTest(shared_edits=value):
                 self.policy(shared_edits=value)
                 name = "shared-" + value
-                shared = self.valid(name, repos=[self.repo.id, repo2.id])
+                shared = self.valid(name, title="Shared procedure", repos=[self.repo.id, repo2.id])
                 self.run_sync(repo=repo2)
                 self.run_sync()
                 self.edit_skill_md(name, "1. Do %s." % name, "1. Do %s my way." % name)
@@ -1420,6 +1421,7 @@ class ProposeTest(ChangesCase):
                 self.assertEqual(target == shared.id, value == "global")
                 landed = items.get(self.conn, target)
                 assert landed is not None
+                self.assertEqual(landed.title, shared.title)
                 self.assertEqual(landed.status, "confirmed")
                 self.assertIn("my way", landed.body)
                 self.assertEqual("my way" in self.get(shared).body, value == "global")

@@ -4,6 +4,7 @@ name: Accepted design decisions
 paths:
   - 'claudalyst/**'
   - 'hooks/**'
+  - 'install.sh'
 ---
 
 The owner accepted these behaviors by design. Do not report them as defects unless a change makes
@@ -187,3 +188,20 @@ billed, or a removed lesson coming back without the person acting.
 
 **Upkeep.** Merges do not combine complementary supporting files and do not add up the absorbed
 items' counts.
+
+**Terminal command and updates**
+
+- **Which install runs.** The `claudalyst` launcher and `update` run only installs in the
+  person's own Claude Code install record, from any marketplace that provides a plugin named
+  `claudalyst`. Inside a project, its project or local install wins over the user install, as
+  Claude Code runs that install's hooks there. The launcher refresh after `update` runs a user or
+  managed install, or a project or local one only inside its project. A plugin's hooks already
+  run with the person's access, so the command crosses no new trust boundary.
+- **Installer reuse.** With a user install of `claudalyst@claudalyst` present, the installer
+  updates it through its registered marketplace and does not compare that marketplace's source
+  with the requested one. The source check guards a fresh install.
+- **Updates are not transactional.** `update` applies Claude Code operations one at a time and
+  stops at the first failure without undoing earlier ones. The README says to rerun it before
+  opening a session.
+
+The interactive app may load pinned, vendored UI libraries. Hooks and workers use only the standard library. A model-written rule has a title of at most 160 characters and 16 words, one imperative rule sentence up to 200 characters, and a reason up to 160 characters. Retry makes a pending job due now while preserving its attempts; during an account cooldown it refuses with `usage-limit` and changes nothing. `run` makes every waiting job due the same way and leaves them waiting during a cooldown.

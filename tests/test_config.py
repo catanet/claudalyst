@@ -49,6 +49,20 @@ class ConfigTests(unittest.TestCase):
             f.write_text(text, encoding="utf-8")
             self.assertEqual((read_config(f), load_config(f)), (Config(), Config()))
 
+    def test_strict_read_requires_a_valid_settings_object(self):
+        f = self._config_file()
+        self.assertEqual(read_config(f, strict=True), Config())
+        for data in (b"\xff", b'{"exclude_globs":', b"[]", b"null",
+                     b'{"exclude_globs":NaN}', b'{"exclude_globs":["private/*",3]}',
+                     b'{"exclude_globs":["private/*"],"exclude_globs":[]}'):
+            with self.subTest(data=data):
+                f.write_bytes(data)
+                self.assertIsNone(read_config(f, strict=True))
+        f.write_text(json.dumps({"exclude_globs": ["private/*"]}), encoding="utf-8")
+        cfg = read_config(f, strict=True)
+        assert cfg is not None
+        self.assertEqual(cfg.exclude_globs, ("private/*",))
+
     def test_config_overrides_apply(self):
         got = self._load(json.dumps({"hourly_job_budget": 3, "limits": {"reply": 50}}))
         self.assertEqual(got.hourly_job_budget, 3)

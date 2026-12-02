@@ -25,7 +25,7 @@ Include:
 
 ## Development setup
 
-Claudalyst has no dependencies and no build step.
+The hooks and workers use the standard library. The interactive CLI ships pinned pure Python libraries and needs no install or build step.
 
 ```bash
 git clone <your fork>
@@ -101,7 +101,7 @@ A pull request is ready for review when all of these hold:
 - [ ] the suite passes on Python 3.9 and on a current Python;
 - [ ] `npx --yes pyright@1.1.414` reports 0 errors;
 - [ ] new behavior has tests that pin its invariants, and a fix has a test that failed before it;
-- [ ] no dependency was added, at runtime or in tests;
+- [ ] hook and worker imports stay within the standard library, and vendored UI updates include wheel hashes and license files;
 - [ ] no file holds a personal name, a machine path, a real transcript line or a token-shaped literal;
 - [ ] user-visible changes are reflected in the README and the learn skill.
 

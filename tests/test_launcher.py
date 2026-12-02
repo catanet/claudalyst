@@ -19,11 +19,12 @@ EVENTS = ("session-start", "pre-compact", "session-end")
 
 def _shim(folder: Path, name: str, record: Path, fail_checks: bool = False,
           drop_dash3: bool = False) -> None:
-    lines = ["#!/bin/sh", "echo %s >> %s" % (shlex.quote(name), shlex.quote(str(record)))]
+    lines = ["#!/bin/sh"]
     if drop_dash3:
-        lines.append('[ "$1" = "-3" ] && shift')
+        lines += ['[ "$1" = "-3" ] || exit 1', "shift"]
+    lines.append('echo %s "$1" >> %s' % (shlex.quote(name), shlex.quote(str(record))))
     if fail_checks:
-        lines.append('[ "$1" = "-c" ] && exit 1')
+        lines.append("exit 1")
     lines.append('exec %s "$@"' % shlex.quote(sys.executable))
     path = folder / name
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -55,7 +56,7 @@ class TestLauncher(unittest.TestCase):
 
     def recorded(self):
         try:
-            return self.record.read_text(encoding="utf-8").split()
+            return self.record.read_text(encoding="utf-8").splitlines()
         except OSError:
             return []
 
@@ -85,19 +86,20 @@ class TestLauncher(unittest.TestCase):
     def test_finds_python3(self):
         _shim(self.bin, "python3", self.record)
         _shim(self.bin, "python", self.record)
-        self.assertEqual(self.run_hook("pre-compact").returncode, 0)
-        self.assertEqual(set(self.recorded()), {"python3"})
+        done = self.run_command()
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.recorded(), ["python3 -I", "python3 -I"])
 
     def test_finds_python_without_python3(self):
         _shim(self.bin, "python", self.record)
         self.assertEqual(self.run_hook("pre-compact").returncode, 0)
-        self.assertEqual(set(self.recorded()), {"python"})
+        self.assertEqual(self.recorded(), ["python -I", "python -I"])
 
     def test_finds_py_launcher(self):
         _shim(self.bin, "py", self.record, drop_dash3=True)
         done = self.run_hook("pre-compact")
         self.assertEqual(done.returncode, 0)
-        self.assertEqual(set(self.recorded()), {"py"})
+        self.assertEqual(self.recorded(), ["py -I", "py -I"])
         self.assertEqual(done.stdout, b"")
 
     def test_too_old_interpreter_is_skipped(self):
@@ -105,8 +107,8 @@ class TestLauncher(unittest.TestCase):
         _shim(self.bin, "python", self.record)
         self.assertEqual(self.run_hook("pre-compact").returncode, 0)
         names = self.recorded()
-        self.assertEqual(names[0], "python3")
-        self.assertEqual(names[-1], "python")
+        self.assertEqual(names[0], "python3 -I")
+        self.assertEqual(names[-1], "python -I")
 
     def test_no_interpreter(self):
         done = self.run_hook("session-start")
@@ -194,7 +196,7 @@ class TestLauncher(unittest.TestCase):
             self.assertEqual(done.returncode, 0)
             if event != "session-start":
                 self.assertEqual(done.stdout, b"")
-        self.assertIn("python3", self.recorded())
+        self.assertIn("python3 -I", self.recorded())
 
 
 class TestHookMain(unittest.TestCase):

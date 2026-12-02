@@ -3,10 +3,9 @@
 Used by the hook to start a worker and by the in-session learn skill to review, confirm,
 remove, restore and correct learned items. Exit codes: 0 done, 1 refused, 2 bad usage.
 
-Output is plain text for a person or the in-session model: the review, the editable fields of
-one item as JSON, one fixed line per change made, or one reason line (`claudalyst: <code>`).
-Reason codes are fixed words; stored text, file content and exception messages are never
-printed. The worker (and so the runner and the pipeline) is imported only by `worker`.
+Help lists commands by task and gives each command its own usage and parameters. Refusals
+carry fixed reason codes, with explanations on a terminal. Scripts receive the reason line
+(`claudalyst: <code>`), one line per change, or the requested data.
 """
 
 import errno
@@ -27,7 +26,7 @@ from pathlib import Path
 from typing import (Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Sequence, Set,
                     TextIO, Tuple)
 
-from . import db, deliver, hook, items, lifetime, review, settings, sync
+from . import cli_help, db, deliver, hook, items, lifetime, review, settings, sync
 from .accounts import Account, config_root_for, resolve_account, shell_account
 from .config import disabled, load_config
 from .fsutil import atomic_write_text
@@ -59,14 +58,8 @@ RECENT_FAILURES = 5
 PAUSED_AT = hook.PAUSED_AT  # meta key prefix: when the repository was paused (read by pipeline)
 MTIME_SLACK_S = 2.0  # a file system may round a modification time down by this much
 
-USAGE = ("usage: claudalyst worker --account KEY | upkeep --account KEY [--force] | "
-         "review [--page N] | "
-         "confirm (--all | ID...) | remove ID... [--repo R] | forget ID... [--repo R] | "
-         "restore ID... [--repo R] | proposal ID | accept ID... | reject ID... | edit ID | "
-         "save ID --file PATH | "
-         "capture [--session ID] [--hint TEXT] | "
-         "status | pause | resume | "
-         "backfill [--days N] [--session ID] | config [set KEY VALUE] | init | purge --yes")
+USAGE = cli_help.overview()
+_HELP_FLAGS = ("--help", "-h")
 _STORE_ERRORS = (sqlite3.Error, OSError, db.SchemaTooNew)
 _REPO_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
 _REPO_MAX = 64
@@ -89,6 +82,11 @@ def _say(stdout: TextIO, text: str) -> None:
 def _refuse(stdout: TextIO, code: str, rc: int = 1) -> int:
     try:
         _say(stdout, "claudalyst: " + code)
+        if _is_terminal(stdout):
+            from .explain import REASONS
+            message = REASONS.get(code)
+            if message and code != "worker-spawn-failed":  # Run and Retry already explain it.
+                _say(stdout, "  " + message)
     except (OSError, ValueError):
         pass  # the output is gone; the exit code still says what happened
     return rc
@@ -105,15 +103,17 @@ def _parse(args: Sequence[str], valued: Tuple[str, ...] = (),
     for arg in rest:
         if not arg.startswith("-"):
             words.append(arg)
-        elif arg in switches and arg not in options:
+        elif arg in options:
+            raise _Usage("Give %s only once." % arg)
+        elif arg in switches:
             options[arg] = True
-        elif arg in valued and arg not in options:
+        elif arg in valued:
             value = next(rest, None)
             if value is None or value in valued or value in switches:
-                raise _Usage()
+                raise _Usage("%s requires a value." % arg)
             options[arg] = value
         else:
-            raise _Usage()
+            raise _Usage("Unrecognized option for this command.")
     return words, options
 
 
@@ -160,11 +160,11 @@ class _Context:
             ensure_dirs(self.paths)
         self.cfg = load_config(self.paths.config)
 
-    def connect(self) -> sqlite3.Connection:
+    def connect(self, *, backup: bool = True) -> sqlite3.Connection:
         ensure_dirs(self.paths)
         conn = db.connect(self.paths.db, BUSY_TIMEOUT_S)
         try:
-            db.migrate(conn)
+            db.migrate(conn, backup=backup)
         except BaseException:
             conn.close()
             raise
@@ -440,10 +440,13 @@ def _save(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
             verdict = review.save(conn, ctx.paths, item_id, fields, ctx.op_context(conn, item))
             if not verdict.ok:
                 raise review.Refused(verdict.reason or "refused")
-            notices[:] = [verdict.reason] if verdict.reason else []
+            notices[:] = verdict.warnings + ([verdict.reason] if verdict.reason else [])
 
         _retrying(act)
     _say(stdout, "saved " + item_id)
+    for warning in notices:
+        if warning != review.FILES_PENDING:
+            _say(stdout, "Saved with a format warning: " + warning)
     if review.FILES_PENDING in notices:
         _say(stdout, "store files pending repair at the next sync " + item_id)
     return 0
@@ -976,8 +979,7 @@ def _status(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
                 if row is None:
                     continue
                 # A pause still open counts: a resume stopped before closing it (`_pause`).
-                paused = row.paused or any(end is None for _start, end in
-                                           db.pause_intervals(conn, [row.id], None))
+                paused = effectively_paused(conn, row.id, row)
                 repositories.append({
                     "id": row.id, "root": tilde(row.root, ctx.home), "paused": paused,
                     "items": _counts(conn, "user_scope = 0 AND id IN "
@@ -1005,7 +1007,7 @@ def _status(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
 def _days(value: Optional[str]) -> int:
     if value is None:
         return BACKFILL_DAYS
-    if not value.isdigit() or not 1 <= int(value) <= BACKFILL_DAYS_MAX:
+    if not value.isdecimal() or not 1 <= int(value) <= BACKFILL_DAYS_MAX:
         raise _Usage()
     return int(value)
 
@@ -1044,8 +1046,39 @@ def _belongs(cwd: str, repo_id: str, resolved: Optional[Dict[str, Repo]] = None)
     return repo.id == repo_id and inside(repo.root, cwd)
 
 
+def effectively_paused(conn, repo_id, row):
+    return bool(row and row.paused) or any(end is None for _, end in db.pause_intervals(conn, [repo_id], None))
+
+
+def discover_sessions(ctx: _Context, target: _Target, account: Account, since: float):
+    projects = config_root_for(account.key, ctx.home) / "projects"
+    here = {}  # type: Dict[str, bool]  # recorded folder -> resolves to this repository
+    # Folder -> resolves to an excluded repository; this shell's resolves to one that is not.
+    known = {target.cwd: False}
+    resolved = {target.cwd: target.repo}  # folder -> what git resolved it to
+    for _mtime, name, path in _transcripts(projects, since):
+        session_id = name[:-len(".jsonl")]
+        cwd = first_cwd(path, session_id) if _SESSION_ID.match(session_id) else None
+        if cwd is None:
+            continue
+        if cwd not in here:
+            here[cwd] = os.path.isdir(cwd) and _belongs(cwd, target.repo.id, resolved)
+        if here[cwd]:
+            # Judged as `_capture` judges it: a session that runs in an excluded folder has
+            # what it wrote skipped, never queued.
+            excluded = runs_excluded(str(path), session_id, ctx.cfg.exclude_globs,
+                                     GIT_TIMEOUT_S, known, resolved)
+            yield session_id, cwd, path, excluded
+
+
 def _backfill(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
-    words, options = _parse(args, valued=("--days", "--session"))
+    _queue_backfill(args, ctx, stdout)
+    return 0
+
+
+def _queue_backfill(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
+    """Queue uncovered sessions and return the number of jobs created."""
+    words, options = _parse(args, valued=("--days", "--session"), switches=("--no-worker",))
     wanted = options.get("--session")
     if words or (wanted is not None and not _SESSION_ID.match(wanted)):
         raise _Usage()
@@ -1055,10 +1088,10 @@ def _backfill(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
     ticks = itertools.count()
     # Each job is created a moment after the one before, so the queue runs oldest first.
     hctx = replace(_hook_context(ctx), clock=lambda: base + next(ticks) * 0.001)
-    queued = 0
+    queued = covered = 0
     with closing(ctx.connect()) as conn:
         row = _ensure_repo(conn, target.repo)
-        reason = skip_reason(ctx.env, None, target.repo, bool(row and row.paused),
+        reason = skip_reason(ctx.env, None, target.repo, effectively_paused(conn, target.repo.id, row),
                              ctx.cfg.exclude_globs)
         if reason is not None:
             raise review.Refused(reason)
@@ -1072,31 +1105,24 @@ def _backfill(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
             if session is None:
                 raise review.Refused("account-unknown")
             account = _recorded_account(ctx, session)
-        projects = config_root_for(account.key, ctx.home) / "projects"
-        here = {}  # type: Dict[str, bool]  # recorded folder -> resolves to this repository
-        # Folder -> resolves to an excluded repository; this shell's resolves to one that is not.
-        known = {target.cwd: False}
-        resolved = {target.cwd: target.repo}  # folder -> what git resolved it to
-        for _mtime, name, path in _transcripts(projects, base - days * DAY_S):
-            session_id = name[:-len(".jsonl")]
-            cwd = first_cwd(path, session_id) if _SESSION_ID.match(session_id) else None
-            if cwd is None:
-                continue
-            if cwd not in here:
-                here[cwd] = os.path.isdir(cwd) and _belongs(cwd, target.repo.id, resolved)
-            if here[cwd]:
-                # Judged as `_capture` judges it: a session that runs in an excluded folder has
-                # what it wrote skipped, never queued.
-                excluded = runs_excluded(str(path), session_id, ctx.cfg.exclude_globs,
-                                         GIT_TIMEOUT_S, known, resolved)
-                job, _why = hook.enqueue_segment(hctx, conn, "backfill", account,
+        for session_id, cwd, path, excluded in discover_sessions(ctx, target, account, base - days * DAY_S):
+            job, _why = hook.enqueue_segment(hctx, conn, "backfill", account,
                                                  target.repo, cwd, session_id, str(path),
                                                  "excluded" if excluded else None)
-                queued += job is not None
+            queued += job is not None
+            covered += _why == "no-new-data"
+        used = db.runs_since(conn, account.key, base - 3600)
+    _say(stdout, "queued %d; %d already covered" % (queued, covered))
     if queued:
-        hook.spawn_worker(hctx, account)
-    _say(stdout, "queued %d" % queued)
-    return 0
+        waiting = max(0, used + queued - 1) // ctx.cfg.hourly_job_budget
+        _say(stdout, "Estimated final batch: %s. Run claudalyst queue to follow it." %
+             datetime.fromtimestamp(base + waiting * 3600).strftime("%b %d %H:%M"))
+        if "--no-worker" in options:
+            _say(stdout, "Use claudalyst run or wait for the next session to start learning.")
+        else:
+            _say(stdout, "Starting a worker uses your Claude plan.")
+            hook.spawn_worker(hctx, account)
+    return queued
 
 
 def _write_settings(ctx: _Context, changes: Mapping[str, str]) -> None:
@@ -1108,7 +1134,7 @@ def _write_settings(ctx: _Context, changes: Mapping[str, str]) -> None:
 
 def _config(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
     """`config` prints the settings; `config set KEY VALUE` changes one."""
-    if any(a.startswith("-") for a in args):
+    if any(a.startswith("-") for a in args[:2]):
         raise _Usage()
     if not args:
         for line in settings.show(ctx.cfg):
@@ -1126,12 +1152,16 @@ def _init(args: Sequence[str], ctx: _Context, stdout: TextIO, stdin: TextIO) -> 
     them. Either way the settings count as offered afterward."""
     if args:
         raise _Usage()
-    if _is_terminal(stdin):
-        def ask(text: str) -> None:
-            stdout.write(text)
-            stdout.flush()
-
-        chosen = settings.walk_through(ctx.cfg, stdin, lambda text: _say(stdout, text), ask)
+    from .app.ui import Canceled, Ui
+    ui = Ui.for_streams(stdin, stdout, ctx.env)
+    if ui.interactive:
+        from .app.screens import init_flow
+        try:
+            with ui.workspace(ctx):
+                init_flow(ui, ctx)
+        except Canceled:
+            pass
+        return 0
     else:
         chosen = {}  # type: Dict[str, str]
         for line in settings.show(ctx.cfg):
@@ -1799,7 +1829,7 @@ def _purge_held(ctx: _Context, hold: lifetime.ExclusiveHold, stdout: TextIO,
     try:
         _mark_purging(ctx.paths)
         complete = True
-        with closing(ctx.connect()) as conn:
+        with closing(ctx.connect(backup=False)) as conn:
             # Until the store is gone, an ordinary run that drops the row of a folder that stays
             # records it (`sync._purge_recorder`), so a retry still names it.
             db.meta_set(conn, sync.PURGE_STARTED, "1")
@@ -1846,8 +1876,10 @@ def _checkpointed(conn: sqlite3.Connection) -> bool:
 
 COMMANDS = frozenset((
     "worker", "upkeep", "review", "confirm", "remove", "forget", "restore", "accept", "reject",
-    "proposal", "edit", "save",
+    "proposal", "edit", "save", "list", "show", "queue", "retry", "run",
     "capture", "status", "pause", "resume", "backfill", "config", "init", "purge"))
+# About the installation itself, not the store: they hold no store lock.
+_LIFECYCLE = frozenset(("version", "--version", "launcher", "update", "uninstall"))
 
 
 def _dispatch(command: str, args: Sequence[str], env: Mapping[str, str], stdout: TextIO,
@@ -1855,7 +1887,9 @@ def _dispatch(command: str, args: Sequence[str], env: Mapping[str, str], stdout:
     """Run a command holding the store shared (`lifetime`), so a purge never removes the store
     under it; a purge in progress refuses it as `store-busy`. `purge` takes the exclusive hold
     itself; a command that only reads and finds no store takes none."""
-    if command not in COMMANDS:
+    if command in _LIFECYCLE:
+        return _lifecycle_command(command, args, env, stdout, progress, stdin)
+    if command and command not in COMMANDS:
         raise _Usage()
     if command == "purge":
         return _dispatch_held(command, args, env, stdout, progress, stdin)
@@ -1868,6 +1902,99 @@ def _dispatch(command: str, args: Sequence[str], env: Mapping[str, str], stdout:
         return _dispatch_held(command, args, env, stdout, progress, stdin)
 
 
+def _lifecycle_command(command: str, args: Sequence[str], env: Mapping[str, str], stdout: TextIO,
+                       progress: _Progress, stdin: TextIO) -> int:
+    from . import lifecycle
+    from .app import launcher
+    words, options = _parse(args, switches=("--purge", "--yes") if command == "uninstall" else ())
+    if words:
+        raise _Usage("This command takes no positional arguments.")
+
+    def say(text: str) -> None:
+        _say(stdout, text)
+    if command in ("version", "--version"):
+        say("claudalyst " + lifecycle.version())
+        return 0
+    home = _home(env)
+    if command == "launcher":
+        target = launcher.install(home, env)
+        say("Terminal command installed\n  " + _shown_path(target, home))
+        if not launcher.on_path(env):
+            say("\nShell PATH\n  " + launcher.PATH_ADVICE.replace("\n", "\n  "))
+        return 0
+    if command == "update":
+        lifecycle.update(env, home, say)
+        return 0
+    lifecycle.claude_path(env)  # refused as `no-claude` before anything is asked or removed
+    root = store_root(env, current_platform(), home)
+    purge = bool(options.get("--purge"))
+    if not options.get("--yes"):
+        if not (_is_terminal(stdin) and _is_terminal(stdout)):
+            raise review.Refused("needs-yes")
+        say("Uninstall Claudalyst")
+        say("  Delete Claudalyst's store and the learned files it can safely remove." if purge else
+            "  Keep what Claudalyst learned in " + _shown_path(root, home))
+        stdout.write("\nContinue? [y/N] ")
+        stdout.flush()
+        if stdin.readline().strip().lower() not in ("y", "yes"):
+            say("Nothing was changed.")
+            return 0
+    if purge and (root.exists() or _left_beside(store_paths(root)) is not None):
+        _dispatch("purge", ["--yes"], env, stdout, progress, stdin)
+    lifecycle.uninstall(env, home, say)
+    if not purge and root.exists():
+        say("\nLearnings\n  Saved in %s. Reinstall to use them again." % _shown_path(root, home))
+    return 0
+
+
+def _app_command(command, args, ctx, stdout, stdin):
+    from dataclasses import asdict
+    from .app import data, screens
+    from .app.ui import Ui
+    ui = Ui.for_streams(stdin, stdout, ctx.env)
+    if not command:
+        return screens.run(ui, ctx)
+    words, flags = _parse(args, valued=("--page", "--filter", "--sort") if command == "list" else (),
+                          switches=("--yes",) if command == "run" else
+                          ("--json",) if command in ("list", "show", "queue") else ())
+    if len(words) != int(command in ("show", "retry")):
+        raise _Usage()
+    if command in ("retry", "run"):
+        if command == "retry":
+            data.retry(ctx, words[0])
+            result = screens.launch(ctx, words[0])
+            ui.line("The job is due now. " + result.message)
+            started = result.started
+        else:
+            started = screens.start(ui, ctx)
+        if not started:
+            raise review.Refused("worker-spawn-failed")
+        return 0
+    if command == "list":
+        chosen, sort, page = flags.get("--filter", "all"), flags.get("--sort", "updated"), flags.get("--page", "1")
+        if chosen not in data.FILTERS or sort not in data.SORTS or not page.isdecimal() or int(page) < 1:
+            raise _Usage()
+        pg = data.items_page(ctx, chosen, int(page), sort=sort)
+        payload = asdict(pg)
+        if "--json" not in flags:
+            ui.table(("ID", "State", "Title", "Scope"),
+                     [[r.id, r.state, r.title, r.scope] for r in pg.rows])
+            return 0
+    elif command == "queue":
+        view = data.queue(ctx, time.time())
+        payload = asdict(view)
+        if "--json" not in flags:
+            screens.queue_rows(ui, view)
+            return 0
+    else:
+        payload = data.item_detail(ctx, words[0])
+        if "--json" not in flags:
+            screens.show_detail(ui, payload)
+            return 0
+    _say(stdout, json.dumps(payload, ensure_ascii=True))
+    return 0
+
+
 def _dispatch_held(command: str, args: Sequence[str], env: Mapping[str, str], stdout: TextIO,
                    progress: _Progress, stdin: TextIO) -> int:
     if command == "worker":
@@ -1877,6 +2004,8 @@ def _dispatch_held(command: str, args: Sequence[str], env: Mapping[str, str], st
     # `status`, `purge` and a bare `config` only read; they create no store.
     reads = command in ("status", "purge") or (command == "config" and not args)
     ctx = _Context(env, create=not reads)
+    if command in ("", "list", "show", "queue", "retry", "run"):
+        return _app_command(command, args, ctx, stdout, stdin)
     if command == "review":
         return _review(args, ctx, stdout)
     if command == "confirm":
@@ -1925,19 +2054,39 @@ def _stop(stdout: TextIO, progress: _Progress, code: str) -> int:
 
 
 def main(argv: List[str], env: Mapping[str, str] = os.environ,
-         stdout: TextIO = sys.stdout, stdin: Optional[TextIO] = None) -> int:
-    """Run one command; returns 0, 1 (refused) or 2 (bad usage). `stdin` is read only by
-    `init`, and only when it is a terminal."""
-    if not argv:
-        return _refuse(stdout, USAGE, 2)
+         stdout: TextIO = sys.stdout, stdin: Optional[TextIO] = None,
+         stderr: Optional[TextIO] = None) -> int:
+    """Run one command. The executable sends usage errors to stderr. Embedded callers
+    can provide a single output stream for both results and diagnostics."""
+    command, args = (argv[0], argv[1:]) if argv else ("", [])
     progress = _Progress()
     try:
-        rc = _dispatch(argv[0], argv[1:], env, stdout, progress,
+        if command in ("help", *_HELP_FLAGS):
+            if not args:
+                _say(stdout, USAGE)
+                return 0
+            if len(args) > 1:
+                raise _Usage("Choose one command to look up.")
+            command, args = args[0], ["--help"]
+        if len(args) == 1 and args[0] in _HELP_FLAGS:
+            text = cli_help.command_help(command)
+            if text is None:
+                raise _Usage()
+            _say(stdout, text)
+            return 0
+        rc = _dispatch(command, args, env, stdout, progress,
                        stdin if stdin is not None else sys.stdin)
         progress.report(stdout)
         return rc
-    except _Usage:
-        return _refuse(stdout, USAGE, 2)
+    except _Usage as exc:
+        message = cli_help.command_help(command, problem=str(exc) or "Check the arguments below.")
+        if message is None:
+            message = "Unknown Claudalyst command\n\nList available commands\n  claudalyst --help"
+        try:
+            _say(stderr if stderr is not None else stdout, message)
+        except (OSError, ValueError):
+            pass
+        return 2
     except review.Refused as exc:
         return _stop(stdout, progress, exc.code)
     except db.SchemaTooNew:
@@ -1948,7 +2097,7 @@ def main(argv: List[str], env: Mapping[str, str] = os.environ,
         return _stop(stdout, progress, "io-error")
     except Exception as exc:
         try:
-            log(_Context(env, create=False).paths, "cli-error", command=argv[0],
+            log(_Context(env, create=False).paths, "cli-error", command=command,
                 error=type(exc).__name__)
         except Exception:
             pass
