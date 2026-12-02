@@ -73,6 +73,9 @@ class ActionsTest(unittest.TestCase):
         from claudalyst.app.ui import ScriptedUi
         here, everywhere, gone = self.rule("Here"), self.rule("Everywhere", True), self.rule("Gone")
         self.browse([self.selection(gone), "remove", True, "back"])
+        # a filter change made in the panel recounts the caption's "of N" for its state choice
+        removed = len(data.browse_rows(self.ctx, {**data.NO_FILTERS, "state": "removed"}, "updated")[0])
+        self.assertIn("(%d of %d)" % (removed, removed), self.browse([("filter", "state", "removed"), "back"]))
         for filters in (data.NO_FILTERS, {**data.NO_FILTERS, "scope": "everywhere"},
                         {**data.NO_FILTERS, "state": "removed", "kind": "rule"}):
             counts = data.filter_counts(self.ctx, filters)

@@ -260,7 +260,7 @@ def browse(ui, ctx):
                 for facet, choices in data.FACETS.items()]
 
     def navigate(action, *, lines=None, focus=None, facet=None, value=None):
-        nonlocal sort, page, all_rows, needs_details, room
+        nonlocal sort, page, all_rows, needs_details, room, total
         if action == "fit":  # the screen was measured or resized: keep the focused row in view
             room = lines
             return view(focus)
@@ -268,6 +268,7 @@ def browse(ui, ctx):
             filters.update({facet: value} if facet else data.NO_FILTERS)
             page = 1
             all_rows, needs_details = data.browse_rows(ctx, filters, sort)
+            total = data.filter_counts(ctx, filters).total  # the state choice decides the population
             marked.clear()
             return view()
         if action == "sort":
