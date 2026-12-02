@@ -1,0 +1,44 @@
+[
+  {
+    "name": "rich",
+    "module": "rich",
+    "version": "15.0.0",
+    "sha256": "33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb"
+  },
+  {
+    "name": "questionary",
+    "module": "questionary",
+    "version": "2.1.1",
+    "sha256": "a51af13f345f1cdea62347589fbb6df3b290306ab8930713bfae4d475a7d4a59"
+  },
+  {
+    "name": "prompt-toolkit",
+    "module": "prompt_toolkit",
+    "version": "3.0.52",
+    "sha256": "9aac639a3bbd33284347de5ad8d68ecc044b91a762dc39b7c21095fcd6a19955"
+  },
+  {
+    "name": "wcwidth",
+    "module": "wcwidth",
+    "version": "0.9.5",
+    "sha256": "ef205150ff317032d633de2d8ca26d03dc8d5ba6a00294f6acfd1d0cfe1365d6"
+  },
+  {
+    "name": "pygments",
+    "module": "pygments",
+    "version": "2.21.0",
+    "sha256": "2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9"
+  },
+  {
+    "name": "markdown-it-py",
+    "module": "markdown_it",
+    "version": "3.0.0",
+    "sha256": "355216845c60bd96232cd8d8c40e8f9765cc86f46880e43a8fd22dc1a1a8cab1"
+  },
+  {
+    "name": "mdurl",
+    "module": "mdurl",
+    "version": "0.1.2",
+    "sha256": "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8"
+  }
+]
