@@ -195,15 +195,24 @@ Before updating, close every Claude Code session and Claudalyst app that uses th
 
 Run `claudalyst update` to update each install in its own scope. The launcher in `~/.local/bin/claudalyst` reads the installation record each time it runs. The update reports the version change and refreshes the launcher when needed. Marketplace updates are manual unless you enable auto-update under Marketplaces in `/plugin`.
 
-If `claudalyst update` prints a command list that ends with `purge --yes`, that CLI predates the update command. Run the updater from a current Claudalyst checkout.
+If the shell cannot find `claudalyst`, or `claudalyst update` prints a command list that ends with `purge --yes`, the install predates the update command. Run the installer again: it updates the install and adds the command.
 
 ```sh
-sh hooks/launch.sh update
+curl -fsSL https://github.com/catanet/claudalyst/releases/latest/download/install.sh | sh
 ```
 
 Run `claudalyst status` after updating to migrate an older store. A session that opens before migration finishes starts without learned rules. It tells you whether it started a background worker. If the upgrade stays pending, run `claudalyst status` to finish it. A session that ends during the upgrade is not learned automatically. After the upgrade, run `claudalyst backfill --days 1` in its repository to pick it up. Later sessions can load rules once the upgrade finishes. Migration from v10 saves a database copy in `archive/state-v10-<time>.db`. That copy contains only the database.
 
-To roll back from 0.2.0, close the same sessions and apps and wait for writers to finish again. Reinstall 0.1.0 with the sessions still closed. Move the upgraded store aside and put the complete pre-upgrade copy back at its original path before opening a session. Learnings and queued work resume from the snapshot.
+To roll back from 0.2.0, close the same sessions and apps and wait for writers to finish again. With the sessions still closed, pin the marketplace to the 0.1.0 release and reinstall the plugin. Removing the marketplace also uninstalls the plugins installed from it; learned rules stay. 0.1.0 has no terminal command, so remove it too.
+
+```sh
+claude plugin marketplace remove claudalyst
+claude plugin marketplace add catanet/claudalyst#v0.1.0
+claude plugin install claudalyst@claudalyst -s user
+rm ~/.local/bin/claudalyst
+```
+
+Then move the upgraded store aside and put the complete pre-upgrade copy back at its original path before opening a session. Learnings and queued work resume from the snapshot.
 
 ## Settings
 
@@ -230,7 +239,7 @@ Run `claudalyst --help` to list commands by task. Run `claudalyst update --help`
 | `show ID [--json]` | Read a learning, its scope and evidence dates. Open it in Browse to read the evidence. |
 | `queue [--json]` | See the current account's queue, wait reasons and recent runs. |
 | `retry JOB_ID` | Make a pending job due now and start a worker. Attempts and the account cooldown still apply. |
-| `run` | Start a worker on your Claude plan. It never asks first; `--yes` is still accepted. |
+| `run` | Make queued jobs due now and start a worker on your Claude plan. A usage-limit wait still applies. It never asks first; `--yes` is still accepted. |
 | `review [--page N]`                    | Shows what changed since the last review, grouped by repository, with pending proposals and the checkout each came from. `--page` reaches older proposals. |
 | `proposal ID`                          | Prints the change a pending proposal would make, before you accept or reject it. |
 | `confirm --all [--receipt R]`, `confirm ID...` | Marks items as confirmed. `--all` confirms only the items a review showed, at the revision it showed: the review whose receipt `R` it names, or the only review waiting. |

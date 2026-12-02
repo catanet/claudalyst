@@ -43,9 +43,10 @@ def blocked(conn, repo, cfg):
 
 def enqueue(paths, account, repo, selected):
     now = time.time()
-    waiting = {key for _, job in jobs.queued_jobs(paths, None) if job.kind == KIND
-               and isinstance(job.payload.get("items"), dict) for key in job.payload["items"]}
-    remaining = [(item.id, item.revision) for item in selected if item.id not in waiting]
+    # A job holding an older revision skips the learning (`targets`), so only the same revision waits.
+    waiting = {pair for _, job in jobs.queued_jobs(paths, None) if job.kind == KIND
+               and isinstance(job.payload.get("items"), dict) for pair in job.payload["items"].items()}
+    remaining = [(item.id, item.revision) for item in selected if (item.id, item.revision) not in waiting]
     for offset in range(0, len(remaining), BATCH_SIZE):
         batch = dict(remaining[offset:offset + BATCH_SIZE])
         job = jobs.Job(jobs.new_job_id(now), KIND, account, repo.root, repo.id, "", created=now,

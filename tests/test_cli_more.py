@@ -3110,7 +3110,8 @@ class EntryPointTest(MoreCase):
             self.assertIn(startup, output)
         self.assertIn('export PATH="$HOME/.local/bin:$PATH"', output)
         self.assertIn("terminal", output.lower())
-        self.te.env["PATH"] += os.pathsep + str(self.te.home / ".local/bin")
+        # first on PATH, so a claudalyst command installed on this machine cannot win
+        self.te.env["PATH"] = str(self.te.home / ".local/bin") + os.pathsep + self.te.env["PATH"]
         self.assertNotIn("export PATH", self.run_cli("launcher")[1])
 
     def test_show_prints_skill_procedure_and_multiline_files(self):

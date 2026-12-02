@@ -362,7 +362,7 @@ def on_session_start(payload: dict, ctx: HookContext) -> str:
     except db.UpgradePending as exc:
         if _upgrade_in_background(payload, ctx, "session-start", exc):
             return UPGRADE_NOTICE
-        return "Claudalyst could not start a worker. Run claudalyst status to upgrade its store."
+        return "Claudalyst's store needs an upgrade and no worker started. Run claudalyst status to upgrade it."
     except _STORE_ERRORS as exc:
         _store_error(ctx, "session-start", exc)
         return ""

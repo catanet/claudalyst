@@ -1,3 +1,4 @@
+import dataclasses
 import time
 import unittest
 from unittest.mock import patch
@@ -93,3 +94,12 @@ class PolishTest(unittest.TestCase):
         updated = stored(self.conn, item.id)
         self.assertTrue(updated.description)
         self.assertEqual(updated.title, item.title)
+
+    def test_a_learning_edited_while_queued_is_filled_when_selected_again(self):
+        item = make(repos=[self.repo.id])
+        items.put(self.conn, item)
+        polish.enqueue(self.paths, "default", self.repo, [stored(self.conn, item.id)])
+        items.put(self.conn, dataclasses.replace(stored(self.conn, item.id), why="catches breakage before review"))
+        self.assertEqual(polish.enqueue(self.paths, "default", self.repo, [stored(self.conn, item.id)]), 1)
+        self.work()
+        self.assertEqual(stored(self.conn, item.id).title, "Release checklist")

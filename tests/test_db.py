@@ -56,7 +56,8 @@ class DbTests(unittest.TestCase):
             self.assertEqual(copy.execute("PRAGMA user_version").fetchone()[0], 10)
             self.assertEqual(copy.execute("SELECT text FROM items ORDER BY id").fetchall(),
                              [tuple(row) for row in self.conn.execute("SELECT text FROM items ORDER BY id")])
-        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        if os.name != "nt":  # POSIX permissions
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
         self.assertFalse(any(row[0] for row in self.conn.execute("SELECT title FROM items")))
 
     @unittest.skipIf(os.name == "nt", "directory symlinks require privileges on Windows")

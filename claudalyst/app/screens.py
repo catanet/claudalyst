@@ -527,7 +527,9 @@ def proposed_edits(ui, ctx):
 
 
 def start(ui, ctx) -> bool:
-    """Run the queued jobs now: the command is the request, so nothing asks again."""
+    """Run the queued jobs now, as the queue's Run action does (`data.run_now`): the command is
+    the request, so nothing asks again."""
+    data.run_now(ctx)
     view = data.queue(ctx, time.time())
     result = launch(ctx)
     if result.started:

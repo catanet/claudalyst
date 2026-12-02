@@ -674,6 +674,24 @@ class JobTests(unittest.TestCase):
                 self.assertEqual(state, "running" if running else "pending")
                 self.assertEqual((kept.id, kept.not_before, kept.attempts), (job.id, 200, 1))
 
+    def test_an_exhausted_claim_of_a_retried_job_is_dropped_despite_the_retry_leftover(self):
+        with temp_env() as t:
+            job = make_job("retry", attempts=2, not_before=500)
+            jobs.enqueue(t.paths, job)
+            remove = jobs._remove
+            with mock.patch.object(jobs, "_remove",
+                                   lambda p: False if p.suffix == ".moving" else remove(p)):
+                self.assertTrue(jobs.retry_now(t.paths, job.id, 100))
+            leftover, = t.paths.jobs_pending.glob("*.moving")
+            os.utime(claimed(t.paths, job.account, 100).path, (1, 1))  # its worker died on the last try
+            dropped = []  # type: List[jobs.Job]
+            final = lambda j: any(d.id == j.id for d in dropped)
+            jobs.reclaim_stale(t.paths, 200, 30, job.attempts, on_drop=dropped.append, is_final=final)
+            os.utime(leftover, (1, 1))
+            jobs.reclaim_stale(t.paths, 200, 30, job.attempts, on_drop=dropped.append, is_final=final)
+            self.assertEqual([d.id for d in dropped], [job.id])
+            self.assertIsNone(jobs.find_queued(t.paths, job.id))
+
     def test_drop_of_a_running_leftover_preserves_a_reschedule_in_progress(self):
         with temp_env() as t:
             job = make_job("retry", attempts=2)

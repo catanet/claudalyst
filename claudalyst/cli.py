@@ -1932,7 +1932,7 @@ def _lifecycle_command(command: str, args: Sequence[str], env: Mapping[str, str]
         if not (_is_terminal(stdin) and _is_terminal(stdout)):
             raise review.Refused("needs-yes")
         say("Uninstall Claudalyst")
-        say("  Delete everything Claudalyst learned." if purge else
+        say("  Delete Claudalyst's store and the learned files it owns." if purge else
             "  Keep what Claudalyst learned in " + _shown_path(root, home))
         stdout.write("\nContinue? [y/N] ")
         stdout.flush()
@@ -1971,11 +1971,10 @@ def _app_command(command, args, ctx, stdout, stdin):
             raise review.Refused("worker-spawn-failed")
         return 0
     if command == "list":
-        try:
-            pg = data.items_page(ctx, flags.get("--filter", "all"), int(flags.get("--page", "1")),
-                                 sort=flags.get("--sort", "updated"))
-        except ValueError:
-            raise _Usage() from None
+        chosen, sort, page = flags.get("--filter", "all"), flags.get("--sort", "updated"), flags.get("--page", "1")
+        if chosen not in data.FILTERS or sort not in data.SORTS or not page.isdigit() or int(page) < 1:
+            raise _Usage()
+        pg = data.items_page(ctx, chosen, int(page), sort=sort)
         payload = asdict(pg)
         if "--json" not in flags:
             ui.table(("ID", "State", "Title", "Scope"),

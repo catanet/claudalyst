@@ -188,4 +188,4 @@ billed, or a removed lesson coming back without the person acting.
 **Upkeep.** Merges do not combine complementary supporting files and do not add up the absorbed
 items' counts.
 
-The interactive app may load pinned, vendored UI libraries. Hooks and workers use only the standard library. A model-written rule has a title of at most 160 characters and 16 words, one imperative rule sentence up to 200 characters, and a reason up to 160 characters. Retry makes a pending job due now while preserving attempts and the account cooldown.
+The interactive app may load pinned, vendored UI libraries. Hooks and workers use only the standard library. A model-written rule has a title of at most 160 characters and 16 words, one imperative rule sentence up to 200 characters, and a reason up to 160 characters. Retry makes a pending job due now while preserving its attempts; during an account cooldown it refuses with `usage-limit` and changes nothing. `run` makes every waiting job due the same way and leaves them waiting during a cooldown.

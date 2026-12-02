@@ -754,13 +754,14 @@ class InteractiveUi(Ui):
                 @bindings.add(REFRESH_KEY[0], eager=True)
                 def refresh_table(event):
                     from . import data
-                    try:
+                    try:  # Home first: refresh() publishes the rows' details as it reads them
+                        summary = data.home(self.ctx)
                         replacement = refresh()
-                        home.update(data.home(self.ctx))
                     except Exception as exc:
                         event.app.exit(exception=exc)
                         return
-                    replace(replacement, selected())
+                    home.update(summary)
+                    replace(replacement, selected(), any_option=True)
                 if live:
                     last = [time.monotonic()]
 
@@ -769,12 +770,13 @@ class InteractiveUi(Ui):
                         if current_app.is_done or time.monotonic() - last[0] < LIVE_REFRESH_S:
                             return
                         last[0] = time.monotonic()
-                        try:
+                        try:  # a busy store or a vanished job: keep the last view
+                            summary = data.home(self.ctx)
                             replacement = refresh()
-                            home.update(data.home(self.ctx))
-                        except Exception:  # a busy store or a vanished job: keep the last view
+                        except Exception:
                             return
-                        replace(replacement, selected())
+                        home.update(summary)
+                        replace(replacement, selected(), any_option=True)
                     app.before_render += tick
                     app.refresh_interval = LIVE_REFRESH_S / 2
             if search is not None:

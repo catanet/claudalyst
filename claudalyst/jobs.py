@@ -333,7 +333,9 @@ def reclaim_stale(paths: StorePaths, now: float, max_age_s: float,
     is an interrupted reschedule and becomes eligible without using an attempt, unless
     its published copy already carries the work. A job
     to drop that has another file running, being moved or pending (`_queued_besides`) is not
-    dropped: that file carries it, and the stale one is removed.
+    dropped: that file carries it, and the stale one is removed. A leftover name for the very
+    file being dropped is not another file: the drop is recorded, and the leftover is removed
+    as final when it goes stale.
     Returns how many were put back. now is the caller's clock, the same one claim() was
     given; owned and temporary files are stamped and judged with the wall clock.
 
@@ -389,7 +391,7 @@ def reclaim_stale(paths: StorePaths, now: float, max_age_s: float,
         else:
             job.attempts += 1
         if not rescheduling and max_attempts is not None and job.attempts > max_attempts:
-            if _queued_besides(paths, job.id, held):  # the copy runs, and decides the drop
+            if _queued_besides(paths, job.id, held, other_file=True):  # the copy runs, and decides the drop
                 _remove(held)
                 continue
             if on_drop is not None:
@@ -518,12 +520,24 @@ def _scan_order(paths: StorePaths) -> Tuple[Tuple[Path, str], ...]:
             (paths.jobs_pending, "moving"), (paths.jobs_pending, "pending"))
 
 
-def _queued_besides(paths: StorePaths, job_id: str, held: Path) -> Optional[Path]:
-    """Another file carrying this job, preferring a published copy, then a worker's move."""
+def _file_of(path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        info = os.lstat(str(path))
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+def _queued_besides(paths: StorePaths, job_id: str, held: Path,
+                    other_file: bool = False) -> Optional[Path]:
+    """Another file carrying this job, preferring a published copy, then a worker's move.
+    With other_file, another name for held's own file, such as the owned name a publication
+    left behind, does not count: it carries nothing held does not."""
+    own = _file_of(held) if other_file else None
     moving = None
     for folder, how in _scan_order(paths) + ((paths.jobs_running, "running"),):
         for path, job in _scan(paths, folder, how):
-            if job.id != job_id or path == held:
+            if job.id != job_id or path == held or own is not None and _file_of(path) == own:
                 continue
             if how != "moving":
                 return path

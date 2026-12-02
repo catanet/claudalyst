@@ -229,7 +229,6 @@ class TestCheckOperation(unittest.TestCase):
         return CreateRule(**base)
 
     def test_model_rule_format(self):
-        from claudalyst import validate
         self.assertFalse(check_operation(self.create(title="   "), self.ctx()).ok)
         for description in ("", " "):
             self.assertFalse(check_operation(self.create(description=description), self.ctx()).ok)

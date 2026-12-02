@@ -56,7 +56,7 @@ _GROUPS: Dict[str, Dict[str, _Command]] = {
                               ("--session ID", "Use the account recorded for this session."),
                               ("--no-worker", "Leave the work queued for a later run."))),
         "queue": _Command("Show queued jobs and recent runs for this account.", ("[--json]",), (_JSON,)),
-        "run": _Command("Start a worker for queued jobs on your Claude plan.", ("[--yes]",),
+        "run": _Command("Make queued jobs due now and start a worker on your Claude plan.", ("[--yes]",),
                         (("--yes", "Optional. Starting a worker requires no confirmation."),)),
         "retry": _Command("Make a pending job due now and start a worker.", ("JOB_ID",),
                           (("JOB_ID", "Pending job ID from claudalyst queue."),)),

@@ -234,8 +234,8 @@ def put(conn: sqlite3.Connection, item: Item) -> None:
     An update that changes nothing writes nothing. Otherwise it increments `revision`,
     and a repository added or removed gets a `repo-added` or `repo-removed` change
     record; `version` advances, and the previous content is
-    kept in `versions`, only when the text, why, name, description, body, files or
-    requirements changed. The counters kept by `add_evidence`, `bump` and `record_load`,
+    kept in `versions`, only when the title, text, why, name, description, body, files or
+    requirements changed, so a title-only change advances a skill's version too. The counters kept by `add_evidence`, `bump` and `record_load`,
     and the `not_shown` flag kept by `set_not_shown`, are left as stored. Checking a new item against tombstones is the caller's job
     through `is_tombstoned`.
 

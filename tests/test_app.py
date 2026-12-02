@@ -76,6 +76,10 @@ class ActionsTest(unittest.TestCase):
         for filters in (data.NO_FILTERS, {**data.NO_FILTERS, "scope": "everywhere"},
                         {**data.NO_FILTERS, "state": "removed", "kind": "rule"}):
             counts = data.filter_counts(self.ctx, filters)
+            # the caption's "of N" counts the population its state choice is drawn from
+            population, _ = data.browse_rows(self.ctx, {**data.NO_FILTERS, "state": (
+                "removed" if filters["state"] == "removed" else "all")}, "updated")
+            self.assertEqual(counts.total, len(population))
             for facet, values in data.FACETS.items():
                 for value in values:
                     rows, _ = data.browse_rows(self.ctx, {**filters, facet: value}, "updated")
@@ -546,6 +550,10 @@ class ActionsTest(unittest.TestCase):
             out = io.StringIO()
             self.assertEqual(cli.main(argv,self.env.env,out,io.StringIO()),0)
             self.assertIn(a.title,out.getvalue())
+        for option in (["--page", "0"], ["--page", "x"], ["--filter", "nope"], ["--sort", "nope"]):
+            with self.subTest(option=option):  # a malformed option is a usage error, with the help
+                self.assertEqual(cli.main(["list", *option], self.env.env, io.StringIO(), io.StringIO()),
+                                 cli.main(["list", "stray"], self.env.env, io.StringIO(), io.StringIO()))
         jobs.enqueue(self.env.paths, make_job("job",account="default",not_before=1e12))
         with patch.object(hook, "spawn_worker") as spawn:
             self.assertEqual(cli.main(["retry","job"],self.env.env,io.StringIO()),0)
@@ -687,6 +695,22 @@ class ActionsTest(unittest.TestCase):
         with patch.object(ui, "_ask", side_effect=refresh_menu):
             screens.queue_screen(ui, self.ctx)
 
+    def test_refreshing_the_queue_keeps_the_focused_action(self):
+        from claudalyst.app import screens
+        from claudalyst.app.ui import InteractiveUi
+        ui = InteractiveUi(stdout=io.StringIO())
+        ui.ctx = self.ctx
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        rows = [("job", ("Segment", ("Waiting", "warm"), "now", ""))]
+        actions = [("limit", "Change hourly limit", ""), ("back", "Back", "")]
+        with create_pipe_input() as keyboard, create_app_session(input=keyboard, output=DummyOutput()):
+            keyboard.send_text("j\x12\r")  # down to the first action, Ctrl+R, Enter
+            picked = ui.table_menu("Queue and runs", screens.QUEUE_COLUMNS, rows, actions,
+                                   refresh=lambda: (rows, actions, ""))
+        self.assertEqual(picked, "limit")
+
     def test_retry_and_run_start_the_worker_without_asking(self):
         import time
         from unittest.mock import patch
@@ -699,6 +723,11 @@ class ActionsTest(unittest.TestCase):
             screens.queue_screen(ScriptedUi(["job", "retry", "run", "back"]), self.ctx)
         self.assertEqual(spawn.call_count, 2)
         self.assertLessEqual(jobs.queued_jobs(self.env.paths, "default")[0][1].not_before,time.time())
+        from claudalyst import cli
+        jobs.enqueue(self.env.paths, make_job("later", account="default", not_before=time.time() + 1800))
+        with patch.object(hook, "spawn_worker", return_value=True):
+            self.assertEqual(cli.main(["run"], self.env.env, io.StringIO()), 0)  # as the Run action does
+        self.assertTrue(all(job.not_before <= time.time() for _, job in jobs.queued_jobs(self.env.paths, "default")))
 
     def test_an_action_on_a_busy_store_reports_and_changes_nothing(self):
         from unittest.mock import patch
@@ -860,10 +889,10 @@ class UiTest(unittest.TestCase):
 
     def test_escape_never_leaves_the_home_screen(self):
         from claudalyst.app.ui import InteractiveUi
+        ui = InteractiveUi(stdout=io.StringIO())  # puts the pinned UI libraries on the path first
         from prompt_toolkit.application import create_app_session
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        ui = InteractiveUi(stdout=io.StringIO())
         with create_pipe_input() as keyboard, create_app_session(input=keyboard, output=DummyOutput()):
             keyboard.send_text("\x1bq")
             picked = ui.select("Home", [("browse", "Browse", ""), ("quit", "Exit", "")],
@@ -872,10 +901,10 @@ class UiTest(unittest.TestCase):
 
     def test_letter_shortcuts_ignore_caps_lock(self):
         from claudalyst.app.ui import InteractiveUi
+        ui = InteractiveUi(stdout=io.StringIO())  # puts the pinned UI libraries on the path first
         from prompt_toolkit.application import create_app_session
         from prompt_toolkit.input import create_pipe_input
         from prompt_toolkit.output import DummyOutput
-        ui = InteractiveUi(stdout=io.StringIO())
         with create_pipe_input() as keyboard, create_app_session(input=keyboard, output=DummyOutput()):
             keyboard.send_text("B")
             picked = ui.select("Home", [("browse", "Browse", ""), ("quit", "Exit", "")],

@@ -76,9 +76,12 @@ class DependenciesTest(unittest.TestCase):
             manifest = json.loads((ROOT / "claudalyst/vendor/VENDORED.json").read_text())
             subprocess.run([sys.executable, "-I", "-S", "-c", code, str(ROOT),
                             *(entry["module"] for entry in manifest)], env=env.env,
-                           stdout=subprocess.DEVNULL, check=True)
+                           cwd=str(env.home), stdout=subprocess.DEVNULL, check=True)
 
     def test_the_ui_module_imports_on_this_python(self):
         from claudalyst.app.ui import InteractiveUi
-        self.assertTrue(InteractiveUi().interactive)
+        ui = InteractiveUi()
+        self.assertTrue(ui.interactive)
+        for name in ("questions", "console", "theme"):  # each imports a pinned library
+            self.assertIsNotNone(getattr(ui, name))
 

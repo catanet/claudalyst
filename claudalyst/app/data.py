@@ -112,14 +112,15 @@ def browse_items(ctx, filter: str, sort: str) -> Tuple[List[ItemRow], bool]:
 @dataclass
 class FilterCounts:
     choices: Dict[Tuple[str, str], int]  # (facet, choice): learnings shown with the other filters kept
-    total: int  # learnings in scope
+    total: int  # learnings in scope, or the ones removed here while the state filter is Removed
 
 
 def filter_counts(ctx, filters: Dict[str, str]) -> FilterCounts:
     pool = _pool(ctx)
+    removed_view = filters.get("state") == "removed"
     return FilterCounts({(facet, value): sum(_fits(i, removed, {**filters, facet: value}) for i, removed in pool)
                          for facet, values in FACETS.items() for value in values},
-                        sum(not removed for _, removed in pool))
+                        sum(removed == removed_view for _, removed in pool))
 
 
 def item_rows(ctx, filter: str, sort: str) -> List[ItemRow]:
