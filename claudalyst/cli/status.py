@@ -70,13 +70,13 @@ def _status(args: Sequence[str], ctx: _Context, stdout: TextIO) -> int:
     locking = None  # type: Optional[Dict[str, Any]]
     if ctx.paths.db.exists():  # a machine without a store gets zero counts and creates nothing
         with closing(ctx.connect()) as conn:
-            from ..worker import account_wait, held_until, os_lock_failed, shown_usage
-            failed = os_lock_failed(conn)
-            if failed is not None:  # no worker can take its account lock: learning stopped
-                locking = {"reason": "os-lock-failed", "since": _stamp(failed),
-                           "message": explain.reason("os-lock-failed")}
+            from ..worker import account_wait, held_until, lock_problem, shown_usage
             acct = shell_account(ctx.env, ctx.home)
             if acct is not None and not acct.skip_reason:
+                problem = lock_problem(conn, acct.key)
+                if problem is not None:  # file locking keeps a worker from its account lock
+                    locking = {"reason": problem[0], "since": _stamp(problem[1]),
+                               "message": explain.reason(problem[0])}
                 now = time.time()
                 until = account_wait(ctx.paths, conn, ctx.cfg, acct.key)
                 plan = {"usage": shown_usage(ctx.paths, conn, acct.key, now),

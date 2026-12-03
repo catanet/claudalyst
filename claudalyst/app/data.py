@@ -8,7 +8,8 @@ from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple, TypedDict
 
-from .. import cli, config, db, explain, hook, items, jobs, polish, review, settings, worker
+from .. import (cli, config, db, explain, hook, items, jobs, lifecycle, polish, review, settings,
+               worker)
 from ..log import LOG_NAME
 
 
@@ -28,6 +29,8 @@ class ItemRow:
     kind: str
     age_days: int
     revision: int
+    seen: str = ""  # "new" (never shown), "changed" (changed since it was seen) or "" (`unseen`)
+    through: int = 0  # the newest change id when tagged: what showing the row marks as seen
 
 
 @dataclass
@@ -72,12 +75,35 @@ def _title(item: items.Item) -> str:
     return item.title or (item.name if item.kind == "skill" else db.derive_title(item.text) or "Untitled rule")
 
 
+def _pairs(conn, repo):
+    return ([(i, False) for i in _visible(conn, repo, False)]
+            + [(i, True) for i in _visible(conn, repo, True)])
+
+
 def _pool(ctx):
     """Every learning Browse can show, each with whether it was removed here."""
     repo = cli._target(ctx).repo
     with closing(ctx.connect()) as conn:
-        return ([(i, False) for i in _visible(conn, repo, False)] +
-                [(i, True) for i in _visible(conn, repo, True)])
+        return _pairs(conn, repo)
+
+
+def unseen(conn, repo_id: str) -> Dict[str, Tuple[str, int]]:
+    """Each learning with a change the person has not seen, by id: "new" when it was never
+    marked seen, else "changed", with its newest change id. The same review marks as the
+    session-start count (`db.review_pending`), so the two always agree."""
+    return {row["item_id"]: ("changed" if db.review_mark(conn, row["item_id"]) else "new",
+                             row["newest"])
+            for row in db.review_pending(conn, repo_id)}
+
+
+def mark_shown(ctx, shown: Dict[str, int]) -> None:
+    """Mark each learning seen through the change id it was shown at. A mark never moves back,
+    and a change made after the learning was shown keeps its tag for next time."""
+    if not shown:
+        return
+    with closing(ctx.connect()) as conn, db.transaction(conn):
+        for item_id, through in shown.items():
+            db.review_mark_set(conn, item_id, through)
 
 
 def _fits(item, removed: bool, filters: Dict[str, str]) -> bool:
@@ -87,18 +113,23 @@ def _fits(item, removed: bool, filters: Dict[str, str]) -> bool:
 
 
 def browse_rows(ctx, filters: Dict[str, str], sort: str) -> Tuple[List[ItemRow], bool]:
-    """The learnings the filters match, sorted, and whether any of them need display details."""
+    """The learnings the filters match, sorted, and whether any of them need display details. Each
+    row carries its New or Changed tag (`unseen`)."""
     if sort not in SORTS or any(value not in FACETS.get(facet, {}) for facet, value in filters.items()):
         raise review.Refused("bad-page-or-filter")
     keys = {"updated": lambda i: (-i.updated, i.id), "scope": lambda i: (i.user_scope, -i.updated, i.id),
             "newest": lambda i: (-i.created, i.id), "oldest": lambda i: (i.created, i.id)}
     now = time.time()
-    matching = sorted(((i, removed) for i, removed in _pool(ctx) if _fits(i, removed, filters)),
+    repo = cli._target(ctx).repo
+    with closing(ctx.connect()) as conn, worker.snapshot(conn):  # tags of the rows as shown
+        pool, fresh = _pairs(conn, repo), unseen(conn, repo.id)
+    matching = sorted(((i, removed) for i, removed in pool if _fits(i, removed, filters)),
                       key=lambda pair: keys[sort](pair[0]))
     rows = [ItemRow(i.id, "removed" if removed else "held" if i.user_pending else i.status,
                     _title(i),
                     "everywhere" if i.user_scope else "this repository", i.kind,
-                    max(0, int((now - i.created) / cli.DAY_S)), i.revision)
+                    max(0, int((now - i.created) / cli.DAY_S)), i.revision,
+                    *fresh.get(i.id, ("", 0)))
             for i, removed in matching]
     return rows, any(polish.eligible(i) for i, removed in matching if not removed)
 
@@ -203,8 +234,10 @@ class QueueView:
     usage_until: Optional[float] = None  # the usage limit's own reset (`worker.cooldown_until`)
     limit: int = 0  # the hourly budget `left` was counted against
     usage_since: Optional[float] = None  # when that limit's refusal was recorded
-    # When a worker last found its account lock's OS lock refused (`worker.os_lock_failed`).
+    # When a worker first met the problem file locking gives its account lock, and that
+    # problem's reason code (`worker.lock_problem`).
     lock_failed: Optional[float] = None
+    lock_reason: Optional[str] = None
 
 
 def _settings(ctx):
@@ -241,13 +274,15 @@ def queue(ctx, now) -> QueueView:
         def frees_at(runs) -> Optional[float]:
             return runs[-limit]["started"] + worker.HOUR_S if len(runs) >= limit else None
         frees = frees_at(starts)
-        # The wait shown and the one a run from this view may end come from one read.
-        cooldown, usage_until, usage_since = worker.wait_shown(ctx.paths, conn, ctx.cfg, key,
-                                                               fresh=False)
+        # The wait shown, the one a run from this view may end and the credits pause come from
+        # one read of the store.
+        with worker.snapshot(conn):
+            cooldown, usage_until, usage_since = worker.wait_shown(ctx.paths, conn, ctx.cfg,
+                                                                   key, fresh=False)
+            held = worker.held_until(ctx.paths, conn, ctx.cfg, key, fresh=False) or None
         usage_until = usage_until or None
-        held = worker.held_until(ctx.paths, conn, ctx.cfg, key, fresh=False) or None
         usage = worker.shown_usage(ctx.paths, conn, key, now)
-        lock_failed = worker.os_lock_failed(conn)
+        lock_reason, lock_failed = worker.lock_problem(conn, key) or (None, None)
         rows = []
         for state, job in all_jobs:
             if job.account != key:
@@ -257,9 +292,9 @@ def queue(ctx, now) -> QueueView:
                 row = conn.execute("SELECT code, reason FROM runs WHERE job_id=? AND account=? AND finished IS NOT NULL",
                                    (job.id, db.account_value(key))).fetchone()
             earlier = bool(job.session_id and earliest[job.session_id] < job.start_offset)
-            # A file that cannot be read may hold an earlier part, which a worker waits for.
-            unreadable = (state == "pending" and not earlier and not whole
-                          and _uncovered_before(conn, job))
+            # A file that cannot be read may hold an earlier part, which a worker waits for,
+            # and names first, even with another earlier part in view.
+            unreadable = state == "pending" and not whole and _uncovered_before(conn, job)
             # The worker reuses a retry's own place, even when the limit was lowered.
             slot = frees
             if slot is not None and job.id in counted:
@@ -289,7 +324,7 @@ def queue(ctx, now) -> QueueView:
                                reason=r["reason"], code=r["code"], exit_code=r["exit_code"], api_status=r["api_status"],
                                summary=summary))
     return QueueView(rows, recent, len(all_jobs)-len(rows), len(counted), left, cooldown, frees, usage,
-                     held, usage_until, limit, usage_since, lock_failed)
+                     held, usage_until, limit, usage_since, lock_failed, lock_reason)
 
 
 def run_kind(job_id: str, summary: dict) -> str:
@@ -305,7 +340,10 @@ def run_kind(job_id: str, summary: dict) -> str:
 
 class Home(TypedDict):
     repository: str
+    version: str  # the installed plugin version, or "unknown" (`lifecycle.version`)
     learnings: dict
+    new: int  # learnings never shown, and changed since they were shown (`unseen`): together
+    changed: int  # what the session-start line counts as new or changed
     proposals: int
     unconfirmed: int
     waiting: int
@@ -323,12 +361,15 @@ def home(ctx, *, queue_view=None) -> Home:
     repo = cli._target(ctx).repo
     with closing(ctx.connect()) as conn:
         counts = Counter((i.kind, i.status) for i in _visible(conn, repo, False))
+        tags = Counter(tag for tag, _ in unseen(conn, repo.id).values())
         row = db.repo_get(conn, repo.id)
         pending = sum(p.repo_id == repo.id for p in db.proposals(conn))
         paused = cli.effectively_paused(conn, repo.id, row)
     view = queue_view if queue_view is not None else queue(ctx, time.time())
     return Home(repository=repo.identity if repo.git_top else "Outside a repository",
+                version=lifecycle.version(),
                 learnings={" ".join(k): n for k, n in counts.items()}, proposals=pending,
+                new=tags["new"], changed=tags["changed"],
                 unconfirmed=sum(n for (_, status), n in counts.items() if status != "confirmed"),
                 waiting=sum(r["state"] == "pending" for r in view.rows), running=sum(r["state"] == "running" for r in view.rows),
                 used=view.used, left=view.left, limit=view.limit, last_run=view.recent[0] if view.recent else None,
@@ -372,21 +413,28 @@ def retry(ctx, job_id, shown=None):
     earlier part could not be made due, or is held only by a reschedule (a `.moving` file, due
     or not, with no pending or running copy): a worker would make the job wait for that part
     again. The queue is scanned again before the job is made due, so an earlier part a
-    reschedule hid from the first scan is still found. A queue file that cannot be read
-    refuses it (`earlier-unreadable`) on either scan only where an earlier part may be
-    outstanding (`_uncovered_before`)."""
+    reschedule hid from the first scan is still found. Both scans read every account's jobs,
+    as a worker does, and refuse (`earlier-elsewhere`) while an earlier part waits under
+    another account, whose jobs are left as they are; the first refuses before any job is made
+    due. A job that cannot be moved now is not made due (`jobs.retry_now`). A queue file that
+    cannot be read refuses it (`earlier-unreadable`) on either scan only where an earlier part
+    may be outstanding (`_uncovered_before`)."""
     view = queue(ctx, time.time())
     if not any(r["id"] == job_id and r["state"] == "pending" for r in view.rows):
         raise review.Refused("not-pending")
     key = account(ctx).key
-    queued, whole = jobs.queue_scan(ctx.paths, key, moving=True)
-    target = next((job for state, job in queued if state == "pending" and job.id == job_id), None)
+    queued, whole = jobs.queue_scan(ctx.paths, None, moving=True)
+    target = next((job for state, job in queued if state == "pending" and job.id == job_id
+                   and job.account == key), None)
     if target is None:
         raise review.Refused("not-pending")
     _refuse_unread(ctx, target, whole)  # only a segment job has earlier parts
     now = time.time()
-    earlier = {job.id for _, job in queued if target.session_id and job.id != job_id
-               and job.session_id == target.session_id and job.start_offset < target.start_offset}
+    before = [(state, job) for state, job in queued if target.session_id and job.id != job_id
+              and job.session_id == target.session_id and job.start_offset < target.start_offset]
+    if any(state != "running" and job.account != key for state, job in before):
+        raise review.Refused("earlier-elsewhere")  # before any job is made due
+    earlier = {job.id for _, job in before if job.account == key}
     # The earlier parts first: a worker that claims the job the moment it is due then finds
     # nothing ahead of it still waiting. Each must be due, running or finished before the job
     # is made due. The account's wait ends last, and only for a job that was made due: until
@@ -395,15 +443,18 @@ def retry(ctx, job_id, shown=None):
         if state == "pending" and job.id in earlier:
             jobs.retry_now(ctx.paths, job.id, now)
     if target.session_id:
-        # Every earlier part, even one the first scan missed while a reschedule moved it. A
-        # part seen only in a `.moving` file is claimable by no worker until it is published,
-        # whatever time it carries.
-        after, whole = jobs.queue_scan(ctx.paths, key, moving=True)
+        # Every earlier part, even one the first scan missed while a reschedule moved it, under
+        # any account. A part seen only in a `.moving` file is claimable by no worker until it
+        # is published, whatever time it carries.
+        after, whole = jobs.queue_scan(ctx.paths, None, moving=True)
         _refuse_unread(ctx, target, whole)
-        if any(job.id != job_id and job.session_id == target.session_id
-               and job.start_offset < target.start_offset
-               and (state == "moving" or state == "pending" and job.not_before > now)
-               for state, job in after):
+        before = [(state, job) for state, job in after
+                  if job.id != job_id and job.session_id == target.session_id
+                  and job.start_offset < target.start_offset]
+        if any(state != "running" and job.account != key for state, job in before):
+            raise review.Refused("earlier-elsewhere")
+        if any(state == "moving" or state == "pending" and job.not_before > now
+               for state, job in before):
             raise review.Refused("not-pending")
     if not jobs.retry_now(ctx.paths, job_id, now):
         raise review.Refused("not-pending")
@@ -413,7 +464,8 @@ def retry(ctx, job_id, shown=None):
 def run_now(ctx, shown=None) -> int:
     """Make every waiting job of this account due now, as `retry` does for one, ending the
     account's usage-limit wait too: the one the `shown` view showed the person, else the one
-    read here. The jobs are read afresh. Returns how many."""
+    read here. The jobs are read afresh, and one that cannot be moved now is skipped
+    (`jobs.retry_now`). Returns how many were made due."""
     view = queue(ctx, time.time())
     due = [r["id"] for r in view.rows if r["state"] == "pending"]
     made = sum(jobs.retry_now(ctx.paths, job_id, time.time()) for job_id in due)

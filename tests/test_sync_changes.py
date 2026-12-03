@@ -991,6 +991,14 @@ class ProposeTest(ChangesCase):
         self.assertEqual([p.id for p in self.proposed()], [proposal.id])
         self.assertIn(item.id, [r["item_id"] for r in db.review_pending(self.conn, self.repo.id)])
 
+    def test_accepting_marks_the_persons_own_edit_seen(self):
+        item = self.edited()
+        [proposal] = self.proposed()
+        review.mark_seen(self.conn, [item.id])  # the person saw the proposal, then accepts it
+        self.accept(proposal)
+        pending = db.review_pending(self.conn, self.repo.id)
+        self.assertNotIn(item.id, [r["item_id"] for r in pending])
+
     def test_a_newer_edit_replaces_the_pending_proposal(self):
         self.edited()
         [first] = self.proposed()

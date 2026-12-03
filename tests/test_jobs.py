@@ -653,6 +653,8 @@ class LockTests(unittest.TestCase):
                     taker = locks.Lock(path, 60)
                     with mock.patch.object(fcntl, "flock", side_effect=failing(errno.ENOLCK)):
                         self.assertEqual(taker.acquire(), taken)
+                    # Kept, it names the failing probe rather than a plain live holder.
+                    self.assertEqual(taker.problem, None if taken else locks.OS_LOCK_FAILED)
                     taker.release()
                     if path.exists():
                         path.unlink()
@@ -693,12 +695,16 @@ class LockTests(unittest.TestCase):
             path = t.paths.locks / "x.lock"
             holder = locks.Lock(path, 60, clock=lambda: 1000.0, os_held=True)
             self.assertTrue(holder.acquire())
-            os.utime(str(path), (1000.0, 1000.0))
-            path.chmod(0)
-            try:
-                self.assertFalse(locks.Lock(path, 60, os_held=True).acquire())
-            finally:
-                path.chmod(0o600)
+            for stamp in (1000.0, time.time()):  # past its age, and recent
+                with self.subTest(stamp=stamp):
+                    os.utime(str(path), (stamp, stamp))
+                    path.chmod(0)
+                    contender = locks.Lock(path, 60, os_held=True)
+                    try:
+                        self.assertFalse(contender.acquire())
+                    finally:
+                        path.chmod(0o600)
+                    self.assertEqual(contender.problem, locks.LOCK_DENIED)  # kept, told apart
             self.assertTrue(holder.held())
             holder.release()
 
@@ -861,11 +867,11 @@ class JobTests(unittest.TestCase):
 
             publish = jobs._publish
             recovered = []
-            def concurrent(src, target):
+            def concurrent(src, target, held=False):
                 # Another recovery publishes the other leftover just before this one.
                 with mock.patch.object(jobs, "_publish", publish):
                     recovered.append(jobs.reclaim_stale(t.paths, 200, 30))
-                return publish(src, target)
+                return publish(src, target, held)
 
             with mock.patch.object(jobs, "_publish", concurrent):
                 recovered.append(jobs.reclaim_stale(t.paths, 200, 30))
@@ -1374,6 +1380,82 @@ class JobTests(unittest.TestCase):
                 found = jobs.find_queued(t.paths, "e1")
             self.assertEqual(found.id if found else None, "e1")
 
+    def test_find_queued_sees_a_job_a_whole_retry_takes_aside_during_the_pending_pass(self):
+        with temp_env() as t:
+            path = jobs.enqueue(t.paths, make_job("e1", not_before=500.0))
+            load, listing, move = jobs._load, jobs._list, jobs._move_to_pending
+            deferred = []  # type: List[Any]  # the rest of a `retry_now` that took the job aside
+            state = {"retried": False}
+
+            def aside(p: Path, check_name: bool = True) -> jobs.Job:
+                if p == path and not state["retried"]:  # listed by the pending pass
+                    state["retried"] = True
+                    with mock.patch.object(jobs, "_move_to_pending",
+                                           lambda *args, **kw: deferred.append(args)):
+                        jobs.retry_now(t.paths, "e1", 100.0)
+                return load(p, check_name)
+
+            def listed(*args: Any, **kw: Any) -> List[Path]:
+                while deferred:  # put back in pending before the next pass lists its folder
+                    move(*deferred.pop())
+                return listing(*args, **kw)
+
+            with mock.patch.object(jobs, "_load", aside), mock.patch.object(jobs, "_list", listed):
+                found = jobs.find_queued(t.paths, "e1")
+            self.assertTrue(state["retried"])
+            self.assertEqual(found.not_before if found else None, 100.0)
+
+    def test_find_segment_sees_a_range_queued_under_a_generated_id(self):
+        with temp_env() as t:
+            own = jobs.segment_job_id("s", 10, 1)
+            jobs.enqueue(t.paths, make_job(own, session_id="s", start_offset=10, end_offset=5,
+                                           payload={"generation": 1}))  # a shrink report
+            forward = make_job(own, session_id="s", start_offset=10, end_offset=30,
+                               payload={"generation": 1})
+            jobs.enqueue(t.paths, forward)
+            self.assertNotEqual(forward.id, own)
+            found = jobs.find_segment(t.paths, "s", 10, 1)
+            self.assertEqual(found.id if found else None, forward.id)
+            self.assertIsNone(jobs.find_segment(t.paths, "s", 10, 2))
+
+    def test_find_segment_judges_a_carried_generation_alone_and_a_legacy_job_by_first_id(self):
+        with temp_env() as t:
+            own = jobs.segment_job_id("s", 10, 2)
+            jobs.enqueue(t.paths, make_job(own, session_id="s", start_offset=10, end_offset=30,
+                                           payload={"generation": 1}))
+            self.assertIsNone(jobs.find_segment(t.paths, "s", 10, 2))  # the worker drops it
+            legacy = make_job(jobs.new_job_id(), session_id="s", start_offset=40, end_offset=50,
+                              payload={"first_id": jobs.segment_job_id("s", 40, 2)})
+            jobs.enqueue(t.paths, legacy)  # 0.2.0's range, given a fresh id by recovery
+            found = jobs.find_segment(t.paths, "s", 40, 2)
+            self.assertEqual(found.id if found else None, legacy.id)
+
+    def test_find_counts_a_listed_file_moved_away_before_it_is_read_as_unchecked(self):
+        with temp_env() as t:
+            path = jobs.enqueue(t.paths, make_job("e1"))
+            load = jobs._load
+
+            def moved(p: Path, check_name: bool = True) -> jobs.Job:
+                if p == path:  # moved on twice, out of every later pass's sight
+                    p.unlink()
+                return load(p, check_name)
+
+            missed = []  # type: List[Path]
+            with mock.patch.object(jobs, "_load", moved):
+                self.assertIsNone(jobs.find_queued(t.paths, "e1", missed))
+            self.assertIn(path, missed)
+
+    def test_an_id_is_taken_while_a_queue_file_is_named_for_it(self):
+        with temp_env() as t:
+            self.assertFalse(jobs.id_taken(t.paths, "e1"))
+            jobs.enqueue(t.paths, make_job("e1"))
+            self.assertTrue(jobs.id_taken(t.paths, "e1"))
+            claimed(t.paths, "a", 1000.0)
+            self.assertTrue(jobs.id_taken(t.paths, "e1"))  # claimed: no run on record yet
+            self.assertFalse(jobs.id_taken(t.paths, "e2"))
+            with mock.patch.object(jobs.os, "listdir", side_effect=PermissionError):
+                self.assertTrue(jobs.id_taken(t.paths, "e2"))  # cannot be ruled out
+
     def test_find_queued_counts_only_unreadable_files_that_may_hold_the_job(self):
         with temp_env() as t:
             path = jobs.enqueue(t.paths, make_job("other"))
@@ -1394,6 +1476,99 @@ class JobTests(unittest.TestCase):
                  for payload in ({"generation": 2}, {"generation": 0}, {"generation": True},
                                  {"generation": -1}, {"generation": "1"}, {})]
         self.assertEqual(found, [2, 0, None, None, None, None])
+
+    def test_two_publishers_of_one_name_never_both_succeed_without_hard_links(self):
+        with temp_env() as t:
+            t.paths.jobs_pending.mkdir(parents=True, exist_ok=True)
+            target = t.paths.jobs_pending / "e1.json"
+            first, second = (t.paths.jobs_pending / (name + ".tmp") for name in "ab")
+            for src in (first, second):
+                src.write_text("{}", encoding="utf-8")
+            real = os.replace
+            outcomes = []  # type: List[Any]
+
+            def replace(src: Any, dst: Any) -> None:
+                if src == str(first) and not outcomes:  # the second runs between check and act
+                    try:
+                        outcomes.append(jobs._publish(second, target))
+                    except OSError:
+                        outcomes.append("busy")
+                real(src, dst)
+
+            with mock.patch.object(jobs.os, "link", side_effect=PermissionError), \
+                    mock.patch.object(jobs.os, "replace", replace), \
+                    mock.patch.object(jobs, "_PUBLISH_TRIES", 1):
+                outcomes.append(jobs._publish(first, target))
+            self.assertEqual(outcomes.count(True), 1)
+
+    def test_a_publisher_with_hard_links_never_lands_between_the_check_and_act_of_one_without(
+            self):
+        with temp_env() as t:
+            t.paths.jobs_pending.mkdir(parents=True, exist_ok=True)
+            target = t.paths.jobs_pending / "e1.json"
+            first, second = (t.paths.jobs_pending / (name + ".tmp") for name in "ab")
+            for src in (first, second):
+                src.write_text("{}", encoding="utf-8")
+            real_link, real_replace = os.link, os.replace
+            outcomes = []  # type: List[Any]
+
+            def link(src: Any, dst: Any) -> None:
+                if src == str(first):  # only the first publisher cannot make hard links
+                    raise PermissionError(src)
+                real_link(src, dst)
+
+            def replace(src: Any, dst: Any) -> None:
+                if src == str(first) and not outcomes:  # the second runs between check and act
+                    try:
+                        outcomes.append(jobs._publish(second, target))
+                    except OSError:
+                        outcomes.append("busy")
+                real_replace(src, dst)
+
+            with mock.patch.object(jobs.os, "link", link), \
+                    mock.patch.object(jobs.os, "replace", replace), \
+                    mock.patch.object(jobs, "_PUBLISH_TRIES", 1):
+                outcomes.append(jobs._publish(first, target))
+            self.assertEqual(outcomes.count(True), 1)
+
+    def test_a_publisher_waits_only_for_one_publishing_the_same_name(self):
+        with temp_env() as t:
+            t.paths.jobs_pending.mkdir(parents=True, exist_ok=True)
+            first, second = (t.paths.jobs_pending / (name + ".tmp") for name in "ab")
+            for src in (first, second):
+                src.write_text("{}", encoding="utf-8")
+            other = t.paths.jobs_pending / "other.json"
+            held = locks.Lock(jobs._publish_lock(other), jobs.PUBLISH_LOCK_STALE_S)
+            self.assertTrue(held.acquire())
+            try:
+                with mock.patch.object(jobs, "_PUBLISH_TRIES", 1):
+                    self.assertTrue(jobs._publish(first, t.paths.jobs_pending / "e1.json"))
+                    with self.assertRaises(OSError):
+                        jobs._publish(second, other)
+            finally:
+                held.release()
+
+    def test_a_retry_refused_by_a_busy_publish_lock_changes_nothing(self):
+        with temp_env() as t:
+            later = time.time() + 3 * 86400
+            jobs.enqueue(t.paths, make_job("x", not_before=later))
+            path = t.paths.jobs_pending / "x.json"
+            held = locks.Lock(jobs._publish_lock(path), jobs.PUBLISH_LOCK_STALE_S)
+            self.assertTrue(held.acquire())
+            try:
+                with mock.patch.object(jobs, "_PUBLISH_TRIES", 1):
+                    self.assertFalse(jobs.retry_now(t.paths, "x", time.time()))
+            finally:
+                held.release()
+            self.assertEqual([p.name for p in t.paths.jobs_pending.iterdir()], ["x.json"])
+            self.assertEqual(jobs._load(path).not_before, later)
+
+    def test_a_job_whose_generation_is_present_but_invalid_is_set_aside(self):
+        with temp_env() as t:
+            for value in ("1", -1, True, None):
+                jobs.enqueue(t.paths, make_job(jobs.new_job_id(), payload={"generation": value}))
+            self.assertIsNone(jobs.claim(t.paths, "a", 1e12))
+            self.assertEqual(len(list(t.paths.jobs_bad.iterdir())), 4)
 
     def test_earlier_jobs_lists_same_session_jobs_that_start_sooner(self):
         with temp_env() as t:

@@ -57,8 +57,10 @@ in what replaced them.
   is case-sensitive only on case-sensitive filesystems.
 - **Account keys.** `--dir` refuses a value with a `..` part rather than resolving links. An
   account is keyed by the spelling of its configuration folder, so a link and its target are
-  two accounts; the account a hook derives when its environment was not scrubbed
-  (`accounts.resolve_account`) and native Windows paths in `--dir` are left for a later release.
+  two accounts. An account taken from the folder a transcript sits under, in a scrubbed
+  environment or not, gives its worker that folder as `CLAUDE_CONFIG_DIR`
+  (`accounts.resolve_account`), so its calls, credits pause and usage-limit wait belong to one
+  login. Native Windows paths in `--dir` are left for a later release.
 - **Same-user processes.** A process already running as the user is out of scope. The
   check-then-act windows documented in `safedir.py` and `locks.py` are known.
 - **Purge.** Purge removes the store's own subfolders recursively and keeps unknown top-level
@@ -95,18 +97,22 @@ in what replaced them.
   range a scan missed. A later part of a session waits while a job file that cannot be read may
   hold an earlier part and the ledger, counting recorded skips, does not reach its start,
   however long that file stays unreadable. A capture queues a segment job under its own id
-  (`jobs.segment_job_id`), or under a generated one while that id is taken in `pending/` (a
-  shrink report from the same offset). Every segment job carries its ledger generation in its
-  payload (`generation`), which every requeue, recovery and fresh id keeps, and that is what
-  `pipeline.stale_generation` and the drop path read; only a job without it (queued by 0.2.0) is
-  judged by its id. A capture that took a generated id and was stopped before it recorded the
-  range is not found by the next capture (`hook._published_through` follows own ids), so that
-  range may be queued again or, by a skip recorded before the worker runs it, closed
-  `already-done` unlearned; it needs that collision and a stop at that instant. The queue
-  folders (`jobs/pending`, `jobs/running`) are the store's own: a link put in place of one is a
-  change to the store by a process running as the person, out of scope (SECURITY.md), and every
-  queue reader, recovery and the session start's check for queued work (`jobs.has_pending_file`,
-  which also counts a claim left in `running/`) follow it alike.
+  (`jobs.segment_job_id`), or under a generated one while a queue file is named for that id (a
+  shrink report from the same offset, pending, claimed or being moved) or the queue folders
+  cannot be read to rule one out (`jobs.id_taken`). Every segment job carries its ledger
+  generation in its payload (`generation`), which every requeue, recovery and fresh id keeps,
+  and that is what `pipeline.stale_generation` and the drop path read: only a job of the
+  ledger's generation is run or kept, and a job file whose field is not a valid generation is
+  set aside as bad. Only a job without it (queued by 0.2.0) is judged by the id it was first
+  queued under (`jobs.first_id`, which a fresh id records). A capture stopped before it
+  recorded its range is found by the next capture and by Resume under either id
+  (`jobs.find_segment`, by session, offset and the generation it carries, or for a job without
+  one by its first id), so no skip covers it and it is not queued again; a listed file that
+  moves away before it is read leaves the lookup unchecked, so the skip waits for a later
+  capture. The queue folders (`jobs/pending`, `jobs/running`) are the store's own: a link put
+  in place of one is a change to the store by a process running as the person, out of scope
+  (SECURITY.md), and every queue reader, recovery and the session start's check for queued
+  work (`jobs.has_pending_file`, which also counts a claim left in `running/`) follow it alike.
 - **Usage limits and credits.** A run the person asks for (`run`, `retry`, **Run**) ends the
   account's usage-limit wait on purpose: the request is the consent, and a limit still in force
   sets the wait again. With `credits` at `pause`, the call that reveals credit use has already
@@ -120,17 +126,32 @@ in what replaced them.
   be days while storage stays broken. A usage-limit wait, and the mark of a try whose requeue
   failed, are held the same way, the wait until the store takes it or both its reset and that of
   the older wait it replaced have passed, the mark until it is written or about a week
-  (`MAX_DELAY_S`) has passed, after which recovery may charge its job one attempt. A failed lock
-  refresh or store hold, or a purge that gives up, does not end the hold; only its lock found
-  another's or gone (purge removes `locks/` only after the database) or the store positively
-  gone does. The keeper opens SQLite only on a positively present store. A worker's account lock
+  (`MAX_DELAY_S`) has passed, after which recovery may charge its job one attempt; a job the
+  refused wait left at its own deadline is held until it is made due behind the recorded wait,
+  is gone from `pending/`, or reaches that deadline. A failed lock refresh or store hold, or a
+  purge that gives up, does not end the hold; only its lock found another's or gone (purge
+  removes `locks/` only after the database), the store positively gone, or a store at its path
+  other than the one that refused (a random `store-id` in `meta`, given at worker start, or
+  before the next model call when the store refused it then; a worker that could not give one
+  writes into whatever store it finds) does. The keeper opens
+  SQLite only on a positively present store. While a credits pause holds, the cooldown 0.2.0
+  reads as its usage-limit wait is kept at least as late, so a 0.2.0 worker sharing the store
+  makes no call in it, even after `credits` is switched to `use`; this version tells that
+  cooldown from a usage-limit wait (`worker._mirrored`). A pause 0.3.0 recorded alone is
+  mirrored when a worker's usage guard starts (`mirror_hold`), unless a 0.2.0 wait is still to
+  be adopted. A 0.3.0 worker sharing the store may adopt that cooldown as a 0.2.0 wait, and the
+  account then makes one call an hour until the pause ends under `use`; a 0.3.0 wait or Run
+  may also clear it, letting 0.2.0 bill: DEV.md states both and the upgrade order. A worker's
+  account lock
   carries an OS lock (POSIX `flock`), so a live holder is never taken over for the age of its
   file (a machine asleep), only once its process ends: a hung worker blocks its account until it
   is stopped. Where OS locks are missing or unsupported (Windows, `EOPNOTSUPP`) the lock file
   alone decides: one whose process is gone on this host is taken over at once, otherwise by its
-  age, and recovery in another account's worker then charges a stale job as usual. No lock is
-  made through a linked `locks` folder, and a process of the same user racing the store's own
-  folders is out of scope. A late write of a report never replaces a newer one on record. A run
+  age, and recovery in another account's worker then charges a stale job as usual. An account
+  lock file this user can no longer open is kept as held, as its holder may still hold its OS
+  lock: the account learns nothing until the person repairs the file, and `status` and Queue
+  say so (`lock-denied`, from the first refusal, kept per account). No lock is made through a linked `locks` folder, and a process of the
+  same user racing the store's own folders is out of scope. A late write of a report never replaces a newer one on record. A run
   ends only the refusal it was shown, matched by its reset and its time. Those times come from
   the wall clock: a clock stepped back between two refusals, or between a refusal and a run, is
   out of scope. A usage-limit wait is kept at account scope (its reset and an hourly try, judged
@@ -165,6 +186,8 @@ in what replaced them.
   and leaves no receipt. A row 0.2.0 writes for a shrink report that found no shrink (done;
   applied 0, nothing 0, skipped exactly `no-new-data`) is no receipt in any check
   (`_legacy_shrink_run`), as a 0.2.0 copy may share the store; there is no schema change for it.
+  A capture never queues a range under an id with a run on record: it takes a generated id, so
+  a 0.2.0 worker that takes such a row as final never removes the range.
   Backfill orders sessions by file modification time. Bare `capture` picks the latest session of
   the repository on the shell's account, while the learn skill always passes `--session`.
 - **Pause.** The pause gate and its accepted limits are in the accepted-pause instruction
@@ -190,4 +213,4 @@ items' counts.
   stops at the first failure without undoing earlier ones. DEV.md says to rerun it before
   opening a session.
 
-The interactive app may load pinned, vendored UI libraries. Hooks and workers use only the standard library. A model-written rule has a title of at most 160 characters and 16 words, one imperative rule sentence up to 200 characters, and a reason up to 160 characters. Retry makes a pending job due now, with the earlier parts of its session, while preserving its attempts; `run` makes every waiting job due the same way. Both end a usage-limit wait and leave a credits pause in force.
+The interactive app may load pinned, vendored UI libraries. Hooks and workers use only the standard library. A model-written rule has a title of at most 160 characters and 16 words, one imperative rule sentence up to 200 characters, and a reason up to 160 characters. Retry makes a pending job due now, with the earlier parts of its session, while preserving its attempts, and refuses while an earlier part waits under another account (`earlier-elsewhere`), whose jobs it leaves as they are; `run` makes every waiting job due the same way. Both end a usage-limit wait and leave a credits pause in force.

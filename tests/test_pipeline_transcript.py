@@ -10,7 +10,7 @@ from contextlib import closing
 from typing import Any, List
 from unittest import mock
 
-from claudalyst import cli, db, items, jobs, materialized, pipeline, transcript
+from claudalyst import cli, db, items, jobs, materialized, pipeline, transcript, worker
 from claudalyst.config import Config, Limits
 from claudalyst.identity import resolve_repo
 from claudalyst.runner import CliRunner
@@ -611,6 +611,39 @@ class TranscriptStateTest(PipelineCase):
         ledger = db.ledger_get(self.conn, sid)
         self.assertEqual((ledger.offset, ledger.enqueued_offset), (len(short), len(short)))
         self.assertEqual(db.ledger_generation(self.conn, sid), 1)
+
+    def test_a_job_carrying_a_generation_the_ledger_has_not_reached_is_neither_run_nor_kept(
+            self):
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        sid = builder.session_id
+        for generation in (0, 1):
+            with self.subTest(ledger=generation):
+                if generation:
+                    db.ledger_reset(self.conn, sid, 0)
+                ahead = self.job(builder, path, id=jobs.new_job_id(),
+                                 payload={"generation": generation + 1})
+                self.assertTrue(pipeline.stale_generation(self.conn, ahead))
+                worker.failure._commit_dropped(self.conn, ahead)  # the drop path keeps nothing
+                self.assertEqual(db.ledger_get(self.conn, sid).offset, 0)
+
+    def test_a_legacy_claim_renamed_by_recovery_is_stale_after_a_reset(self):
+        """A 0.2.0 job carries no generation: its id tells it, and a fresh id keeps that."""
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        sid = builder.session_id
+        own = jobs.segment_job_id(sid, 0)
+        jobs.enqueue(self.env.paths, self.job(builder, path, id=own))
+        claim = jobs.claim(self.env.paths, "default", 1e12)
+        assert claim is not None
+        jobs.enqueue(self.env.paths, self.job(builder, path, id=own, payload={"generation": 0}))
+        self.assertTrue(jobs.requeue(self.env.paths, claim, 0.0, count_attempt=False))
+        (renamed,) = [job for _state, job in jobs.queued_jobs(self.env.paths, None)
+                      if "generation" not in job.payload]
+        self.assertNotEqual(renamed.id, own)
+        db.ledger_reset(self.conn, sid, 0)  # another range found the shrink first
+        self.assertTrue(pipeline.stale_generation(self.conn, renamed))
+        self.assertFalse(worker.failure._current_generation(self.conn, renamed))
 
     def test_a_reset_while_a_job_runs_keeps_its_commit_out_of_the_new_ledger(self):
         builder, _ = control_correction(str(self.proj))

@@ -40,6 +40,8 @@ NAMED = {"black": "#0b0b0b", "red": "#e5484d", "green": "#b9dca2", "brown": "#fc
          "blue": "#93c5fd", "magenta": "#fda4af", "cyan": "#a5f3fc", "white": "#e7dcdd"}
 PROMPT = "\\[\\e[38;2;229;72;77m\\]~/acme-api\\[\\e[0m\\] $ "
 ALT_ON, ALT_OFF = b"\x1b[?1049h", b"\x1b[?1049l"
+# The ends a read can have in the middle of either switch: they share all but the last byte.
+SWITCH_HEADS = [ALT_ON[:n] for n in range(len(ALT_ON) - 1, 0, -1)]
 
 RULES = [
     ("Add a new migration instead of editing a merged one",
@@ -171,12 +173,14 @@ def seed(env: dict, repo: Path) -> None:
 
 class Terminal:
     """A shell in a pseudo-terminal, with a pyte screen fed from what it prints. The shell's
-    lines come back when a program leaves the alternate screen, as in a terminal."""
+    lines come back when a program leaves the alternate screen, as in a terminal. A switch
+    split across two reads is held until its rest arrives and then handled whole."""
 
     def __init__(self, repo: Path, env: dict):
         self.screen = pyte.Screen(COLS, ROWS)
         self.stream = pyte.ByteStream(self.screen)
         self.saved = None
+        self.held = b""  # the start of a switch that the last read ended in
         self.frames = []
         pid, self.fd = pty.fork()
         if pid == 0:
@@ -186,6 +190,9 @@ class Terminal:
         self.pid = pid
 
     def feed(self, data: bytes) -> None:
+        data = self.held + data
+        cut = next((len(head) for head in SWITCH_HEADS if data.endswith(head)), 0)
+        data, self.held = data[:len(data) - cut], data[len(data) - cut:]
         for part in re.split(b"(" + re.escape(ALT_ON) + b"|" + re.escape(ALT_OFF) + b")", data):
             if part == ALT_ON:
                 self.saved = ([dict(self.screen.buffer[y]) for y in range(ROWS)],

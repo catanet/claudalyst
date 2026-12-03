@@ -56,7 +56,7 @@ Installing a development build makes it learn in every repository you open. Keep
 4. **Work in a scratch repository**, not a real project.
 5. **Watch what happens** with `claudalyst --dir claude-dev`, `status` and the store's `logs/claudalyst.log`.
 
-A plugin installed from a local folder runs its hooks from that folder. The `claudalyst` command runs the copy Claude Code recorded at install time, so run `sh hooks/launch.sh` from your clone to try an app change before reinstalling. Remove the build afterward from the same shell, so `CLAUDALYST_HOME` still names that verified folder: run `purge --yes`, which acts on the store it names, and `/plugin uninstall claudalyst@claudalyst`.
+A plugin installed from a local folder runs its hooks from that folder. The `claudalyst` command runs the copy Claude Code recorded at install time, so run `sh hooks/launch.sh` from your clone to try an app change before reinstalling. Remove the build afterward from the same shell, so `CLAUDALYST_HOME` still names that verified folder: run `sh hooks/launch.sh purge --yes` from your clone, which acts on the store it names, and `/plugin uninstall claudalyst@claudalyst`.
 
 ## Configuration
 
@@ -102,9 +102,9 @@ From a shell, use `claudalyst <command>`, or `sh <plugin folder>/hooks/launch.sh
 | `list [--filter F] [--sort ORDER] [--page N] [--json]` | Browse this repository's rules and skills. Sort by `updated`, `scope`, `newest`, or `oldest`. Outside a repository, browse everywhere rules. |
 | `show ID [--json]` | Read a learning, its scope and evidence dates. Open it in Browse to read the evidence. |
 | `queue [--json]` | See the current account's plan usage, queue, wait reasons and recent runs. |
-| `retry JOB_ID` | Make a pending job due now, with the earlier parts of its session, and start a worker. Attempts still apply; a usage-limit wait ends, and a limit still in force sets it again. A pause after a call billed to credits stays. |
+| `retry JOB_ID` | Make a pending job due now, with the earlier parts of its session, and start a worker. It refuses while an earlier part waits under another account (`earlier-elsewhere`). Attempts still apply; a usage-limit wait ends, and a limit still in force sets it again. A pause after a call billed to credits stays. |
 | `run` | Make queued jobs due now and start a worker on your Claude plan. A usage-limit wait ends, and a limit still in force sets it again. A pause after a call billed to credits stays. |
-| `review [--page N]` | Show what changed since the last review, grouped by repository, with pending proposals and the checkout each came from. `--page` reaches older proposals. |
+| `review [--page N]` | Show what changed since the last review, grouped by repository, with pending proposals and the checkout each came from. It lists archived learnings too, which a repository's counts leave out. `--page` reaches older proposals. |
 | `proposal ID` | Print the change a pending proposal would make, before you accept or reject it. |
 | `confirm --all [--receipt R]`, `confirm ID...` | Mark items as confirmed. `--all` confirms only the items a review showed, at the revision it showed: the review whose receipt `R` it names, or the only review waiting. |
 | `remove ID...`, `forget ID...` | Remove items and remember the removal. `--repo R` limits it to one repository. |
@@ -113,8 +113,8 @@ From a shell, use `claudalyst <command>`, or `sh <plugin folder>/hooks/launch.sh
 | `capture [--session ID] [--hint TEXT]` | Queue a session's recent part now, with a note on what to look at. With `--session`, that session, refused when it is not this repository's on this account; without it, the most recently started session of this repository on the shell's account. |
 | `init`, `config`, `config set KEY VALUE` | Show the setup choices or update a setting. Enter `exclude_globs` as a comma-separated list. |
 | `accept ID`, `reject ID` | With `edits_confirm` set to `propose`: import a proposed folder edit, or drop it and restore the stored version at the next session start there. |
-| `status` | Print counts per repository, recent runs and failures, sync conflicts, this account's plan usage and wait (`credits_paused` when it is the credits pause), a file-locking problem when there is one (`locking`), and where the files are, as JSON. |
-| `pause`, `resume` | Stop or restart learning for the current repository or folder. Work written before the pause is still learned. An edit you make to a learned folder while paused is imported when you resume. |
+| `status` | Print counts per repository, recent runs and failures, sync conflicts, this account's plan usage and wait (`credits_paused` when it is the credits pause), this account's file-locking problem when there is one (`locking`), and where the files are, as JSON. |
+| `pause`, `resume` | Stop or restart learning for the current repository or folder. Work written before the pause is still learned, except in the last few seconds before it, as each pause is widened by a few seconds at both edges, and except from a session that keeps writing during the pause when the store never recorded its start in this repository or the pause could not measure its transcript. An edit you make to a learned folder while paused is imported when you resume. |
 | `backfill [--days N] [--session ID] [--no-worker]` | Queue this repository's sessions from the last 30 days (or N) on the current account, oldest first. `--no-worker` queues them for a later run. |
 | `purge --yes` | Remove everything Claudalyst wrote (see [Uninstalling by hand](#uninstalling-by-hand)). The skill never offers it. |
 | `version`, `--version` | Print the installed version. |
@@ -137,7 +137,7 @@ Press `?` on any screen, or F1 in a text field, for the current view's keys. Let
 
 Before updating across a store version, close every Claude Code session and Claudalyst app that uses the store, and wait for workers, upkeep and other Claudalyst commands to finish. Copy the whole store to a private folder outside it, including `state.db`, any `state.db-wal` and `state.db-shm` files, and the entire `jobs/` folder, which keeps pending jobs with the database offsets that track them.
 
-Run `claudalyst update` to update each install in its own scope. It sees the installs of one Claude Code configuration folder, so run `claudalyst --dir <folder> update` for each other folder that uses the store. If it reports a failed install, rerun it before opening a session: an install left on 0.1.0 cannot open a store that a newer install upgraded. The launcher in `~/.local/bin/claudalyst` reads the installation record each time it runs, and the update refreshes it when needed. Marketplace updates are manual unless you enable auto-update under Marketplaces in `/plugin`.
+Run `claudalyst update` to update each install in its own scope. It sees the installs of one Claude Code configuration folder, so run `claudalyst --dir <folder> update` for each other folder that uses the store. If it reports a failed install, rerun it before opening a session: an install left on 0.1.0 cannot open a store that a newer install upgraded. The launcher in `~/.local/bin/claudalyst` reads the installation record each time it runs, and the update refreshes it when needed. Marketplace updates are manual unless you enable auto-update under Marketplaces in `/plugin`. While a folder still on 0.2.0 shares the store, its worker reads a credits pause as a usage-limit wait, so it makes no model call until the pause ends, even after `credits` is switched to `use`. A worker from a folder still on 0.3.0 may take such a pause for a usage-limit wait that 0.2.0 recorded, and then, after `credits` is switched to `use`, learning makes one model call an hour until the pause ends instead of running freely. Update every folder on 0.3.0 before you rely on that pause to hold back a folder still on 0.2.0: a 0.3.0 worker that records or ends a usage-limit wait, or a Run or Retry from 0.3.0, can clear the pause that 0.2.0 reads, and a 0.2.0 worker may then make a call billed to credits before the pause ends.
 
 If the shell cannot find `claudalyst`, or `claudalyst update` prints a command list that ends with `purge --yes`, the install predates the update command. Run the installer again: it updates the user install and adds the command.
 
@@ -187,7 +187,7 @@ Reinstall a project or local install from its repository with `-s project` or `-
 
 What Claudalyst learned stays, so a reinstall picks it up. Add `--purge` to delete it first, as `purge --yes` does below. To uninstall by hand instead:
 
-1. **Optional:** run `purge --yes` first.
+1. **Optional:** run `claudalyst purge --yes` first.
    - **Which store it acts on:** the folder `CLAUDALYST_HOME` points to, or the default store folder. A relative `CLAUDALYST_HOME` is ignored, and the default location is used. Check that `status` shows the store you mean.
    - **When it refuses:** on a folder that is not a Claudalyst store, and while anything is using the store: a worker, upkeep, another command or a session start. Try again a moment later. On a filesystem whose file locking fails with an error, such as a network share without its lock service, it refuses every time with `store-busy`. Learning stops there too, because no worker can take its account's lock: `status` and **Queue and runs** say so (`os-lock-failed`). Move the store to a local filesystem with working file locks and point `CLAUDALYST_HOME` at it, or delete such a store and its learned skill folders by hand. A filesystem that reports file locking as not supported is purged as usual.
    - **Stores it never purges:** a store gets its marker file only when Claudalyst creates the folder or finds it empty. A store made before the marker existed, or a folder that already held other files, keeps working but is never purged automatically. Check such a folder and delete it by hand.

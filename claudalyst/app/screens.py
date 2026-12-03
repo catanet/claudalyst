@@ -4,7 +4,7 @@ import io
 import sqlite3
 import time
 from contextlib import closing, suppress
-from typing import NamedTuple
+from typing import Dict, NamedTuple
 
 from .. import cli, config, db, explain, hook, items, polish, review, settings as preferences, worker
 from . import data, display
@@ -86,12 +86,20 @@ SETTING_PURPOSES = {
 }
 
 
+def unseen_counts(home, lead):
+    """The unseen counts after `lead`, as in "2 new, 5 changed", leaving out a zero count; empty
+    when both are zero."""
+    parts = ["%d %s" % (home[key], key) for key in ("new", "changed") if home[key]]
+    return lead + ", ".join(parts) if parts else ""
+
+
 def summary(ui, ctx):
     home = data.home(ctx)
     counts = ", ".join("%d %s" % (n, label) for label, n in home["learnings"].items())
     last = home["last_run"]
     ui.note(home["repository"], [
-        "Learnings  %s | %d proposed edits" % (counts or "None yet", home["proposals"]),
+        "Learnings  %s%s | %d proposed edits" % (counts or "None yet", unseen_counts(home, " | "),
+                                                 home["proposals"]),
         "Queue      %d waiting, %d running" % (home["waiting"], home["running"]),
         "Last run   " + (last["started"] + "  " + last["outcome"] if last else "None yet"),
         "Limits     %d of %d jobs left this hour" % (home["left"], home["limit"]) +
@@ -108,8 +116,9 @@ HOME_KEYS = (("b", "browse", "Browse"), ("r", "queue", "Runs"), ("s", "settings"
 def home_options(home):
     """The home menu, each entry saying where things stand rather than what the screen is."""
     total = sum(home["learnings"].values())
-    learned = ("%d learnings" % total + (", %d to review" % home["unconfirmed"] if home["unconfirmed"] else "")
-               if total else "Nothing learned yet")
+    learned = ("%d learnings" % total + unseen_counts(home, ", ")
+               + (", %d to review" % home["unconfirmed"] if home["unconfirmed"] else "")
+               if total or unseen_counts(home, "") else "Nothing learned yet")
     if home["proposals"]:
         learned += ", %d proposed edits" % home["proposals"]
     if home["waiting"] or home["running"]:
@@ -218,6 +227,21 @@ def filter_caption(filters, shown, total):
 
 
 def browse(ui, ctx):
+    """Browse learnings. The tagged rows of each page shown are marked seen when Browse is left,
+    however it is left, through the change each was shown at; on a screen that measures its
+    pages, a page counts only once measured, so rows never drawn keep their tag."""
+    shown = {}  # type: Dict[str, int]
+    try:
+        _browse(ui, ctx, shown)
+    finally:
+        try:
+            data.mark_shown(ctx, shown)
+        except sqlite3.OperationalError as exc:
+            if not db.is_busy(exc):
+                raise  # a busy store keeps the tags for next time, never ending Browse badly
+
+
+def _browse(ui, ctx, shown):
     page, sort = 1, "updated"
     filters = dict(data.NO_FILTERS)
     room = None  # lines the list gets on screen, measured by the interactive app
@@ -249,6 +273,9 @@ def browse(ui, ctx):
             actions.append(("previous", "Previous page"))
         if proposing:
             actions.append(("proposals", "Proposed edits"))
+        if room is not None or not ui.measures:  # a page counts once measured, as far as drawn:
+            drawn = pg.rows if room is None else pg.rows[:room]  # its top lines when tiny
+            shown.update({r.id: r.through for r in drawn if r.seen})
         caption = "%s  ·  Sort: %s" % (filter_caption(filters, len(all_rows), total), data.SORTS[sort])
         if pg.pages > 1:
             caption += "  ·  Page %d of %d" % (pg.page, pg.pages)
@@ -371,6 +398,7 @@ def change(ui, ctx, rows, action):
                 for row in rows:
                     scope = None if row.scope == "everywhere" else repo.id
                     review.remove(conn, ctx.paths, row.id, scope)
+            review.mark_seen(conn, [r.id for r in rows])  # acted on: seen as they are now
         if changed:
             review._files(conn, ctx.paths, changed)
     if action == "remove":
@@ -618,8 +646,8 @@ def queue_screen(ui, ctx):
         plan = explain.plan_usage(view.usage, time.time(), resets=False)
         if plan:
             caption += "  ·  Plan " + plan
-        if view.lock_failed:
-            caption += "  ·  " + explain.reason("os-lock-failed")
+        if view.lock_reason:
+            caption += "  ·  " + explain.reason(view.lock_reason)
         actions = [("run", "Run queued jobs now")] if pending else []
         return rows, options(*actions, ("limit", "Change hourly limit"), BACK), caption
 

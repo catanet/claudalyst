@@ -293,9 +293,8 @@ def run_worker(paths: StorePaths, env: Mapping[str, str], account: str,
 def _run_worker(paths: StorePaths, env: Mapping[str, str], account: str,
                 runner: Optional[ModelRunner], clock: Callable[[], float],
                 cfg: Optional[Config], keep: Optional[list] = None,
-                sleep: Callable[[float], None] = time.sleep) -> bool:
-    """Run the queued jobs of one account; True when it stopped at the account's usage limit
-    with everything the store refused recorded, or handed to `keep` (`_UsageGuard.flush`).
+                sleep: Callable[[float], None] = time.sleep) -> None:
+    """Run the queued jobs of one account.
 
     The folders of an existing store (`_store_present`) are completed (private) before
     anything is logged, read or locked; a missing store, such as one a purge removed, is never
@@ -307,9 +306,11 @@ def _run_worker(paths: StorePaths, env: Mapping[str, str], account: str,
     hook's worker takes it up again. A stale job is recovered without an attempt when its last
     try ended at the usage limit or its account is held elsewhere (`_free_on_recovery`), once
     older than `reclaim_age`.
-    An account lock the system refuses its OS lock (`Lock.os_refused`, as on a filesystem
-    whose `flock` fails) stops it ("os-lock-failed") and is recorded in the store
-    (`note_os_lock`) for `status` and Queue, until a worker takes its account lock again.
+    An account lock that file locking keeps from it (`Lock.problem`: an OS lock the system
+    refuses or cannot probe, as on a filesystem whose `flock` fails, "os-lock-failed"; or a lock
+    file this user cannot open, kept as held, "lock-denied") stops it with that reason, recorded
+    in the store for the account from the first time (`note_os_lock`) for `status` and Queue,
+    until a worker takes the account's lock again, even one that then finds no slot free.
     `env` is the hook's environment (the hook sets the configuration folder itself when a
     scrubbed session needs it); model runs get it unchanged with the worker guard added, and
     the configuration folder is never taken from `account` alone. A configuration folder in
@@ -317,41 +318,40 @@ def _run_worker(paths: StorePaths, env: Mapping[str, str], account: str,
     anything is claimed. `runner` replaces the model executable (tests)."""
     counts = Counter()  # type: Counter[str]
     reason = "error"
-    at_limit = False
     usage_guard = None  # type: Optional[_UsageGuard]
     slot = None  # type: Optional[Slot]
     conn = None  # type: Optional[sqlite3.Connection]
     try:
         if not _store_present(paths):
             reason = "gone"
-            return False
+            return
         ensure_dirs(paths)
         config = cfg if cfg is not None else load_config(paths.config)
         found = home_from_env(env)
         if found is None:
             reason = "home-unknown"  # no absolute home folder to resolve the account with
-            return False
+            return
         home = str(found)
         problem = _account_problem(env, account, home)
         if problem is not None:
             log(paths, "account-mismatch", reason=problem)
             reason = problem
-            return False
+            return
         stale_after = max(LOCK_STALE_S, 3.0 * config.model_timeout_s)
-        os_refused = []  # type: List[bool]
-        slot = acquire_slot(paths, account, config.max_workers, stale_after, os_refused)
+        seen = []  # type: List[Optional[str]]
+        slot = acquire_slot(paths, account, config.max_workers, stale_after, seen)
         if slot is None:
-            reason = "os-lock-failed" if os_refused else "no-slot"
-            if os_refused:
+            reason = (seen[0] if seen else None) or "no-slot"
+            if seen:  # a lock problem, or the account lock taken: either is recorded
                 conn = _open_store(paths)
                 if conn is not None:
-                    note_os_lock(conn, clock())
-            return False
+                    note_os_lock(conn, account, seen[0], clock())
+            return
         conn = _open_store(paths)
         if conn is None:
             reason = "store-error"
-            return False
-        note_os_lock(conn, None)
+            return
+        note_os_lock(conn, account, None)
         _adopt_legacy_wait(paths, conn, account, clock())
         paths.worker_cwd.mkdir(parents=True, exist_ok=True)
         model_env = accounts.worker_env(env, accounts.Account(account, None, None))
@@ -367,27 +367,21 @@ def _run_worker(paths: StorePaths, env: Mapping[str, str], account: str,
                            is_final=lambda job: _run_outcome(conn, job.id) in FINAL_OUTCOMES,
                            is_free=lambda job: _free_on_recovery(paths, conn, account, job))
         reason = _loop(paths, conn, deps, config, account, slot, clock, counts, usage_guard)
-        at_limit = reason == "usage-limit"
     except Exception as exc:
         log(paths, "worker-error", reason=type(exc).__name__)
     finally:
         unkept = usage_guard is not None and not usage_guard.flush()
-        handed = False
         if conn is not None:
             conn.close()
         if slot is not None:
             slot.slot_lock.release()
             if unkept and keep is not None and usage_guard is not None:
                 keep.append((slot.account_lock, usage_guard))
-                handed = True
             else:
                 slot.account_lock.release()
-        if unkept and not handed:
-            at_limit = False  # nothing holds the account and the store does not show its wait
         if _store_present(paths):  # a store a purge removed gets no log of its own back
             log(paths, "worker-finished", reason=reason, jobs=sum(counts.values()),
                 done=counts["done"], retried=(counts["retry"] + counts["requeued-usage"]
                          + counts["requeued-transient"] + counts["requeued-unfinished"]
                          + counts["requeued-checkout"] + counts["requeued-config"]),
                 dropped=counts["dropped"])
-    return at_limit

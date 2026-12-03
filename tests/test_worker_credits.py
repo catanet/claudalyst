@@ -7,6 +7,7 @@ import os
 import sqlite3
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, List, cast
 from unittest import mock
@@ -318,6 +319,54 @@ class CreditsTests(WorkerCase):
         self.assertEqual(worker.credits_hold_until(self.conn, ACCOUNT), 0.0)
         self.assertEqual(self.pending(), [])
 
+    def test_a_credits_pause_stops_an_earlier_version_and_is_no_usage_limit_wait(self):
+        now = time.time()
+        hold = now + 86400
+        limits = RateLimits("allowed", "seven_day", hold, "allowed", (hold,), (), True, ())
+        worker.record_limits(self.conn, ACCOUNT, limits, now, hold=hold, billed=hold)
+
+        def cooling() -> bool:  # what an earlier version checks before it claims a job
+            value = db.meta_get(self.conn, worker._cooldown_key(ACCOUNT))
+            return value is not None and now < float(value) and float(value) >= hold
+        self.assertTrue(cooling())
+        self.assertEqual(worker.account_wait(self.paths, self.conn, Config(), ACCOUNT), hold)
+        self.assertFalse(worker._legacy_wait(self.conn, ACCOUNT, now))
+        self.paths.config.write_text(json.dumps({"credits": "use"}), encoding="utf-8")
+        self.assertEqual(worker.account_wait(self.paths, self.conn, Config(), ACCOUNT), 0.0)
+        # A shorter usage-limit wait keeps its own reset and hourly try, and ending it keeps
+        # the pause for an earlier version.
+        worker._set_usage_wait(self.conn, ACCOUNT, now + 3600, now + 600, "rejected", now)
+        self.assertEqual(worker.wait_until(self.paths, self.conn, ACCOUNT), now + 3600)
+        self.assertEqual(worker.account_wait(self.paths, self.conn, Config(), ACCOUNT), now + 600)
+        self.assertTrue(cooling())
+        self.assertTrue(worker._end_wait(self.paths, self.conn, ACCOUNT, now + 3600, now))
+        self.assertEqual(worker.account_wait(self.paths, self.conn, Config(), ACCOUNT), 0.0)
+        self.assertTrue(cooling())
+
+
+    def test_a_pause_recorded_alone_is_kept_for_an_earlier_version_as_a_worker_starts(self):
+        now = time.time()
+        hold = now + 86400
+
+        def guard_starts() -> float:
+            worker._UsageGuard(self.paths, self.conn, Config(), ACCOUNT, lambda: now)
+            return worker.cooldown_until(self.conn, ACCOUNT)
+
+        # A usage-limit wait with its hourly try, then a pause recorded under its own key alone.
+        worker._set_usage_wait(self.conn, ACCOUNT, now + 3600, now + 600, "rejected", now)
+        db.meta_set(self.conn, worker._hold_key(ACCOUNT), repr(hold))
+        self.assertEqual(guard_starts(), hold)
+        self.assertEqual(worker.wait_seen(self.paths, self.conn, ACCOUNT), (now + 3600, now))
+        self.paths.config.write_text(json.dumps({"credits": "use"}), encoding="utf-8")
+        self.assertEqual(worker.account_wait(self.paths, self.conn, Config(), ACCOUNT), now + 600)
+        # A wait an earlier version recorded, not yet taken over, is left as it is.
+        self.paths.config.write_text(json.dumps({"credits": "pause"}), encoding="utf-8")
+        db.meta_set(self.conn, worker._cooldown_key(ACCOUNT), repr(now + 3600))
+        with db.transaction(self.conn):
+            self.conn.execute("DELETE FROM meta WHERE key = ?", (worker._probe_key(ACCOUNT),))
+        self.assertEqual(guard_starts(), now + 3600)
+        self.assertTrue(worker._legacy_wait(self.conn, ACCOUNT, now))
+
 
 class KeeperTests(WorkerCase):
     """The keeper: a worker that holds its account while the store refuses a credits pause, a
@@ -441,6 +490,25 @@ class KeeperTests(WorkerCase):
         other.release()
         return True
 
+    def test_a_keeper_never_sleeps_past_the_moment_its_marks_are_let_go(self):
+        slot = worker.acquire_slot(self.paths, ACCOUNT, 1)
+        assert slot is not None
+        slot.slot_lock.release()
+        clock = [time.time()]
+        guard = worker._UsageGuard(self.paths, self.conn, Config(), ACCOUNT, lambda: clock[0])
+        guard.hold_mark("job-1", "UsageLimitError", clock[0] - worker.MAX_DELAY_S + 10)
+        slept = []  # type: List[float]
+
+        def sleep(seconds: float) -> None:
+            slept.append(seconds)
+            clock[0] += seconds
+
+        with mock.patch.object(worker, "_durable", side_effect=sqlite3.OperationalError("full")):
+            self.assertTrue(worker._keep_hold(self.paths, ACCOUNT, slot.account_lock, guard,
+                                              lambda: clock[0], sleep))
+        self.assertLess(sum(slept), 11)  # let go at the marks' bound, not a pause later
+        self.assertTrue(self.account_free())
+
     def test_a_keeper_is_not_stopped_by_a_purge_marker_past_its_age(self):
         from claudalyst.paths import PURGE_STALE_S
         self.paths.purging.write_text("purging\n", encoding="utf-8")
@@ -449,6 +517,66 @@ class KeeperTests(WorkerCase):
         clock = [time.time()]
         self.assertTrue(self.keep(lambda s: clock.__setitem__(0, clock[0] + s), lambda: clock[0]))
         self.assertEqual(worker.credits_hold_until(self.conn, ACCOUNT), self.reset)
+
+    def test_a_keeper_never_writes_into_a_store_made_after_the_one_that_refused_it(self):
+        replaced = []  # type: List[bool]
+
+        def sleep(seconds: float) -> None:
+            if replaced:
+                return
+            replaced.append(True)
+            # A purge removes the database and stops before `locks`; a session makes it again.
+            self.conn.close()
+            for suffix in ("-wal", "-shm", "-journal", ""):
+                path = Path(str(self.paths.db) + suffix)
+                if path.exists():
+                    path.unlink()
+            with closing(db.connect(self.paths.db)) as fresh:
+                db.migrate(fresh)
+
+        self.assertFalse(self.keep(sleep))
+        self.assertEqual(replaced, [True])
+        with closing(db.connect(self.paths.db)) as fresh:
+            self.assertEqual(worker.credits_hold_until(fresh, ACCOUNT), 0.0)
+        self.assertTrue(self.account_free())
+
+    def test_a_keeper_whose_store_id_was_refused_at_start_still_stops_at_a_new_store(self):
+        real = worker_guard._store_id
+        refused = []  # type: List[bool]
+
+        def busy_once(conn: sqlite3.Connection, create: bool = False) -> Any:
+            if create and not refused:
+                refused.append(True)
+                return None  # the store was busy as the worker started
+            return real(conn, create)
+
+        slot = worker.acquire_slot(self.paths, ACCOUNT, 1)
+        assert slot is not None
+        slot.slot_lock.release()
+        with mock.patch.object(worker_guard, "_store_id", busy_once):
+            guard = worker._UsageGuard(self.paths, self.conn, Config(), ACCOUNT, time.time)
+            guard.gate()  # the next model call
+        guard.unsaved = (self.weekly(), time.time(), self.reset, self.reset)
+        replaced = []  # type: List[bool]
+
+        def sleep(seconds: float) -> None:
+            if replaced:
+                return
+            replaced.append(True)
+            # A purge removes the database and stops before `locks`; a session makes it again.
+            self.conn.close()
+            for suffix in ("-wal", "-shm", "-journal", ""):
+                path = Path(str(self.paths.db) + suffix)
+                if path.exists():
+                    path.unlink()
+            with closing(db.connect(self.paths.db)) as fresh:
+                db.migrate(fresh)
+
+        self.assertFalse(worker._keep_hold(self.paths, ACCOUNT, slot.account_lock, guard,
+                                           time.time, sleep))
+        self.assertEqual((refused, replaced), ([True], [True]))
+        with closing(db.connect(self.paths.db)) as fresh:
+            self.assertEqual(worker.credits_hold_until(fresh, ACCOUNT), 0.0)
 
     def test_a_keeper_holds_the_account_whatever_the_credits_setting(self):
         self.paths.config.write_text(json.dumps({"credits": "use"}), encoding="utf-8")
@@ -488,6 +616,34 @@ class KeeperTests(WorkerCase):
         self.assertEqual(worker.usage_wait(self.paths, self.conn, Config(), ACCOUNT),
                          now + worker.PROBE_S)  # the hourly try, not the reset
 
+    def test_a_job_left_at_a_refused_wait_s_reset_is_due_behind_it_though_a_try_fails(self):
+        self.paths.config.write_text(json.dumps({"credits": "use"}), encoding="utf-8")
+        self.enqueue()
+        now = time.time()
+        claim = self.claim()
+        self.enqueue(not_before=now + 600)  # a copy under its id: the requeue takes a new one
+        guard = worker._UsageGuard(self.paths, self.conn, Config(), ACCOUNT, lambda: now,
+                                   lambda s: None)
+        guard.gate()
+        with mock.patch.object(worker, "_set_usage_wait",
+                               side_effect=sqlite3.OperationalError("full")):
+            worker.handle_failure(self.paths, claim, UsageLimitError(
+                retry_after=3 * 86400.0, overage_status="allowed"), now, self.conn, guard)
+        retry_now = jobs.retry_now
+        failed = []  # type: List[str]
+
+        def once(paths: Any, job_id: str, at: float) -> bool:
+            if not failed:
+                failed.append(job_id)
+                raise OSError("busy")
+            return retry_now(paths, job_id, at)
+        with mock.patch.object(jobs, "retry_now", once):
+            self.assertTrue(guard.flush())
+        self.assertEqual(failed, [claim.job.id])
+        self.assertNotEqual(claim.job.id, "job-1")
+        self.assertEqual(sorted((j["id"] == "job-1", j["not_before"]) for j in self.pending()),
+                         [(False, now), (True, now + 600)])
+
     def test_a_refused_wait_whose_reset_passed_still_ends_the_older_one_it_answers(self):
         self.paths.config.write_text(json.dumps({"credits": "use"}), encoding="utf-8")
         self.enqueue()
@@ -517,10 +673,10 @@ class KeeperTests(WorkerCase):
         runner = ScriptedRunner([SCREEN_EMPTY])
         setattr(runner, "limits", self.weekly())  # billed to credits
         with mock.patch.object(worker, "record_limits", record_limits):
-            at_limit = worker._run_worker(self.paths, self.sealed, ACCOUNT, runner, time.time,
-                                          None, sleep=lambda s: None)
+            worker._run_worker(self.paths, self.sealed, ACCOUNT, runner, time.time, None,
+                               sleep=lambda s: None)
         self.assertEqual(worker.credits_hold_until(self.conn, ACCOUNT), self.reset)
-        self.assertTrue(at_limit)
+        self.assertEqual(self.events("worker-finished")[-1]["reason"], "usage-limit")
 
 if __name__ == "__main__":
     unittest.main()

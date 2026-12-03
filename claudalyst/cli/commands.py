@@ -167,6 +167,8 @@ def _app_command(command, args, ctx, stdout, stdin):
             raise _Usage()
         pg = data.items_page(ctx, chosen, int(page), sort=sort)
         payload = asdict(pg)
+        for row in payload["rows"]:  # Browse's New and Changed tags stay out of `list`
+            del row["seen"], row["through"]
         if "--json" not in flags:
             ui.table(("ID", "State", "Title", "Scope"),
                      [[r.id, r.state, r.title, r.scope] for r in pg.rows])

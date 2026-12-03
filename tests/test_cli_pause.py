@@ -148,6 +148,38 @@ class PauseTest(MoreCase):
                          (live.session_id, 0, before))
         self.assertEqual(self.enqueued_offset(live.session_id), complete_size(path))
 
+    def test_a_pause_while_a_shrink_report_holds_its_id_keeps_every_pre_pause_byte(self):
+        """The pause queues the range under a generated id, and the resume skips only what
+        follows it: the worker learns the text before the pause, never the text during it."""
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        sid = builder.session_id
+        first = complete_size(path)
+        with closing(self.te.conn()) as conn:  # learned, then reported shorter by a capture
+            db.ledger_commit(conn, sid, first, None)
+        jobs.enqueue(self.te.paths, jobs.Job(
+            id=jobs.segment_job_id(sid, first), kind="segment", account="default",
+            cwd=str(repo), repo_id=repo_id, env_tag="os:linux", created=time.time() - 10.0,
+            session_id=sid, transcript_path=str(path), start_offset=first, end_offset=1,
+            payload={"generation": 0, "key": "shrunk:" + sid}))
+        self.timed_turns(path, sid, str(repo), "qqbefore", time.time() - 60.0)
+        before = complete_size(path)
+        self.cwd = str(repo)
+        self.assertEqual(self.run_cli("pause")[0], 0)
+        self.assertEqual(sorted((j["start_offset"], j["end_offset"]) for j in self.pending()),
+                         [(first, 1), (first, before)])
+        self.timed_turns(path, sid, str(repo), "qqduring")
+        self.assertEqual(self.run_cli("resume")[0], 0)
+        with closing(self.te.conn()) as conn:  # skipped from the queued range's end, not before
+            self.assertEqual(db.ledger_skipped_within(conn, sid, before), 0)
+            self.assertEqual(db.ledger_skipped_within(conn, sid, complete_size(path)),
+                             complete_size(path))
+        shown = self.shown()
+        self.assertIn("qqbefore", shown)
+        self.assertNotIn("qqduring", shown)
+        with closing(self.te.conn()) as conn:
+            self.assertEqual(db.ledger_get(conn, sid).offset, complete_size(path))
+
     def test_resume_leaves_an_old_session_untouched_during_the_pause_for_backfill(self):
         repo, repo_id = self.repo()
         now = time.time()

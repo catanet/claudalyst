@@ -749,7 +749,9 @@ class TestClassifyAndParse(unittest.TestCase):
         old = {"type": "rate_limit_event", "rate_limit_info": {
             "status": "allowed", "isUsingOverage": False,
             "unifiedWindows": {"five_hour": {"utilization": 0.98, "resetsAt": first}}}}
-        for own, kept in ((None, None), ("five_hour", 0.98)):
+        # A report with neither its share nor its reset may be of the next window: it takes
+        # neither from the earlier one.
+        for own, kept, reset in ((None, None, None), ("five_hour", 0.98, first)):
             with self.subTest(own=own):
                 info = {"status": "allowed", "isUsingOverage": False,
                         "unifiedWindows": {"five_hour": {}}}  # type: Dict[str, Any]
@@ -758,7 +760,15 @@ class TestClassifyAndParse(unittest.TestCase):
                 limits = runner.rate_limits(self.stream(
                     old, {"type": "rate_limit_event", "rate_limit_info": info}))
                 assert limits is not None
-                self.assertEqual(limits.windows, (runner.Window("five_hour", kept, first),))
+                self.assertEqual(limits.windows, (runner.Window("five_hour", kept, reset),))
+
+    def test_an_empty_reset_of_the_event_s_own_window_never_erases_its_nested_share(self):
+        event = {"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed", "isUsingOverage": False, "rateLimitType": "five_hour",
+            "resetsAt": None, "unifiedWindows": {"five_hour": {"utilization": 0.23}}}}
+        limits = runner.rate_limits(self.stream(event))
+        assert limits is not None
+        self.assertEqual(limits.windows, (runner.Window("five_hour", 0.23, None),))
 
     def test_a_limit_no_event_refused_never_allows_a_probe(self):
         allowed = {"type": "rate_limit_event", "rate_limit_info": {

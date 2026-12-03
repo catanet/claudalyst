@@ -49,8 +49,14 @@ REASONS = {
     "worker-spawn-failed": "The worker could not start. Queued work is saved.",
     "os-lock-failed": ("Learning stopped: file locks fail where the store is kept. Keep the store "
                        "on a local filesystem with working file locks."),
+    "lock-denied": ("Learning stopped for this account: its lock file in the store's locks "
+                    "folder cannot be opened. Once no worker runs, make the file yours and "
+                    "readable and writable (chmod 600), or remove it."),
     "queue-unreadable": ("A queue file could not be read, so this part of the session waits "
                          "for the next capture"),
+    "earlier-elsewhere": ("An earlier part of this session is queued under another account, "
+                          "so this part waits for it. Run that account's queue first with "
+                          "claudalyst --dir NAME run, or claudalyst run for the default one."),
     "earlier-unreadable": ("A queue file Claudalyst cannot read may hold an earlier part of "
                            "this session, so this part waits. Check the permissions of the "
                            "store's jobs folder."),
@@ -165,16 +171,17 @@ def plan_usage(usage, now, *, resets=True) -> Optional[str]:
 def job_state(job, run, now, *, budget_left, budget_frees_at, earlier, cooldown_until,
               held_until=None, unreadable=False):
     """A queued job's state in words. With unreadable, a queue file that cannot be read may
-    hold an earlier part of its session, which it waits for (`earlier-unreadable`)."""
+    hold an earlier part of its session, which it waits for (`earlier-unreadable`): that cause
+    comes before an earlier part in view, as the worker and Retry name it first too."""
     from . import worker
     if held_until and held_until > now and held_until >= (cooldown_until or 0):
         return "Paused on credits until " + clock(held_until)
     if cooldown_until and cooldown_until > now:
         return "Account usage limit until " + clock(cooldown_until)
-    if earlier:
-        return "Waiting for an earlier part of this session"
     if unreadable:
         return reason("earlier-unreadable")
+    if earlier:
+        return "Waiting for an earlier part of this session"
     if budget_left <= 0 and budget_frees_at:
         return "Waiting for the hourly limit until " + clock(budget_frees_at)
     if job.not_before > now:

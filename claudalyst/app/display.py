@@ -88,13 +88,22 @@ def cell(value, size, pad=False):
     return value + (" " * (size - width(value)) if pad else "")
 
 
+TAGS = {"new": ("New", "accent"), "changed": ("Changed", "scope")}  # `data.ItemRow.seen`
+TAG_COLUMNS = 7
+TAG_AT = 50  # narrower rows mark a tagged learning with a dot before its title instead
+
+
 def learning_cells(row, available):
-    """Keep title space as columns disappear on smaller terminals."""
+    """Keep title space as columns disappear on smaller terminals. A learning new or changed since
+    the person last saw it shows its tag after the title, or a dot before it when narrow."""
     header = row is None
     state = "State" if header else row.state.capitalize()
     scope = "Scope" if header else "Everywhere" if row.scope == "everywhere" else "This repo"
     when = "Age" if header else age(row.age_days)
+    tag, tag_style = ("", "muted") if header else TAGS.get(row.seen, ("", "muted"))
     columns = []
+    if available >= TAG_AT:
+        columns.append((tag, TAG_COLUMNS, tag_style))
     if available >= 34:
         columns.append((state, 11, STATE_STYLES.get(state, "warm")))
     if available >= 54:
@@ -102,7 +111,8 @@ def learning_cells(row, available):
     if available >= 43:
         columns.append((when, 5, "muted"))
     title_size = max(1, available - sum(size + 2 for _, size, _ in columns))
-    columns.insert(0, ("Title" if header else row.title, title_size, "title"))
+    title = "Title" if header else ("• " if tag and available < TAG_AT else "") + row.title
+    columns.insert(0, (title, title_size, "title"))
     tokens = []
     for i, (value, size, style) in enumerate(columns):
         if i:
@@ -157,17 +167,24 @@ def mark_row(row: int):
 
 
 def header(home, columns, rows):
-    """Render the open loop and center point from the README in terminal cells."""
+    """Render the open loop and center point from the README in terminal cells: the name and the
+    status beside the top row, the installed version (muted) beside the middle one and the
+    repository beside the bottom one. A narrow header puts the version after the name, only
+    when the status still fits; an unknown version is never shown."""
     running = home["running"]
     phase = "Paused" if home["paused"] else "%d running" % running if running else "Learning on"
     status_style = "class:warm" if home["paused"] or running else "class:good"
+    version = home.get("version", "")
+    version = "" if version == "unknown" else version  # an unreadable manifest shows nothing
     compact = columns < 48 or rows < 20
     if compact:
         mark = cell("  Ͼ", columns)
         name = cell("  Claudalyst", columns - width(mark))
-        room = columns - width(mark + name)
-        tokens = [("class:brand-point", mark), ("class:brand", name),
-                  (status_style, cell("  " + phase, room))]
+        tokens = [("class:brand-point", mark), ("class:brand", name)]
+        if version and width(mark + name + " " + version + "  " + phase) <= columns:
+            tokens.append(("class:muted", " " + version))  # only when the status still fits
+        room = columns - sum(width(text) for _, text in tokens)
+        tokens.append((status_style, cell("  " + phase, room)))
         if rows >= 12:
             tokens.extend([("", "\n"), ("class:bar", cell("     " + home["repository"], columns))])
         return tokens
@@ -175,8 +192,10 @@ def header(home, columns, rows):
     name = "  Claudalyst"
     status = "  " + phase + "  "
     space = max(0, columns - lead - width(name + status))
-    return [("", "  "), *mark_row(0), ("", "\n"),
-            ("", "  "), *mark_row(1), ("class:brand", name), ("", " " * space), (status_style, status), ("", "\n"),
+    shown = [("class:muted", "  " + cell(version, columns - lead - 4))] if version else []
+    return [("", "  "), *mark_row(0), ("class:brand", name), ("", " " * space),
+            (status_style, status), ("", "\n"),
+            ("", "  "), *mark_row(1), *shown, ("", "\n"),
             ("", "  "), *mark_row(2), ("class:bar", "  " + cell(home["repository"], columns - lead - 4))]
 
 

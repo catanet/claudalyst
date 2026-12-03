@@ -1289,7 +1289,9 @@ def review_pending(conn: sqlite3.Connection, repo_id: Optional[str] = None) -> L
     concern every repository or that one count, and only for the items whose audience holds
     that repository: a `user` item not removed there, an item of that repository or learned in
     it, and an item with a change recorded for it. For an item removed in that repository only
-    the changes recorded for it count (its removal), not later changes elsewhere.
+    the changes recorded for it count (its removal), not later changes elsewhere. An archived
+    item is left out there, as no view of that repository shows it; without `repo_id` every
+    item counts, archived ones included, for the review.
     """
     where = ("WHERE (c.repo_id IS NULL OR c.repo_id = ?) AND ("
              "(i.user_scope = 1 AND i.id NOT IN "
@@ -1299,6 +1301,7 @@ def review_pending(conn: sqlite3.Connection, repo_id: Optional[str] = None) -> L
              "OR i.id IN (SELECT item_id FROM changes WHERE repo_id = ?)) "
              "AND (c.repo_id = ? OR i.id NOT IN "
              "(SELECT item_id FROM tombstones WHERE repo_id = ?)) "
+             "AND i.status != 'archived' "
              if repo_id is not None else "")
     args = (repo_id,) * 7 if repo_id is not None else ()
     return conn.execute(

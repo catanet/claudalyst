@@ -519,7 +519,9 @@ def rate_limits(stdout: str, returncode: Optional[int] = None) -> Optional[RateL
     one that gives a status but no `isUsingOverage` is kept apart (`RateLimits.unstated`). An
     event's reset is the one it reports itself, never one an earlier event gave; it is also the
     reset of the window the event names, which a nested entry without one takes. A window's
-    utilization carries over to a later report of it only when both name the same known reset.
+    utilization carries over to a later report of it only when both name the same known reset,
+    and a later report that gives neither its share nor its reset leaves both unknown; the
+    event's own window counts as a report of it only when it gives a valid share or reset.
     The call succeeded (`RateLimits.succeeded`) only with `returncode` 0 and a last result whose
     `is_error` is exactly false. The stream is read one line at a time, and each message is let
     go once it is folded in."""
@@ -552,7 +554,9 @@ def rate_limits(stdout: str, returncode: Optional[int] = None) -> Optional[RateL
         said = _name(info.get("overageStatus"))
         named = info.get("unifiedWindows")
         pairs = list(named.items()) if isinstance(named, dict) else []
-        if own is not None and ("utilization" in info or "resetsAt" in info):
+        # The event's own window, only for a valid value: an empty one would erase another.
+        valued = reset is not None or _fraction(info.get("utilization")) is not None
+        if own is not None and valued:
             pairs.append((own, {"utilization": info.get("utilization"), "resetsAt": info.get("resetsAt")}))
         for name, window in pairs:
             name = _name(name)
@@ -568,10 +572,14 @@ def rate_limits(stdout: str, returncode: Optional[int] = None) -> Optional[RateL
             if old is not None:  # a field one report leaves out keeps another's value
                 # A utilization belongs to its window: it carries only to a report that names
                 # the same reset, never to one of the next window or one whose reset is unknown.
+                # A report with neither may be of the next window too: it takes no reset
+                # either, so a share kept for the old reset is never restored to it.
                 same = entry.resets_at is not None and entry.resets_at == old.resets_at
-                kept = old.utilization if same else None
-                entry = Window(name, kept if entry.utilization is None else entry.utilization,
-                               old.resets_at if entry.resets_at is None else entry.resets_at)
+                used = old.utilization if same and entry.utilization is None else entry.utilization
+                resets = entry.resets_at
+                if resets is None and used is not None:
+                    resets = old.resets_at
+                entry = Window(name, used, resets)
             if name in windows or len(windows) < MAX_WINDOWS:
                 windows[name] = entry
         if said_status is None and "isUsingOverage" not in info:

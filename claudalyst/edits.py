@@ -1144,7 +1144,8 @@ def accept_proposal(conn: sqlite3.Connection, paths: StorePaths, proposal_id: st
     """Import a proposal as the person's edit, confirmed, and drop it; the id of the item the
     edit went to is returned (`Accepted`). Once the import is committed the accept has
     succeeded: when writing the store's files then fails, the work stays queued for the next
-    sync and the result is `files_pending`.
+    sync and the result is `files_pending`. The person's own accept is marked seen
+    (`db.review_mark_set`) in its transaction, unless an earlier change was waiting.
 
     It is imported as a sync would import it under `cfg.shared_edits`: into the skill itself,
     or, for a skill that also lives elsewhere under `local`, as a copy for the proposal's
@@ -1162,6 +1163,7 @@ def accept_proposal(conn: sqlite3.Connection, paths: StorePaths, proposal_id: st
     target = ""
     with db.transaction(conn):
         p = _undecided(conn, proposal_id)
+        mark, newest = db.review_mark(conn, p.item_id), db.newest_change(conn, p.item_id)
         stored = items.get(conn, p.item_id)
         code = _proposal_problem(conn, p, stored, home)
         if code is None:
@@ -1171,6 +1173,10 @@ def accept_proposal(conn: sqlite3.Connection, paths: StorePaths, proposal_id: st
                 target = stored.id
             else:
                 target = _import_proposal(conn, p, stored, cfg)
+            # The person's own accept is seen, as `review.confirm`'s is: the skill unless an
+            # earlier change was still waiting, and any copy the accept made.
+            for seen in {p.item_id, target} - (set() if newest <= mark else {p.item_id}):
+                db.review_mark_set(conn, seen, db.newest_change(conn, seen))
         db.proposal_drop(conn, p.id)
     if code is not None:
         log(paths, "edit-proposal-dropped", item=p.item_id, proposal=p.id, reason=code)

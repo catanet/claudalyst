@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import AbstractSet, Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 from claudalyst.fsutil import atomic_write_text
+from claudalyst.locks import Lock
 from claudalyst.log import log
 from claudalyst.paths import StorePaths
 
@@ -24,6 +25,12 @@ _MOVING_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.[0-9a-f]{32}\.movin
 _NAME_RE = {"pending": _PENDING_NAME, "running": _RUNNING_NAME, "moving": _MOVING_NAME}
 # Room for a weekly usage limit's reset (`runner.MAX_RETRY_AFTER`), with a day to spare.
 MAX_NOT_BEFORE_AHEAD_S = 8 * 86400.0
+# The lock beside a queue file's name that `_publish` holds while it publishes that name
+# (`_publish_lock`), so only publishers of one name wait for each other. Its holder keeps it a
+# moment; the stale age only frees it after a holder died.
+PUBLISH_LOCK = ".publish."
+PUBLISH_LOCK_STALE_S = 60.0
+_PUBLISH_TRIES = 20  # tries 5 ms apart
 
 
 @dataclass
@@ -62,8 +69,8 @@ def segment_job_id(session_id: str, start_offset: int, generation: int = 0) -> s
     (`worker.common._shrink_report`), and the run 0.2.0 records for one is no receipt
     (`worker.common._legacy_shrink_run`), so the range later queued under that id runs. A
     capture queued while that id is taken in pending/ gets a generated one (`enqueue`): which
-    generation a job belongs to is read from its payload (`job_generation`), and from its id
-    only for a job that carries none."""
+    generation a job belongs to is read from its payload (`job_generation`), and from its first
+    id (`first_id`) only for a job that carries none."""
     text = "%s:%d" % (session_id, start_offset)
     if generation:
         text += ":%d" % generation
@@ -74,10 +81,20 @@ def segment_job_id(session_id: str, start_offset: int, generation: int = 0) -> s
 def job_generation(job: Job) -> Optional[int]:
     """The ledger generation a capture measured a segment job's range under (its payload's
     `generation`), which every requeue, recovery and fresh id keeps, as they keep the payload.
-    None for a job that carries none, queued by 0.2.0 or before this field, or a value that
-    is not a non-negative int: its id then tells (`segment_job_id`)."""
+    None for a job that carries none, queued by 0.2.0 or before this field: its first id then
+    tells (`first_id`, `segment_job_id`). A job file whose field is there but is not a
+    non-negative int is a bad job (`_from_dict`), never read as one that carries none."""
     value = job.payload.get("generation")
     return value if isinstance(value, int) and _is_int(value) and value >= 0 else None
+
+
+def first_id(job: Job) -> str:
+    """The id a segment job that carries no generation was queued under: its payload's
+    `first_id`, which a move that gives it a fresh id records first (`_move_to_pending`), else
+    its id. The checks that judge such a job by its id read this one, so a fresh id never
+    hides the generation its first id tells."""
+    value = job.payload.get("first_id")
+    return value if isinstance(value, str) else job.id
 
 
 def new_job_id(now: Optional[float] = None) -> str:
@@ -130,6 +147,8 @@ def _from_dict(data: Any) -> Job:
             raise ValueError("bad " + name)
     if not isinstance(job.payload, dict):
         raise ValueError("bad payload")
+    if "generation" in job.payload and job_generation(job) is None:
+        raise ValueError("bad generation")
     return job
 
 
@@ -173,11 +192,12 @@ def _set_aside(paths: StorePaths, path: Path, why: str) -> None:
 
 
 def _list(paths: StorePaths, folder: Path, kind: str, repair: bool = True,
-          missed: Optional[List[Path]] = None) -> List[Path]:
+          missed: Optional[List[Path]] = None,
+          gone: Optional[List[Path]] = None) -> List[Path]:
     """Regular files of the right shape for this folder. A *.json file with any other
     name is set aside; a link, FIFO, temporary or foreign file is never opened. A folder or
     file that cannot be read now is skipped, and added to `missed` when given; a file moved
-    away meanwhile is skipped only."""
+    away meanwhile is skipped, and added to `gone` when given."""
     found = []
     try:
         names = sorted(folder.iterdir())
@@ -195,6 +215,8 @@ def _list(paths: StorePaths, folder: Path, kind: str, repair: bool = True,
             if not stat.S_ISREG(os.lstat(str(p)).st_mode):
                 continue
         except FileNotFoundError:
+            if gone is not None:
+                gone.append(p)
             continue
         except OSError:
             if missed is not None:
@@ -208,17 +230,21 @@ def _list(paths: StorePaths, folder: Path, kind: str, repair: bool = True,
 
 
 def _scan(paths: StorePaths, folder: Path, kind: str, repair: bool = True,
-          missed: Optional[List[Path]] = None) -> Iterator[Tuple[Path, Job]]:
+          missed: Optional[List[Path]] = None,
+          gone: Optional[List[Path]] = None) -> Iterator[Tuple[Path, Job]]:
     """Yield (path, job) for each valid job file. A file with bad content is set aside;
     one that cannot be read right now is skipped and left for the next round, and added to
-    `missed` when given (`_list`)."""
-    for path in _list(paths, folder, kind, repair, missed):
+    `missed` when given, and one moved away after it was listed is added to `gone` when given
+    (`_list`)."""
+    for path in _list(paths, folder, kind, repair, missed, gone):
         try:
             yield path, _load(path, check_name=kind != "moving")
         except ValueError as exc:  # includes JSON and encoding errors
             if repair:
                 _set_aside(paths, path, type(exc).__name__)
         except FileNotFoundError:
+            if gone is not None:
+                gone.append(path)
             continue
         except OSError:
             if missed is not None:
@@ -226,21 +252,45 @@ def _scan(paths: StorePaths, folder: Path, kind: str, repair: bool = True,
             continue
 
 
-def _publish(src: Path, target: Path) -> bool:
+def _hold_publish(target: Path) -> Lock:
+    """Hold the lock for publishing `target` (`_publish_lock`); OSError when it stays busy."""
+    lock = Lock(_publish_lock(target), PUBLISH_LOCK_STALE_S)
+    for _ in range(_PUBLISH_TRIES):
+        if lock.acquire():
+            return lock
+        time.sleep(0.005)
+    raise OSError("the queue's publish lock is busy")
+
+
+def _publish(src: Path, target: Path, held: bool = False) -> bool:
     """Make src's content appear as target without replacing an existing target.
-    False when target exists. Without hard links it checks for target and then uses
-    os.replace, which leaves a race with a concurrent creator of the same name; the
-    source is consumed then. Otherwise the source stays and the caller removes it."""
+    False when target exists. Every publisher holds a lock named for target (`_publish_lock`),
+    so two publishers of one name never both succeed, even when only one can make hard links.
+    Without them it checks for target and then uses os.replace; the source is consumed then.
+    OSError, with nothing published, when that lock stays busy; with `held`, the caller holds
+    it already (`_hold_publish`). Otherwise the source stays and the caller removes it."""
+    lock = None if held else _hold_publish(target)
     try:
-        os.link(str(src), str(target))
-        return True
-    except FileExistsError:
-        return False
-    except OSError:
+        try:
+            os.link(str(src), str(target))
+            return True
+        except FileExistsError:
+            return False
+        except OSError:
+            pass
         if target.exists():
             return False
         os.replace(str(src), str(target))
         return True
+    finally:
+        if lock is not None:
+            lock.release()
+
+
+def _publish_lock(target: Path) -> Path:
+    """The lock file for publishing `target`: a dot file beside it, named for it, that no
+    queue scan reads (`_list`)."""
+    return target.parent / (PUBLISH_LOCK + target.name + ".lock")
 
 
 def _unique(prefix: str) -> str:
@@ -305,7 +355,7 @@ def claim(paths: StorePaths, account: str, now: float,
                 if _publish(target, path):
                     _remove(target)
             except OSError:
-                pass  # the running file vanished meanwhile
+                pass  # gone meanwhile, or the publish lock stayed busy: recovery takes it
     return None
 
 
@@ -321,15 +371,18 @@ def _own(c_path: Path, folder: Optional[Path] = None) -> Optional[Path]:
     return mine
 
 
-def _move_to_pending(paths: StorePaths, held: Path, job: Job) -> Optional[Path]:
+def _move_to_pending(paths: StorePaths, held: Path, job: Job,
+                     locked: bool = False) -> Optional[Path]:
     """Publish the job from its owned file into pending/ without replacing a pending
-    job of the same id. A running job gets a fresh id on collision. A reschedule
+    job of the same id. A running job gets a fresh id on collision; a segment job that
+    carries no generation records the id it had first (`first_id`). A reschedule
     keeps the published copy and returns None. The new content is written to a
     temporary file first; only then is ownership confirmed by renaming the held
     file to a name nobody else knows (OSError if the claim was lost meanwhile), the
     content put in place and the file linked into pending. The held path is never
     re-created. A stall of more than max_age_s inside the few calls after the
-    confirmation is the one gap left."""
+    confirmation is the one gap left. With `locked`, the caller holds the publish lock of the
+    job's pending name (`_hold_publish`), which it keeps as a pending job keeps its id."""
     mine = None  # type: Optional[Path]
     for _ in range(8):
         staging = held.with_name("%s.%s.tmp" % (_id_of(held), uuid.uuid4().hex))
@@ -346,12 +399,14 @@ def _move_to_pending(paths: StorePaths, held: Path, job: Job) -> Optional[Path]:
         finally:
             _remove(staging)
         target = paths.jobs_pending / (job.id + ".json")
-        if _publish(mine, target):
+        if _publish(mine, target, held=locked):
             _remove(mine)
             return target
         if held.parent == paths.jobs_pending:
             _remove(mine)
             return None
+        if job.kind == "segment" and job_generation(job) is None and "first_id" not in job.payload:
+            job.payload = dict(job.payload, first_id=job.id)  # what tells its generation
         job.id = new_job_id()
     raise OSError("could not move job to pending")
 
@@ -532,41 +587,118 @@ def queue_scan(paths: StorePaths, account: Optional[str], moving: bool = False,
 
 
 def retry_now(paths: StorePaths, job_id: str, now: float) -> bool:
+    """Make the pending job due at `now`, keeping its attempts. False when it is not pending
+    or cannot be moved now (any OSError): it is then not made due, so a caller making several
+    jobs due goes on. Its publish lock (`_hold_publish`) is held before the file is touched,
+    so one that stays busy changes nothing; a move cut short after that is left for recovery
+    (`reclaim_stale`). A file damaged since it was listed is set aside as bad, and False
+    returned."""
     if not _PENDING_NAME.fullmatch(job_id + ".json"):
         return False
     path = paths.jobs_pending / (job_id + ".json")
-    held = _own(path)
-    if held is None:
+    try:
+        lock = _hold_publish(path)
+    except OSError:
         return False
     try:
-        job = _load(held)
-        job.not_before = now
-        return _move_to_pending(paths, held, job) is not None
-    except FileNotFoundError:
-        return False
+        held = _own(path)
+        if held is None:
+            return False
+        try:
+            job = _load(held)
+            job.not_before = now
+            return _move_to_pending(paths, held, job, locked=True) is not None
+        except ValueError as exc:
+            _set_aside(paths, held, type(exc).__name__)
+            return False
+        except OSError:
+            return False
+    finally:
+        lock.release()
+
+
+def _find(paths: StorePaths, match: Callable[[Job], bool], may_hold: Callable[[Path], bool],
+          missed: Optional[List[Path]]) -> Optional[Job]:
+    """The first queued job `match` accepts, pending, being moved or running, else None. The
+    folders are scanned running, moving, pending, moving, pending and running again: every
+    move a job makes (requeued from running, taken aside and put back in pending by
+    `retry_now`, claimed from pending) goes from a folder the scan reads to one it reads later,
+    so a job that makes one move during the scan is still seen, and so is one a whole
+    `retry_now` takes out of pending and back while the pending pass reads it. A folder or file
+    that cannot be read now and that `may_hold` such a job is added to `missed`, and so is a
+    listed file that `may_hold` it and is moved away before it is read: a job that makes more
+    moves than the passes follow may then be held elsewhere, so the lookup is not a clean miss
+    (`hook._published_through` defers a skip from there)."""
+    unread = []  # type: List[Path]
+    again = ((paths.jobs_pending, "moving"), (paths.jobs_pending, "pending"),
+             (paths.jobs_running, "running"))
+    for folder, how in _scan_order(paths) + again:
+        for _p, job in _scan(paths, folder, how, missed=unread, gone=unread):
+            if match(job):
+                return job
+    if missed is not None:
+        missed.extend(path for path in unread if may_hold(path))
+    return None
 
 
 def find_queued(paths: StorePaths, job_id: str,
                 missed: Optional[List[Path]] = None) -> Optional[Job]:
-    """The job with this id when it is pending, being moved or running, else None. The
-    folders are scanned running, moving, pending, moving and running again: every move a job
-    makes (requeued from running, rewritten in pending by `retry_now`, claimed from pending)
-    goes from a folder the scan reads to one it reads later, so a job that makes one move
-    during the scan is still seen.
-    A folder or file that cannot be read now, which may hold that job, is added to `missed`:
+    """The job with this id when it is pending, being moved or running, else None, scanned so
+    that a job moved during the scan is still seen (`_find`).
+    A folder or file that cannot be read now, or a listed file moved away before it is read,
+    which may hold that job, is added to `missed`:
     a `.moving` file (its content's id is not bound to its name) or a pending or running file
     named for this id. A pending or running file named for another id never holds it, as
     `_load` refuses a name that differs from the id inside, so it is not added."""
-    unread = []  # type: List[Path]
-    again = ((paths.jobs_pending, "moving"), (paths.jobs_running, "running"))
-    for folder, how in _scan_order(paths) + again:
-        for _p, job in _scan(paths, folder, how, missed=unread):
-            if job.id == job_id:
-                return job
-    if missed is not None:
-        missed.extend(path for path in unread if _id_of(path) == job_id
-                      or not (_PENDING_NAME.match(path.name) or _RUNNING_NAME.match(path.name)))
-    return None
+    return _find(paths, lambda job: job.id == job_id,
+                 lambda path: _id_of(path) == job_id
+                 or not (_PENDING_NAME.match(path.name) or _RUNNING_NAME.match(path.name)),
+                 missed)
+
+
+def find_segment(paths: StorePaths, session_id: str, start: int, generation: int,
+                 missed: Optional[List[Path]] = None) -> Optional[Job]:
+    """The queued segment job of a session's range from `start` that a capture measured under
+    this ledger generation, pending, being moved or running, else None (`_find`): one that
+    carries this generation (`job_generation`), under its own id (`segment_job_id`) or a
+    generated one, as a capture gives it when its own id is taken, never one carrying another;
+    for a job that carries none (queued by 0.2.0), the one whose first id (`first_id`) is its
+    own id, as the worker judges it (`pipeline.stale_generation`). A shrink report from
+    `start` (a range that ends before it starts) is not it. A folder or file that cannot be
+    read now, or a listed file moved away before it is read, that could hold it is added to
+    `missed`: one named for its own id, or for no
+    segment id (a generated id, whose job may be any); a file named for another segment id
+    holds only that range's job, or one moved from it under a fresh id."""
+    own = segment_job_id(session_id, start, generation)
+
+    def match(job: Job) -> bool:
+        if not (job.kind == "segment" and job.session_id == session_id
+                and job.start_offset == start and job.end_offset is not None
+                and job.end_offset > start):
+            return False
+        carried = job_generation(job)
+        return first_id(job) == own if carried is None else carried == generation
+
+    return _find(paths, match,
+                 lambda path: _id_of(path) == own or not _id_of(path).startswith("seg-"),
+                 missed)
+
+
+def id_taken(paths: StorePaths, job_id: str) -> bool:
+    """True when a queue file is named for this id: pending, claimed by a worker (running), held
+    by a move (`.moving`) or being written, or when a queue folder cannot be read now, so that
+    no such file can be ruled out. pending/ is read before running/, so a job claimed during
+    the check is still seen; one requeued during it reaches pending/, where `enqueue` finds it."""
+    for folder in (paths.jobs_pending, paths.jobs_running):
+        try:
+            names = os.listdir(str(folder))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return True
+        if any(name.split(".", 1)[0] == job_id for name in names):
+            return True
+    return False
 
 
 def has_pending_file(paths: StorePaths) -> bool:

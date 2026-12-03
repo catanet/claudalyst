@@ -958,12 +958,13 @@ class TestCapture(HookCase):
         with open(str(path), "a", encoding="utf-8") as handle:  # typed while excluded
             handle.write('{"type": "user", "n": 9}\n')
 
-        def unreadable(paths: Any, job_id: str, missed: Optional[List[Path]] = None) -> None:
+        def unreadable(paths: Any, session_id: str, start: int, generation: int,
+                       missed: Optional[List[Path]] = None) -> None:
             if missed is not None:
-                missed.append(paths.jobs_pending / (job_id + ".json"))
+                missed.append(paths.jobs_pending / "0000000000000-000000000000.json")
 
         excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
-        with mock.patch.object(jobs, "find_queued", unreadable):
+        with mock.patch.object(jobs, "find_segment", unreadable):
             self.capture(payload, ctx=excluded)
         with closing(self.te.conn()) as conn:
             self.assertEqual(db.ledger_reach(conn, "s1"), 0)
@@ -1020,6 +1021,37 @@ class TestCapture(HookCase):
         with closing(self.te.conn()) as conn:  # learned, never closed as already finished
             self.assertEqual(db.ledger_get(conn, "s1").offset, complete_size(path))
 
+    def test_a_range_over_a_moot_shrink_row_of_0_2_0_takes_an_id_no_run_is_on_record_for(
+            self) -> None:
+        """A 0.2.0 worker sharing the store takes any finished run under a job's id as final."""
+        payload, shrink, path = self.moot_shrink()
+        worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
+        moot = json.dumps({"kind": "segment", "applied": 0, "nothing": 0,
+                           "skipped": {"no-new-data": 1}})  # as 0.2.0 writes for the report
+        with closing(self.te.conn()) as conn:
+            db.run_closed(conn, shrink["id"], shrink["account"], None, 1.0, "done", None, 2.0,
+                          moot)
+        self.capture(payload, "session-end")
+        (grown,) = self.pending()
+        self.assertEqual((grown["start_offset"], grown["payload"]["generation"]),
+                         (shrink["start_offset"], 0))
+        with closing(self.te.conn()) as conn:  # what a 0.2.0 worker reads before it runs a job
+            self.assertIsNone(conn.execute("SELECT 1 FROM runs WHERE job_id = ?",
+                                           (grown["id"],)).fetchone())
+        worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
+        with closing(self.te.conn()) as conn:
+            self.assertEqual(db.ledger_get(conn, "s1").offset, complete_size(path))
+
+    def test_a_range_over_a_claimed_shrink_report_takes_another_id(self) -> None:
+        """A 0.2.0 worker that claimed the report records its run under the report's id later,
+        and then takes any job under that id as finished."""
+        payload, shrink, _ = self.moot_shrink()
+        claimed = jobs.claim(self.te.paths, shrink["account"], self.now, {shrink["id"]})
+        self.assertEqual(claimed.job.id if claimed else None, shrink["id"])
+        self.capture(payload, "session-end")
+        (grown,) = [j for j in self.pending() if j["start_offset"] == shrink["start_offset"]]
+        self.assertNotEqual(grown["id"], shrink["id"])
+
     def test_a_range_under_a_moot_shrink_reports_id_is_recovered_once_its_worker_stopped(
             self) -> None:
         payload, shrink, path = self.moot_shrink()
@@ -1068,6 +1100,23 @@ class TestCapture(HookCase):
         worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
         with closing(self.te.conn()) as conn:
             self.assertEqual(db.ledger_get(conn, "s1").offset, complete_size(path))
+
+    def test_a_range_queued_under_a_generated_id_and_not_recorded_is_never_skipped(
+            self) -> None:
+        payload, shrink, path = self.moot_shrink()
+        self.capture(payload, "session-end")
+        (forward,) = [j for j in self.pending()
+                      if j["start_offset"] == shrink["start_offset"] and j["id"] != shrink["id"]]
+        with closing(self.te.conn()) as conn:  # the commit after the publish never happened
+            conn.execute("UPDATE ledger SET enqueued_offset = 0 WHERE session_id = 's1'")
+        with open(str(path), "a", encoding="utf-8") as handle:  # typed while excluded
+            handle.write('{"type": "user", "n": 9}\n')
+        excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
+        self.capture(payload, ctx=excluded)
+        with closing(self.te.conn()) as conn:  # the skip starts past the forward range
+            self.assertEqual(db.ledger_reach(conn, "s1"), forward["start_offset"])
+            self.assertEqual(db.ledger_get(conn, "s1").enqueued_offset, complete_size(path))
+        self.assertEqual(len(self.pending()), 3)  # the forward range is not queued again
 
     def test_the_first_range_after_a_shrink_has_its_own_job_id_and_still_dedupes(self) -> None:
         repo, _ = self.repo("a")

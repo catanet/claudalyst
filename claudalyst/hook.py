@@ -488,16 +488,17 @@ def _published_through(paths: StorePaths, session_id: str, start: int, end: int,
     or shrunk): the caller then finds it below its enqueued offset, as it would had the capture
     recorded the range, and keeps what a skip covers for the shrink. A capture that
     published its range and stopped before its ledger write left the job queued under its own
-    id (`jobs.segment_job_id`), so following those ids from `start` finds each in turn. A job
-    the worker closed before the caller's write transaction began needs no search: its range
-    already counts as enqueued (`db.ledger_commit`, `db.ledger_skip_range`), and one cannot
-    close during the search, since closing it records its range in the ledger first, under a
-    write lock the caller holds. The flag is true when no job was found at the offset
-    returned while a queue file that could hold one could not be read (`jobs.find_queued`)."""
+    id (`jobs.segment_job_id`), or under a generated one carrying its generation when its own
+    was taken (`enqueue_segment`), so looking up the range from `start` by session, offset and
+    generation (`jobs.find_segment`) finds each in turn. A job the worker closed before the
+    caller's write transaction began needs no search: its range already counts as enqueued
+    (`db.ledger_commit`, `db.ledger_skip_range`), and one cannot close during the search, since
+    closing it records its range in the ledger first, under a write lock the caller holds. The
+    flag is true when no job was found at the offset returned while a queue file that could
+    hold one could not be read, or was moved away once listed."""
     while end > start:
         missed = []  # type: List[Path]
-        queued = jobs.find_queued(paths, jobs.segment_job_id(session_id, start, generation),
-                                  missed)
+        queued = jobs.find_segment(paths, session_id, start, generation, missed)
         if queued is None or queued.end_offset is None or queued.end_offset <= start:
             return start, queued is None and bool(missed)
         start = queued.end_offset
@@ -553,22 +554,26 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
     later does not learn from the skipped period. A job carries the ledger generation its
     range was measured under (payload `generation`), so the worker tells it stale after a
     ledger reset whatever its id (`pipeline.stale_generation`): its own id
-    (`jobs.segment_job_id`), or a generated one when that id is taken in pending/, as by a
-    shrink report from the same offset (`jobs.enqueue`). A job a capture published and stopped
-    before recording (`_published_through`) is recorded before anything is skipped or queued,
-    so no skip ever covers it and only what follows is queued. When a queue file that cannot be
-    read may hold such a job, a capture that would skip from there skips nothing and keeps its mark
-    (`queue-unreadable`), as for a transcript it cannot measure (`_unreadable`), so the stretch
-    stays outstanding until a capture can check. The caller's pause check is only a fast
-    path: the pause is read again under the transaction (`_pause_now`), and a capture that
-    finds the repository paused notes the session as taking part in the pause
-    (`note_paused`). A capture in an excluded repository, paused or not (`_excluded`), that
-    finds the last record unfinished marks the session as a resume does (`mark_unmeasured`),
-    so that record, begun while excluded, is skipped through its line end too. A session
-    marked `resume-unmeasured:` (its paused or excluded period is still open) has the range up
-    to where that period ends marked taken (`_paused_end`: through the line holding the last
-    byte the mark saw, or without a size the last byte now), and what follows is queued as
-    usual (`paused-period` when nothing does); the mark stays while that line is unfinished,
+    (`jobs.segment_job_id`), or a generated one when a queue file is named for that id, as a
+    shrink report from the same offset is, pending, claimed or being moved, or the queue
+    cannot be read to rule one out (`jobs.id_taken`, `jobs.enqueue`), or when that id has a run
+    on record, which only 0.2.0 writes under it (for such a report): a 0.2.0 worker sharing
+    the store would take that report's run as the range's own. A job a capture published and
+    stopped before recording (`_published_through`, which finds one under either id) is
+    recorded before anything is skipped or queued, so no skip ever covers it and only what
+    follows is queued. When a queue file that cannot be read, or one moved away once listed,
+    may hold such a job (`jobs.find_segment`), a capture that would skip from there skips
+    nothing and keeps its mark (`queue-unreadable`), as for a transcript it cannot measure
+    (`_unreadable`), so the stretch stays outstanding until a capture can check. The caller's
+    pause check is only a fast path: the pause is read again under the transaction
+    (`_pause_now`), and a capture that finds the repository paused notes the session as taking
+    part in the pause (`note_paused`). A capture in an excluded repository, paused or not
+    (`_excluded`), that finds the last record unfinished marks the session as a resume does
+    (`mark_unmeasured`), so that record, begun while excluded, is skipped through its line end
+    too. A session marked `resume-unmeasured:` (its paused or excluded period is still open) has
+    the range up to where that period ends marked taken (`_paused_end`: through the line holding
+    the last byte the mark saw, or without a size the last byte now), and what follows is queued
+    as usual (`paused-period` when nothing does); the mark stays while that line is unfinished,
     and while its end lies beyond what one scan may read, nothing is queued and the mark moves
     on through the line, a scan's length per measurement. A skipped or still paused stretch of
     a transcript measured below the offset (replaced by a shorter file, or shrunk and grown
@@ -682,7 +687,14 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
                     session=session_id)
                 return None, "shrink-pending"
             job_payload["key"] = key
-        job = Job(id=jobs.segment_job_id(session_id, start, generation), kind="segment", account=account.key, cwd=cwd,
+        job_id = jobs.segment_job_id(session_id, start, generation)
+        if (conn.execute("SELECT 1 FROM runs WHERE job_id = ?", (job_id,)).fetchone()
+                or jobs.id_taken(ctx.paths, job_id)):
+            # Not this range's run, or a file not of this range: a shrink report from this
+            # offset, queued or claimed, or the run 0.2.0 records for one, which a 0.2.0
+            # worker sharing the store takes as final for the id.
+            job_id = jobs.new_job_id()
+        job = Job(id=job_id, kind="segment", account=account.key, cwd=cwd,
                   repo_id=repo.id, env_tag=environment_tag(current_platform()),
                   created=ctx.clock(), session_id=session_id,
                   transcript_path=transcript, start_offset=start, end_offset=end,

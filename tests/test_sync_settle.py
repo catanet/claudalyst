@@ -91,7 +91,8 @@ class SettleTest(SyncCase):
     def test_s1_a_failed_skill_file_write_unlists_the_stale_files_it_removed(self):
         self.update_with_stale_files()
         with self.failing("write", when=lambda n: n == "SKILL.md"):
-            self.run_sync()
+            report = self.run_sync()
+        self.assertEqual(report.kinds(PREFIX + "x"), [sync.IO_ERROR])  # the fault fired
         self.settle()
         self.assertEqual(sorted(self.done_files()), ["SKILL.md", "a.md"])
         self.assert_rows_describe_disk()
@@ -156,6 +157,9 @@ class SettleTest(SyncCase):
             with self.assertRaises(RuntimeError):
                 self.run_sync()
         self.settle()
+        if scenario == "update":  # a folder that existed keeps a done row to inspect
+            self.assertIn(PREFIX + "x", materialized.done_rows(self.conn, self.repo.id,
+                                                               self.repo.root))
         self.assert_rows_describe_disk()
 
 
@@ -735,30 +739,26 @@ class RemoveAllTest(SyncCase):
                             (holder.st_dev, holder.st_ino))]))
         self.assertEqual(self.all_rows(), [])
 
-    def test_a_folder_that_stays_is_recorded_whichever_lookup_of_its_skills_folder_fails(self):
-        # `skills_dir_for` answers None on an error; whichever call of a run meets one, the
-        # row of a folder that stays is never dropped without its record.
+    def test_a_folder_that_stays_is_recorded_when_the_lookup_of_its_skills_folder_fails(self):
+        # `skills_dir_for` answers None on an error. A sync looks the folder up once, so that
+        # one answer fails; the row of a folder that stays is never dropped without its record.
         db.meta_set(self.conn, sync.PURGE_STARTED, "1")  # a purge that has not finished
-        real = sync.skills_dir_for
-        for failing in (1, 2):
-            with self.subTest(failing=failing):
-                name = "x%d" % failing
-                item = self.skill(name)
-                self.run_sync()
-                (self.folder(name) / "mine.md").write_text("mine", encoding="utf-8")
-                self.archive(item)
-                calls = []  # type: List[int]
+        item = self.skill("x")
+        self.run_sync()
+        (self.folder("x") / "mine.md").write_text("mine", encoding="utf-8")
+        self.archive(item)
+        answers = []  # type: List[Optional[Path]]
 
-                def lookup(*args: Any, failing: int = failing) -> Optional[Path]:
-                    calls.append(1)
-                    return None if len(calls) == failing else real(*args)
+        def lookup(*args: Any) -> Optional[Path]:
+            answers.append(None)
+            return None
 
-                with mock.patch.object(sync, "skills_dir_for", lookup):
-                    self.run_sync()
-                self.assertTrue(self.folder(name).is_dir())
-                self.assertTrue([r for r in self.all_rows() if r[2] == PREFIX + name]
-                                or self.folder(name) in [k.folder for k in
-                                                         sync.purge_kept(self.conn)])
+        with mock.patch.object(sync, "skills_dir_for", lookup):
+            self.run_sync()
+        self.assertEqual(answers, [None])  # the lookup ran, and answered None
+        self.assertTrue(self.folder("x").is_dir())
+        self.assertTrue([r for r in self.all_rows() if r[2] == PREFIX + "x"]
+                        or self.folder("x") in [k.folder for k in sync.purge_kept(self.conn)])
 
     def test_a_removal_a_purge_left_is_recorded_when_a_sync_keeps_its_folder(self):
         skills = sync.skills_dir_for(self.repo, self.home, self.user_skills)

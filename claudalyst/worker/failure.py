@@ -38,19 +38,20 @@ def _delay(exc: Exception, retries: int, probe: bool = False) -> float:
 
 
 def _current_generation(conn: sqlite3.Connection, job: jobs.Job) -> bool:
-    """True when the job was queued since the session's last ledger reset: every job of a
-    session whose ledger was never reset is, and after a reset the generation it carries
-    (`jobs.job_generation`) is the ledger's, whatever its id, or for a job that carries none
-    (queued by 0.2.0), its id is the one a capture gives its range now
-    (`jobs.segment_job_id`). A job queued before a reset is not."""
+    """True when the job is of the session's current ledger generation: the generation it
+    carries (`jobs.job_generation`) is the ledger's, whatever its id; for a job that carries
+    none (queued by 0.2.0), the session's ledger was never reset, or its first id
+    (`jobs.first_id`) is the one a capture gives its range now (`jobs.segment_job_id`). A job
+    queued before a reset, or carrying a generation the ledger has not reached, is not, as
+    `pipeline.stale_generation` judges it."""
     session_id = job.session_id or ""
     generation = db.ledger_generation(conn, session_id)
     carried = jobs.job_generation(job)
-    if generation == 0:
-        return True
     if carried is not None:
         return carried == generation
-    return job.id == jobs.segment_job_id(session_id, job.start_offset, generation)
+    if generation == 0:
+        return True
+    return jobs.first_id(job) == jobs.segment_job_id(session_id, job.start_offset, generation)
 
 
 def _commit_dropped(conn: sqlite3.Connection, job: jobs.Job) -> None:
@@ -105,13 +106,13 @@ def _free_on_recovery(paths: StorePaths, conn: sqlite3.Connection, account: str,
     another account's whose lock a live process holds, or may hold (its OS lock, `Lock`): that
     account's worker decides, and one that keeps the account for what the store refused
     (`_keep_hold`) may not have written the job's mark yet. Recovery puts such a job back as
-    its requeue would have."""
-    if _refused_last(conn, job):
-        return True
-    if job.account == account:
-        return False
-    holder = Lock(_account_lock_path(paths, job.account), LOCK_STALE_S, os_held=True)
-    return holder._os_live() is not False
+    its requeue would have. The lock is looked at before the run: a keeper writes the mark
+    before it lets the account go, so a lock found free means any mark it held is on record."""
+    if job.account != account:
+        holder = Lock(_account_lock_path(paths, job.account), LOCK_STALE_S, os_held=True)
+        if holder._os_live() is not False:
+            return True
+    return _refused_last(conn, job)
 
 
 def _waits_for_checkout(job: jobs.Job, exc: Exception, now: float) -> bool:
@@ -218,7 +219,8 @@ def handle_failure(paths: StorePaths, c: jobs.Claimed, exc: Exception, now: floa
                    else "requeued-checkout" if checkout else "retry")
         log(paths, "job-requeued", job=job.id, outcome=outcome, reason=type(exc).__name__)
         if unmarked is not None and not held and guard is not None:
-            guard.deferred.add(job.id)  # due behind the wait once the store records it
+            # Due behind the wait once the store records it: the id the requeue published.
+            guard.deferred[c.job.id] = c.job.not_before
         return outcome
     c.job = job
     if unmarked is not None and guard is not None:
