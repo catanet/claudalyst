@@ -218,6 +218,30 @@ class AtomicWriteTests(unittest.TestCase):
             self.assertEqual([x.name for x in Path(d).iterdir()], ["a.txt"])
 
 
+class RenameNoReplaceTests(unittest.TestCase):
+    def test_renames_onto_a_free_name_and_refuses_a_taken_one(self):
+        with TempDir() as d:
+            src, dst, taken = (Path(d) / name for name in ("src", "dst", "taken"))
+            src.write_text("mine", encoding="utf-8")
+            taken.write_text("theirs", encoding="utf-8")
+            refused = fsutil.rename_noreplace(src, taken)
+            if refused is None:
+                self.skipTest("this filesystem offers no no-replace rename")
+            self.assertFalse(refused)
+            self.assertEqual(taken.read_text(encoding="utf-8"), "theirs")
+            self.assertTrue(fsutil.rename_noreplace(src, dst))
+            self.assertEqual((dst.read_text(encoding="utf-8"), src.exists()), ("mine", False))
+
+    def test_a_system_without_one_leaves_both_files_for_the_caller(self):
+        with TempDir() as d:
+            src, dst = Path(d) / "src", Path(d) / "dst"
+            src.write_text("mine", encoding="utf-8")
+            with mock.patch.object(fsutil, "_noreplace_call", return_value=None), \
+                    mock.patch.object(fsutil.os, "name", "posix"):
+                self.assertIsNone(fsutil.rename_noreplace(src, dst))
+            self.assertEqual((src.exists(), dst.exists()), (True, False))
+
+
 class WindowsHomeTests(unittest.TestCase):
     def test_a_drive_relative_rooted_home_is_not_qualified(self):
         with mock.patch.object(paths.os, "name", "nt"):

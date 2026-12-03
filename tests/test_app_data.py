@@ -6,7 +6,7 @@ import unittest
 from contextlib import closing
 from unittest.mock import patch
 
-from claudalyst import cli, db, explain, items, jobs, polish, review, worker
+from claudalyst import cli, db, explain, hook, items, jobs, polish, review, worker
 from claudalyst.app import data, screens
 from claudalyst.app.ui import ScriptedUi
 from claudalyst.identity import Repo
@@ -41,6 +41,14 @@ class AppDataTest(unittest.TestCase):
         self.assertEqual(data.item_detail(self.ctx, shared.id)["removal_scope"], self.repo.id)
         items.tombstone(self.conn, shared, None)
         self.assertIsNone(data.item_detail(self.ctx, shared.id)["removal_scope"])
+
+    def test_plain_folder_counts_only_the_learnings_browse_shows(self):
+        items.put(self.conn, make(user_scope=True))
+        items.put(self.conn, make(repos=[self.repo.id], origin_repo=self.repo.id))
+        shown = data.item_rows(self.ctx, "all", "updated")
+        self.assertEqual(data.home(self.ctx, queue_view=data.queue(self.ctx, 0.0))["new"], len(shown))
+        self.assertEqual(hook._notice(self.conn, self.repo.id, True, personal_only=True),
+                         "%d new or changed since the last review (run claudalyst)" % len(shown))
 
     def test_empty_rule_title_displays_first_clause_without_saving_it(self):
         rule = make(user_scope=True, text="Run tests. Check coverage.")

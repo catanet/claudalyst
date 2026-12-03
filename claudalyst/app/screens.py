@@ -227,9 +227,10 @@ def filter_caption(filters, shown, total):
 
 
 def browse(ui, ctx):
-    """Browse learnings. The tagged rows of each page shown are marked seen when Browse is left,
-    however it is left, through the change each was shown at; on a screen that measures its
-    pages, a page counts only once measured, so rows never drawn keep their tag."""
+    """Browse learnings. The tagged rows shown are marked seen when Browse is left, however it
+    is left, through the change each was shown at: every row of each page, or on a screen that
+    measures its pages, the rows it reports drawn, those the cursor scrolled into view included,
+    so rows never drawn keep their tag."""
     shown = {}  # type: Dict[str, int]
     try:
         _browse(ui, ctx, shown)
@@ -273,9 +274,8 @@ def _browse(ui, ctx, shown):
             actions.append(("previous", "Previous page"))
         if proposing:
             actions.append(("proposals", "Proposed edits"))
-        if room is not None or not ui.measures:  # a page counts once measured, as far as drawn:
-            drawn = pg.rows if room is None else pg.rows[:room]  # its top lines when tiny
-            shown.update({r.id: r.through for r in drawn if r.seen})
+        if not ui.measures:  # every row is printed; a measuring screen reports its rows (`drawn`)
+            shown.update({r.id: r.through for r in pg.rows if r.seen})
         caption = "%s  ·  Sort: %s" % (filter_caption(filters, len(all_rows), total), data.SORTS[sort])
         if pg.pages > 1:
             caption += "  ·  Page %d of %d" % (pg.page, pg.pages)
@@ -285,6 +285,11 @@ def _browse(ui, ctx, shown):
         nonlocal page
         page = 1
         return view(anchor)
+
+    def drawn(ids):
+        """The rows a measuring screen drew, by id: their tags count as seen."""
+        by_id = {r.id: r for r in all_rows}
+        shown.update({i: by_id[i].through for i in ids if i in by_id and by_id[i].seen})
 
     def facets():
         """The filter panel's groups: each choice with how many learnings it would show."""
@@ -318,7 +323,7 @@ def _browse(ui, ctx, shown):
     while True:
         rows, actions, caption, markable = view()
         pick = ui.learning_menu(rows, actions, initial=initial, caption=caption, markable=markable, marked=marked,
-                                navigate=navigate, find=find, search=search, facets=facets)
+                                navigate=navigate, find=find, search=search, facets=facets, drawn=drawn)
         if pick == "back":
             return
         with suppress(Back):

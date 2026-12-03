@@ -1281,7 +1281,8 @@ def review_mark_set(conn: sqlite3.Connection, item_id: str, through_change: int)
             (item_id, through_change))
 
 
-def review_pending(conn: sqlite3.Connection, repo_id: Optional[str] = None) -> List[sqlite3.Row]:
+def review_pending(conn: sqlite3.Connection, repo_id: Optional[str] = None,
+                   personal_only: bool = False) -> List[sqlite3.Row]:
     """Items with a change record above their review mark, newest change first.
 
     Each row holds `item_id` and `newest`, the id of the item's newest change row (the order
@@ -1291,7 +1292,8 @@ def review_pending(conn: sqlite3.Connection, repo_id: Optional[str] = None) -> L
     it, and an item with a change recorded for it. For an item removed in that repository only
     the changes recorded for it count (its removal), not later changes elsewhere. An archived
     item is left out there, as no view of that repository shows it; without `repo_id` every
-    item counts, archived ones included, for the review.
+    item counts, archived ones included, for the review. With `personal_only`, for a folder
+    outside Git, only `user` items count, as Browse shows only those there.
     """
     where = ("WHERE (c.repo_id IS NULL OR c.repo_id = ?) AND ("
              "(i.user_scope = 1 AND i.id NOT IN "
@@ -1302,6 +1304,7 @@ def review_pending(conn: sqlite3.Connection, repo_id: Optional[str] = None) -> L
              "AND (c.repo_id = ? OR i.id NOT IN "
              "(SELECT item_id FROM tombstones WHERE repo_id = ?)) "
              "AND i.status != 'archived' "
+             + ("AND i.user_scope = 1 " if personal_only else "")
              if repo_id is not None else "")
     args = (repo_id,) * 7 if repo_id is not None else ()
     return conn.execute(

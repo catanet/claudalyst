@@ -1,5 +1,7 @@
 import io
+import threading
 import unittest
+from typing import List
 
 from claudalyst.app.ui import Ui, NotInteractive
 from tests.helpers import patch_shared
@@ -182,6 +184,41 @@ class ActionsTest(unittest.TestCase):
         self.assertEqual((action, focus), ("fit", rows[0].id))
         self.assertGreater(lines, data.ITEMS_PER_PAGE)
         self.assertLess(lines, 40)
+
+    def test_a_row_the_cursor_scrolls_into_view_is_reported_drawn(self):
+        from claudalyst.app import data
+        from claudalyst.app.ui import InteractiveUi
+        for n in range(3):
+            self.rule("Rule %d" % n)
+        rows = data.items_page(self.ctx, "all", 1).rows
+        ui = InteractiveUi(stdout=io.StringIO())
+        ui.ctx = self.ctx
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.data_structures import Size
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+
+        class Short(DummyOutput):  # a list area shorter than the page
+            def get_size(self):
+                return Size(rows=8, columns=80)
+
+        drawn = []  # type: List[List[str]]
+        with create_pipe_input() as keyboard, create_app_session(input=keyboard, output=Short()):
+            keyboard.send_text("jj")
+
+            def leave(keys):  # once the moves were drawn: Enter, after a frame shows the last row
+                if rows[-1].id in keys:
+                    keyboard.send_text("\r")
+                drawn.append(keys)
+            fallback = threading.Timer(5.0, keyboard.send_text, ["\r"])  # fail, never hang
+            fallback.start()
+            try:
+                ui.learning_menu(rows, [], navigate=lambda action, **kw: (rows, [], "", True),
+                                 drawn=leave)
+            finally:
+                fallback.cancel()
+        self.assertNotIn(rows[-1].id, drawn[0])
+        self.assertIn(rows[-1].id, drawn[-1])
 
     def test_interactive_filter_sort_and_selection_keep_the_renderer(self):
         from claudalyst.app import data
@@ -1407,9 +1444,10 @@ class ActionsTest(unittest.TestCase):
         class Measuring(ScriptedUi):
             measures = True
 
-            def learning_menu(self, rows, actions, *, navigate=None, **kwargs):
-                assert navigate is not None
-                navigate("fit", lines=20, focus=None)  # as the interactive app does before a frame
+            def learning_menu(self, rows, actions, *, navigate=None, drawn=None, **kwargs):
+                assert navigate is not None and drawn is not None
+                rows, *_ = navigate("fit", lines=20, focus=None)  # as before a frame
+                drawn([r.id for r in rows])  # and after it
                 return "back"
 
         self.rule("Drawn")
@@ -1423,14 +1461,33 @@ class ActionsTest(unittest.TestCase):
         class Tiny(ScriptedUi):
             measures = True
 
-            def learning_menu(self, rows, actions, *, navigate=None, **kwargs):
-                assert navigate is not None
-                navigate("fit", lines=2, focus=None)  # room for two rows of the three
+            def learning_menu(self, rows, actions, *, navigate=None, drawn=None, **kwargs):
+                assert navigate is not None and drawn is not None
+                rows, *_ = navigate("fit", lines=2, focus=None)  # room for two rows of the three
+                drawn([r.id for r in rows[:2]])
                 return "back"
 
         [self.rule("Rule %d" % n) for n in range(3)]
         screens.browse(Tiny([]), self.ctx)
         self.assertEqual(len(self.pending()), 1)
+
+    def test_a_row_the_cursor_scrolls_into_view_loses_its_tag(self):
+        from claudalyst.app import screens
+        from claudalyst.app.ui import ScriptedUi
+
+        class Scrolled(ScriptedUi):
+            measures = True
+
+            def learning_menu(self, rows, actions, *, navigate=None, drawn=None, **kwargs):
+                assert navigate is not None and drawn is not None
+                rows, *_ = navigate("fit", lines=2, focus=None)
+                drawn([r.id for r in rows[:2]])
+                drawn([r.id for r in rows[1:3]])  # the cursor moved down past the list area
+                return "back"
+
+        [self.rule("Rule %d" % n) for n in range(3)]
+        screens.browse(Scrolled([]), self.ctx)
+        self.assertEqual(self.pending(), [])
 
     def test_a_change_landing_after_a_browse_action_keeps_its_tag(self):
         from unittest.mock import patch

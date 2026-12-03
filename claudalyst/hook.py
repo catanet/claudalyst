@@ -137,13 +137,15 @@ def _log_enqueued(ctx: HookContext, job: Job, **fields: object) -> None:
         repo=job.repo_id, **fields)
 
 
-def _notice(conn: sqlite3.Connection, repo_id: str, initialized: bool) -> Optional[str]:
+def _notice(conn: sqlite3.Connection, repo_id: str, initialized: bool,
+            personal_only: bool = False) -> Optional[str]:
     """One line for the session start, or None: the settings not yet chosen, and the count of
-    items with changes the person has not reviewed."""
+    items with changes the person has not reviewed; with `personal_only`, outside Git, only
+    personal items, as Browse there shows only those."""
     parts = []  # type: List[str]
     if not initialized:
         parts.append("settings not chosen yet")
-    changed = db.review_pending(conn, repo_id)
+    changed = db.review_pending(conn, repo_id, personal_only=personal_only)
     if changed:
         parts.append("%d new or changed since the last review" % len(changed))
     if not parts:
@@ -319,7 +321,7 @@ def _session_start(payload: dict, ctx: HookContext) -> str:
         names = deliver.skill_names(conn, repo, report, delivered, indexed, env_tag)
         result = session_context(
             [i for i in in_repo if i.user_scope], [i for i in in_repo if not i.user_scope],
-            ctx.cfg, _notice(conn, repo.id, settings.initialized(ctx.paths.config)), skill_index, env_tag=env_tag, repo_id=repo.id,
+            ctx.cfg, _notice(conn, repo.id, settings.initialized(ctx.paths.config), not repo.git_top), skill_index, env_tag=env_tag, repo_id=repo.id,
             skills_dir=tilde(str(ctx.paths.skills), ctx.home), skill_names=names)
         row = db.repo_get(conn, repo.id)
         not_learned = skip_reason(ctx.env, transcript, repo, bool(row and row.paused),

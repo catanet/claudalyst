@@ -1,29 +1,37 @@
-# Attaches the installer to each published release, with its SHA-256, so that
-# releases/latest/download/install.sh always serves the latest release's copy. The release's
-# tag must name the version in .claude-plugin/plugin.json (tag v0.3.0 for version 0.3.0),
-# because that version is what Claude Code installs and updates by.
+# Publishes a draft release: it attaches the installer, with its SHA-256, and then publishes the
+# draft, which the repository's immutable releases lock from then on, so
+# releases/latest/download/install.sh always serves the latest release's copy. Run it from the
+# Actions tab on the default branch with the draft's tag. The draft must target the commit the run
+# checks out, and its tag must name the version in .claude-plugin/plugin.json (tag v0.3.0 for
+# version 0.3.0), because that version is what Claude Code installs and updates by.
 name: release
 
 on:
-  release:
-    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The draft release's tag, such as v0.3.2
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.event.release.tag_name }}
+  group: release-${{ inputs.tag }}
   cancel-in-progress: false
 
 jobs:
-  installer:
-    name: attach install.sh
+  publish:
+    name: attach install.sh and publish
+    if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: write
     env:
-      TAG: ${{ github.event.release.tag_name }}
+      TAG: ${{ inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,16 +44,28 @@ jobs:
             echo "The tag $TAG does not name the plugin's version $version: tag it v$version."
             exit 1
           fi
-      - name: Check the installer's syntax
-        run: sh -n install.sh
-      - name: Attach the installer and its checksum
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Check the draft targets this commit
         run: |
-          sha256sum install.sh > install.sh.sha256
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha)
-          if [ "$commit" != "$GITHUB_SHA" ]; then
-            echo "The tag $TAG moved since the release was published." >&2
+          state=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish \
+            --jq '"\(.isDraft) \(.targetCommitish)"')
+          if [ "$state" != "true $GITHUB_SHA" ]; then
+            echo "The release $TAG must be a draft that targets $GITHUB_SHA; it reads: $state" >&2
             exit 1
           fi
+          if tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha 2>/dev/null) \
+              && [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "The tag $TAG already names $tagged, not $GITHUB_SHA." >&2
+            exit 1
+          fi
+      - name: Check the installer's syntax
+        run: sh -n install.sh
+      - name: Attach the installer and its checksum, then publish
+        run: |
+          sha256sum install.sh > install.sh.sha256
           gh release upload "$TAG" install.sh install.sh.sha256 --clobber --repo "$GITHUB_REPOSITORY"
+          gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha)
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "The published tag $TAG names $commit, not $GITHUB_SHA." >&2
+            exit 1
+          fi
