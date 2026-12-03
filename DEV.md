@@ -228,7 +228,7 @@ uv run --with pyte==0.8.2 python scripts/capture_app.py
 ## Releasing
 
 1. Set the new version in `.claude-plugin/plugin.json` and in the README's version badge, in the change that ships it.
-2. After it merges, create a draft GitHub release that targets that commit's full SHA, with the tag `v` plus the version, for example `v0.3.0`. The notes stay short and name the major changes only.
+2. After it merges, create a draft GitHub release that targets that commit's full SHA (the default branch's tip when you run the workflow, so create the draft right before), with the tag `v` plus the version, for example `v0.3.0`. The notes stay short and name the major changes only.
 3. Run `.github/workflows/release.yml` from the Actions tab on the default branch, with the draft's tag. It checks that the tag names the `plugin.json` version and that the draft targets the commit it runs on, checks `install.sh` with `sh -n`, attaches it with its SHA-256 and publishes the draft, so `releases/latest/download/install.sh` serves the new copy. The repository's releases are immutable: once published, a release keeps its files and tag, so a mistake takes a new version.
 
 Claude Code installs and updates by the `plugin.json` version, so a change that users must receive needs a version bump.

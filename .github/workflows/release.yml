@@ -52,20 +52,24 @@ jobs:
             echo "The release $TAG must be a draft that targets $GITHUB_SHA; it reads: $state" >&2
             exit 1
           fi
-          if tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha 2>/dev/null) \
-              && [ "$tagged" != "$GITHUB_SHA" ]; then
+          # Empty while the tag does not exist yet; a lookup that fails stops the run.
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" \
+            --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .object.sha")
+          if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
             echo "The tag $TAG already names $tagged, not $GITHUB_SHA." >&2
             exit 1
           fi
       - name: Check the installer's syntax
         run: sh -n install.sh
       - name: Attach the installer and its checksum, then publish
+        # Every check above has passed: the draft, still private, gets its files and is published.
         run: |
           sha256sum install.sh > install.sh.sha256
           gh release upload "$TAG" install.sh install.sh.sha256 --clobber --repo "$GITHUB_REPOSITORY"
           gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
-          commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha)
-          if [ "$commit" != "$GITHUB_SHA" ]; then
-            echo "The published tag $TAG names $commit, not $GITHUB_SHA." >&2
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" \
+            --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .object.sha")
+          if [ "$tagged" != "$GITHUB_SHA" ]; then
+            echo "The published tag $TAG names ${tagged:-nothing}, not $GITHUB_SHA." >&2
             exit 1
           fi

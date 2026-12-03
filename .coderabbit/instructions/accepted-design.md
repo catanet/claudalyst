@@ -191,9 +191,10 @@ in what replaced them.
   Backfill orders sessions by file modification time. Bare `capture` picks the latest session of
   the repository on the shell's account, while the learn skill always passes `--session`.
 - **Older versions sharing the store.** On a filesystem without hard links, `jobs._publish`
-  renames with the system's no-replace rename (`fsutil.rename_noreplace`), so it never replaces
-  a queue file; a 0.2.0 or 0.3.0 publisher, which checks and then renames over, can still
-  replace one this version wrote. A 0.3.0 `status` reads only the store-wide file-locking record
+  renames with the system's no-replace rename (`fsutil.rename_noreplace`), so where the system
+  offers one it never replaces a queue file; where it offers none, it checks and then renames
+  over, as before. A 0.2.0 or 0.3.0 publisher, which always checks and then renames over, can
+  still replace one this version wrote. A 0.3.0 `status` reads only the store-wide file-locking record
   and does not show a failure this version records per account. DEV.md states both.
 - **Pause.** The pause gate and its accepted limits are in the accepted-pause instruction
   (`.coderabbit/instructions/accepted-pause.md`).

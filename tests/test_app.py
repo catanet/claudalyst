@@ -220,6 +220,30 @@ class ActionsTest(unittest.TestCase):
         self.assertNotIn(rows[-1].id, drawn[0])
         self.assertIn(rows[-1].id, drawn[-1])
 
+    def test_rows_reloaded_with_the_same_ids_are_reported_again(self):
+        from claudalyst.app import data
+        from claudalyst.app.ui import InteractiveUi
+        self.rule("Rule")
+        rows = data.items_page(self.ctx, "all", 1).rows
+        ui = InteractiveUi(stdout=io.StringIO())
+        ui.ctx = self.ctx
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        drawn = []  # type: List[List[str]]
+        with create_pipe_input() as keyboard, create_app_session(input=keyboard, output=DummyOutput()):
+            def report(keys):  # sort once the first frame is reported, leave after the next
+                drawn.append(keys)
+                keyboard.send_text("s" if len(drawn) == 1 else "\r")
+            fallback = threading.Timer(5.0, keyboard.send_text, ["\r"])  # fail, never hang
+            fallback.start()
+            try:  # each navigation reloads the rows, as a sort does, with the same ids
+                ui.learning_menu(rows, [], navigate=lambda action, **kw: (list(rows), [], "", True),
+                                 drawn=report)
+            finally:
+                fallback.cancel()
+        self.assertEqual(drawn[:2], [[rows[0].id], [rows[0].id]])
+
     def test_interactive_filter_sort_and_selection_keep_the_renderer(self):
         from claudalyst.app import data
         from claudalyst.app.ui import InteractiveUi, Selection

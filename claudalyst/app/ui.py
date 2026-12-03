@@ -540,9 +540,10 @@ class InteractiveUi(Ui):
         window = Window(FormattedTextControl(lines, focusable=True, show_cursor=False), cursorline=True,
                         height=Dimension(min=1))
         if menu.drawn is not None:
-            # The rows on screen after each frame, those the cursor scrolled into view included.
-            # Rows come first, one line each, so a visible line number is a row's index.
-            reported: List[Optional[List[str]]] = [None]
+            # The rows on screen after each frame, those the cursor scrolled into view included,
+            # told again whenever the rows are reloaded, as a reloaded row may carry a newer
+            # change. Rows come first, one line each, so a visible line number is a row's index.
+            reported: List[Optional[Tuple[dict, List[str]]]] = [None]
 
             def report(current_app):
                 info = window.render_info
@@ -550,8 +551,9 @@ class InteractiveUi(Ui):
                     return
                 visible = menu.options[info.first_visible_line():info.last_visible_line() + 1]
                 keys = [key for key, _, _ in visible if key in menu.rows]
-                if keys != reported[0] and menu.drawn is not None:
-                    reported[0] = keys
+                last = reported[0]
+                if (last is None or last[0] is not menu.rows or last[1] != keys) and menu.drawn is not None:
+                    reported[0] = (menu.rows, keys)
                     menu.drawn(keys)
             app.after_render += report
         return window, lambda: control.get_pointed_at().value, replace

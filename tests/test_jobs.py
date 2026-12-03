@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import AbstractSet, Any, Dict, List, Tuple
 from unittest import mock
 
-from claudalyst import jobs, locks
+from claudalyst import fsutil, jobs, locks
 from claudalyst.paths import StorePaths
 from tests.helpers import temp_env
 
@@ -1553,6 +1553,10 @@ class JobTests(unittest.TestCase):
         # publisher's check and its rename: the check is made to miss that file.
         with temp_env() as t:
             t.paths.jobs_pending.mkdir(parents=True, exist_ok=True)
+            probe = t.paths.jobs_pending / "probe"
+            probe.write_text("", encoding="utf-8")
+            if fsutil.rename_noreplace(probe, probe.with_name("probed")) is None:
+                self.skipTest("this system offers no no-replace rename, so the check-and-replace stays")
             src = t.paths.jobs_pending / "a.tmp"
             src.write_text("mine", encoding="utf-8")
             target = t.paths.jobs_pending / "e1.json"
