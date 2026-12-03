@@ -25,9 +25,10 @@ _MOVING_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.[0-9a-f]{32}\.movin
 _NAME_RE = {"pending": _PENDING_NAME, "running": _RUNNING_NAME, "moving": _MOVING_NAME}
 # Room for a weekly usage limit's reset (`runner.MAX_RETRY_AFTER`), with a day to spare.
 MAX_NOT_BEFORE_AHEAD_S = 8 * 86400.0
-# The lock, in a queue folder, that `_publish` holds while it publishes a name there. Its
-# holder keeps it a moment; the stale age only frees it after a holder died.
-PUBLISH_LOCK = ".publish.lock"
+# The lock beside a queue file's name that `_publish` holds while it publishes that name
+# (`_publish_lock`), so only publishers of one name wait for each other. Its holder keeps it a
+# moment; the stale age only frees it after a holder died.
+PUBLISH_LOCK = ".publish."
 PUBLISH_LOCK_STALE_S = 60.0
 _PUBLISH_TRIES = 20  # tries 5 ms apart
 
@@ -253,12 +254,12 @@ def _scan(paths: StorePaths, folder: Path, kind: str, repair: bool = True,
 
 def _publish(src: Path, target: Path) -> bool:
     """Make src's content appear as target without replacing an existing target.
-    False when target exists. Every publisher holds a lock beside target (`PUBLISH_LOCK`), so
-    two publishers of one name never both succeed, even when only one can make hard links.
+    False when target exists. Every publisher holds a lock named for target (`_publish_lock`),
+    so two publishers of one name never both succeed, even when only one can make hard links.
     Without them it checks for target and then uses os.replace; the source is consumed then.
     OSError, with nothing published, when that lock stays busy. Otherwise the source stays and
     the caller removes it."""
-    lock = Lock(target.parent / PUBLISH_LOCK, PUBLISH_LOCK_STALE_S)
+    lock = Lock(_publish_lock(target), PUBLISH_LOCK_STALE_S)
     for _ in range(_PUBLISH_TRIES):
         if lock.acquire():
             break
@@ -279,6 +280,12 @@ def _publish(src: Path, target: Path) -> bool:
         return True
     finally:
         lock.release()
+
+
+def _publish_lock(target: Path) -> Path:
+    """The lock file for publishing `target`: a dot file beside it, named for it, that no
+    queue scan reads (`_list`)."""
+    return target.parent / (PUBLISH_LOCK + target.name + ".lock")
 
 
 def _unique(prefix: str) -> str:

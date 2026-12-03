@@ -1531,6 +1531,23 @@ class JobTests(unittest.TestCase):
                 outcomes.append(jobs._publish(first, target))
             self.assertEqual(outcomes.count(True), 1)
 
+    def test_a_publisher_waits_only_for_one_publishing_the_same_name(self):
+        with temp_env() as t:
+            t.paths.jobs_pending.mkdir(parents=True, exist_ok=True)
+            first, second = (t.paths.jobs_pending / (name + ".tmp") for name in "ab")
+            for src in (first, second):
+                src.write_text("{}", encoding="utf-8")
+            other = t.paths.jobs_pending / "other.json"
+            held = locks.Lock(jobs._publish_lock(other), jobs.PUBLISH_LOCK_STALE_S)
+            self.assertTrue(held.acquire())
+            try:
+                with mock.patch.object(jobs, "_PUBLISH_TRIES", 1):
+                    self.assertTrue(jobs._publish(first, t.paths.jobs_pending / "e1.json"))
+                    with self.assertRaises(OSError):
+                        jobs._publish(second, other)
+            finally:
+                held.release()
+
     def test_a_job_whose_generation_is_present_but_invalid_is_set_aside(self):
         with temp_env() as t:
             for value in ("1", -1, True, None):
