@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 240" width="1280" height="240" role="img" aria-labelledby="contributing-title contributing-desc">
+  <title id="contributing-title">Claudalyst: Contributing</title>
+  <desc id="contributing-desc">Contributing to Claudalyst: a branch with your change merging back after review.</desc>
+  <defs>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#C1121F" stop-opacity="0.1"/>
+      <stop offset="1" stop-color="#C1121F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="scan" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0" stop-color="#C1121F" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#C1121F" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#C1121F" stop-opacity="0"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: ui-sans-serif, system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace; }
+      .kicker { font-size: 13px; font-weight: 700; letter-spacing: 4px; fill: #C1121F; }
+      .title { font-size: 44px; font-weight: 800; letter-spacing: -1px; fill: #0B0B0B; }
+      .tag { font-size: 17px; font-weight: 500; fill: #525252; }
+      .loop { fill: none; stroke: #0B0B0B; stroke-width: 15; stroke-linecap: round; }
+      .code { fill: #000000; fill-opacity: 0.09; }
+      .label { font-size: 13px; font-weight: 600; fill: #0B0B0B; }
+      .term { font-size: 14px; fill: #0B0B0B; }
+      .hint { fill: #000000; fill-opacity: 0.45; }
+      .pulse { animation: pulse 2.4s ease-in-out infinite; }
+      @keyframes pulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+      @media (prefers-reduced-motion: reduce) { .pulse { animation: none; } }
+    </style>
+  </defs>
+
+  <circle cx="122" cy="120" r="118" fill="url(#glow)"/>
+  <g aria-label="An open loop around a red point">
+    <path class="loop" d="M 169.5 159.9 A 62 62 0 1 1 169.5 80.1"/>
+    <circle cx="122" cy="120" r="8.5" fill="#C1121F"/>
+  </g>
+
+  <text x="244" y="86" class="mono kicker">CLAUDALYST · CONTRIBUTING</text>
+  <text x="241" y="138" class="sans title">Contributing</text>
+  <text x="244" y="174" class="sans tag">Report, fix and review, and keep the promises it makes.</text>
+
+  <line x1="910" y1="150" x2="1215" y2="150" stroke="#000000" stroke-opacity="0.2" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <path d="M 960 150 C 990 150 990 96 1020 96 L 1110 96 C 1140 96 1140 150 1170 150" stroke="#000000" stroke-opacity="0.2" stroke-width="3" fill="none" stroke-linecap="round"/>
+  <circle cx="910" cy="150" r="7" class="hint"/>
+  <circle cx="960" cy="150" r="7" class="hint"/>
+  <circle cx="1215" cy="150" r="7" class="hint"/>
+  <circle cx="1035" cy="96" r="7" fill="#0B0B0B"/>
+  <circle cx="1095" cy="96" r="7" fill="#0B0B0B"/>
+  <circle cx="1170" cy="150" r="10" fill="#C1121F" class="pulse"/>
+  <text x="1065" y="72" text-anchor="middle" class="mono label">your change</text>
+  <text x="1170" y="184" text-anchor="middle" class="mono label">reviewed</text>
+</svg>

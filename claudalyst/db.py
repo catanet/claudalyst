@@ -351,6 +351,31 @@ def connect(path: Union[str, Path], busy_timeout: float = BUSY_TIMEOUT_S) -> sql
     return conn
 
 
+def connect_read_only(path: Path, busy_timeout: float = BUSY_TIMEOUT_S) -> sqlite3.Connection:
+    """Open an existing database for reading only, with Row results and a busy timeout
+    (seconds), and check its schema: it never creates, migrates or backs up the database, nor
+    changes its mode or journal. FileNotFoundError when there is no database file;
+    UpgradePending when its schema is older than this code's, or was never made, which a
+    worker or command upgrades (`migrate`); SchemaTooNew when it is newer."""
+    if not stat.S_ISREG(os.lstat(str(path)).st_mode):
+        raise OSError("the database is not a regular file")
+    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                           timeout=busy_timeout, isolation_level=None)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout = %d" % int(busy_timeout * 1000))
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise SchemaTooNew("database schema %d is newer than supported %d"
+                               % (version, SCHEMA_VERSION))
+        if version < SCHEMA_VERSION:
+            raise UpgradePending()
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 @contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     """Hold the write lock for the block: commit on success, roll back on any exception.
@@ -647,13 +672,17 @@ class LedgerEntry:
 
 
 def ledger_get(conn: sqlite3.Connection, session_id: str) -> LedgerEntry:
+    """The session's ledger. A range committed counts as enqueued, also in a row an earlier
+    version left with its enqueued offset below its committed one (a capture interrupted
+    before its ledger write, whose job the worker then finished)."""
     row = conn.execute(
         "SELECT offset, record_id, enqueued_offset FROM ledger WHERE session_id = ?",
         (session_id,)).fetchone()
     if row is None:
         return LedgerEntry(session_id=session_id)
     return LedgerEntry(session_id=session_id, offset=row["offset"],
-                       record_id=row["record_id"], enqueued_offset=row["enqueued_offset"])
+                       record_id=row["record_id"],
+                       enqueued_offset=max(row["enqueued_offset"], row["offset"]))
 
 
 def ledger_mark_enqueued(conn: sqlite3.Connection, session_id: str, offset: int) -> None:
@@ -780,12 +809,20 @@ def ledger_skipped_within(conn: sqlite3.Connection, session_id: str, size: int) 
 
 def ledger_skip_range(conn: sqlite3.Connection, session_id: str, start: int,
                       end: int) -> None:
-    """Record the range from `start` to `end`, already enqueued, as a skip: it will never be
-    processed (a dropped job), so a commit that reaches its start crosses it
-    (`ledger_commit`), never ahead of the work before it. Neither offset moves here. A range
-    that is empty, already committed or already recorded changes nothing."""
+    """Record the range from `start` to `end`, already enqueued, as a skip: it will not be
+    processed again (a dropped job, a job a pause stopped, or one processed while earlier work
+    was still outstanding), so a commit that reaches its start crosses it
+    (`ledger_commit`), never ahead of the work before it. The committed offset does not move
+    here. The enqueued offset is raised to `end` (`ledger_mark_enqueued`): a range done counts
+    as enqueued even when the capture that published it stopped before recording it, so the
+    next capture never gives a range from below `end` the id of a job already closed
+    (`jobs.segment_job_id`). A range that is empty changes nothing, and one already committed
+    or already recorded is not recorded again."""
     with transaction(conn):
-        if end <= start or end <= ledger_get(conn, session_id).offset:
+        if end <= start:
+            return
+        ledger_mark_enqueued(conn, session_id, end)
+        if end <= ledger_get(conn, session_id).offset:
             return
         skips = _skips(conn, session_id)
         if not any(s <= start and end <= e for s, e in skips):
@@ -796,19 +833,23 @@ def ledger_commit(conn: sqlite3.Connection, session_id: str, offset: int,
                   record_id: Optional[str]) -> None:
     """Record how far a transcript is processed; never moves backward. A committed offset that
     reaches the start of a skip moves across it, and across the skips adjoining it, keeping
-    the record id (`ledger_skip`).
+    the record id (`ledger_skip`). The enqueued offset is never left below the committed one:
+    bytes committed count as enqueued even when the capture that published their job stopped
+    before recording it, so the next capture queues only what follows them, under the id of
+    its own start (`jobs.segment_job_id`), never the id of the job already closed.
 
     The record id changes only together with an offset that is not behind.
     """
     with transaction(conn):
         conn.execute(
             "INSERT INTO ledger (session_id, offset, record_id, enqueued_offset) "
-            "VALUES (?, ?, ?, 0) "
+            "VALUES (?, ?, ?, ?) "
             "ON CONFLICT (session_id) DO UPDATE SET "
             "record_id = CASE WHEN excluded.offset >= ledger.offset "
             "THEN excluded.record_id ELSE ledger.record_id END, "
-            "offset = MAX(ledger.offset, excluded.offset)",
-            (session_id, offset, record_id))
+            "offset = MAX(ledger.offset, excluded.offset), "
+            "enqueued_offset = MAX(ledger.enqueued_offset, excluded.offset)",
+            (session_id, offset, record_id, offset))
         skips = _skips(conn, session_id)
         if not skips:
             return

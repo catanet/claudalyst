@@ -1,5 +1,6 @@
 """Lock files created with O_CREAT | O_EXCL, taken over when stale or abandoned."""
 
+import errno
 import hashlib
 import json
 import math
@@ -53,6 +54,18 @@ class LockBusy(Exception):
 
 
 _IRREGULAR = "\x00irregular"  # stands for the content of a link, FIFO or folder
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_OS_LOCK_TRIES = 20  # tries 5 ms apart at the OS lock, which a probe holds only for a moment
+# The errors by which a filesystem says it has no `flock`; any other failure is not trusted.
+_UNSUPPORTED = frozenset(getattr(errno, name) for name in ("EOPNOTSUPP", "ENOTSUP")
+                         if hasattr(errno, name))
+# Why a lock file cannot be opened when no holder could hold an OS lock on it: it is missing,
+# a link or a socket.
+_NOT_HELD = frozenset((errno.ENOENT, errno.ELOOP, errno.ENXIO))
+# A file this user cannot open: a holder that opened it before its mode changed may still hold
+# its OS lock, so for a lock whose holders keep one (os_held) this tells nothing.
+_DENIED = frozenset((errno.EACCES, errno.EPERM))
 _MAX_LOCK_BYTES = 4096
 
 
@@ -90,6 +103,22 @@ class Lock:
     and content that is not a lock record (including a link, FIFO or folder, which are
     never read for long), are judged by modification time alone.
 
+    With os_held, the holder also keeps an OS lock on its file (POSIX `flock`), which the
+    system lets go when the process ends: while a process holds it, the lock is never stale,
+    however long since its last refresh, so a live holder that could not refresh it (a machine
+    asleep past stale_after_s) keeps it until it lets go, and one that died is taken over as
+    before. Where OS locks are missing or unsupported (no `fcntl` module, or `_UNSUPPORTED`),
+    the age rules alone apply; any other failure to take the OS lock refuses the acquisition
+    (`os_refused` tells it), and so does a hold whose file cannot be shown to be the one it made.
+    The OS lock is taken through a writable descriptor, as some network filesystems require for
+    an exclusive one. Any lock is judged live while its file carries such a hold, and while
+    that cannot be told (a probe that fails for another reason, or for os_held a file this user
+    can no longer open) unless its process is positively gone. A takeover of an os_held lock
+    holds an exclusive OS lock on the stale file through its rename and check, so a holder that
+    takes its OS lock after the probe is never moved aside; one it cannot take refuses the
+    takeover. A lock is never made or taken over in a folder that is a symbolic link, which
+    could point at another store's locks.
+
     Nothing is deleted by path alone: a stale lock and a lock being released are first
     renamed to a name only the caller knows, and the renamed file is checked before it is
     removed; a file that turns out not to be the expected one is linked back. Among
@@ -110,13 +139,147 @@ class Lock:
 
     def __init__(self, path: Path, stale_after_s: float,
                  clock: Callable[[], float] = time.time,
-                 notify: Optional[Callable[[str], None]] = None) -> None:
+                 notify: Optional[Callable[[str], None]] = None,
+                 os_held: bool = False) -> None:
         self.path = Path(path)
         self.stale_after_s = stale_after_s
         self.clock = clock
+        self.os_held = os_held
         self._notify = notify  # called once if the lock path is a folder
         self._notified = False
         self._token = None  # type: Optional[str]
+        self._fd = None  # type: Optional[int]  # the OS lock this holder keeps (os_held)
+        # True after an acquisition the system refused an OS lock for a reason other than
+        # locking being unsupported (`_UNSUPPORTED`), as on a filesystem whose `flock` fails.
+        self.os_refused = False
+
+    def _folder_ok(self) -> bool:
+        """True when the lock's folder is a folder of its own, not a symbolic link."""
+        try:
+            return stat.S_ISDIR(os.lstat(str(self.path.parent)).st_mode)
+        except OSError:
+            return False
+
+    def _hold_os(self) -> bool:
+        """With os_held, take the OS lock on the file just made, through a writable descriptor;
+        True when it is taken on the file at the path that holds this object's token, or when
+        this platform or file system has none (`_UNSUPPORTED`), so the lock holds by its age
+        alone. False when it could not be taken for any other reason (the file could not be
+        opened, `flock` failed or stayed busy), or the file it holds cannot be shown to be this
+        holder's (a read that fails, another file at the path), which leaves the caller without
+        a protected hold."""
+        if not self.os_held:
+            return True
+        try:
+            import fcntl
+        except ImportError:
+            return True
+        try:
+            fd = os.open(str(self.path), os.O_RDWR | _NOFOLLOW | _NONBLOCK)
+        except OSError:
+            return False
+        taken = False
+        for _ in range(_OS_LOCK_TRIES):
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                time.sleep(0.005)
+                continue
+            except OSError as exc:
+                taken = exc.errno in _UNSUPPORTED  # no OS locks on this file system
+                self.os_refused = not taken
+                break
+            if self._same(fd, self.path) and self.held():
+                self._fd = fd
+                return True
+            break  # ownership not shown: never a hold by guess
+        os.close(fd)
+        return taken
+
+    @staticmethod
+    def _same(fd: Optional[int], path: Path) -> bool:
+        """True when the open file `fd` is the file at `path` (no descriptor: nothing to
+        compare); False when they differ or cannot be compared."""
+        if fd is None:
+            return True
+        try:
+            held, there = os.fstat(fd), os.lstat(str(path))
+        except OSError:
+            return False
+        return (held.st_ino, held.st_dev) == (there.st_ino, there.st_dev)
+
+    def _seize(self) -> Tuple[bool, Optional[int]]:
+        """With os_held, before a takeover renames the file judged stale: an exclusive OS lock
+        on it, through a writable descriptor, kept until the takeover has checked what it moved,
+        so a holder that takes its OS lock after the probe (`_os_live`) is never moved aside.
+        (True, fd) when taken; (True, None) when no holder can hold one (no `fcntl` module,
+        `_UNSUPPORTED`, or no file a holder could have opened: `_NOT_HELD`); (False, None) when
+        a process holds it or that cannot be told."""
+        if not self.os_held:
+            return True, None
+        try:
+            import fcntl
+        except ImportError:
+            return True, None
+        try:
+            fd = os.open(str(self.path), os.O_RDWR | _NOFOLLOW | _NONBLOCK)
+        except OSError as exc:
+            return exc.errno in _NOT_HELD, None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False, None
+        except OSError as exc:
+            os.close(fd)
+            if exc.errno in _UNSUPPORTED:
+                return True, None
+            self.os_refused = True
+            return False, None
+        return True, fd
+
+    def _keep_os(self) -> bool:
+        """After the lock file is made: True when the OS lock is taken as well (`_hold_os`);
+        otherwise the file is released and False."""
+        if self._hold_os():
+            return True
+        self.release()
+        return False
+
+    def _drop_os(self) -> None:
+        fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                os.close(fd)  # which also lets go of the OS lock
+            except OSError:
+                pass
+
+    def _os_live(self) -> Optional[bool]:
+        """True when a process holds an OS lock on the lock file (`_hold_os`), so its holder
+        is alive whatever the file's age; False when none does or can: no file, or none a
+        holder could have opened (`_NOT_HELD`: a holder opens the regular file it made), or no
+        OS locks here (`_UNSUPPORTED`). A file this user cannot open (`_DENIED`) is such a file
+        only for a lock whose holders keep no OS lock. None when it cannot be told: the file
+        cannot be opened or `flock` fails for another reason."""
+        try:
+            import fcntl
+        except ImportError:
+            return False
+        try:
+            fd = os.open(str(self.path), os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
+        except OSError as exc:
+            if exc.errno in _NOT_HELD or (exc.errno in _DENIED and not self.os_held):
+                return False
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except OSError as exc:
+            return False if exc.errno in _UNSUPPORTED else None
+        finally:
+            os.close(fd)  # which also lets go of the shared lock just taken
+        return False
 
     def _payload(self) -> str:
         return json.dumps({"host": socket.gethostname(), "pid": os.getpid(),
@@ -150,7 +313,25 @@ class Lock:
 
     def _judge_stale(self) -> Optional[Tuple[str, float]]:
         """The lock's exact content and modification time when it is stale; None when
-        it is live or unreadable. A folder at the path is never judged stale."""
+        it is live or unreadable. A folder at the path is never judged stale, nor a file a
+        live process holds an OS lock on (`_os_live`), whatever its age. When that hold cannot
+        be told, only a file whose recorded process is positively gone on this host is stale."""
+        judged = self._judge_by_record()
+        if judged is None:
+            return None
+        live = self._os_live()
+        if live is None:
+            return judged if self._owner_gone(judged[0]) else None
+        return None if live else judged
+
+    @staticmethod
+    def _owner_gone(text: str) -> bool:
+        """True when the lock content names a process on this host that is gone."""
+        record = None if text == _IRREGULAR else _parse(text)
+        return (record is not None and record["host"] in (None, socket.gethostname())
+                and not pid_alive(record["pid"]))
+
+    def _judge_by_record(self) -> Optional[Tuple[str, float]]:
         try:
             info = os.lstat(str(self.path))
         except OSError:
@@ -277,33 +458,44 @@ class Lock:
         mine, _ = self._read(claim)
         if mine != (self._token or ""):
             return False  # the claim was swept or replaced while this taker stalled
-        try:
-            os.rename(str(self.path), str(moved))
-        except OSError:
-            self._drop_claim(claim)
-            return False
-        text, mtime = self._read(moved)  # a rename keeps the modification time
-        if text != judged_text or mtime != judged_mtime:
-            self._put_back(moved)
+        free, fd = self._seize()
+        if not free:
             self._drop_claim(claim)
             return False
         try:
-            moved.unlink()
-        except OSError:
-            pass
+            try:
+                os.rename(str(self.path), str(moved))
+            except OSError:
+                self._drop_claim(claim)
+                return False
+            text, mtime = self._read(moved)  # a rename keeps the modification time
+            if text != judged_text or mtime != judged_mtime or not self._same(fd, moved):
+                self._put_back(moved)
+                self._drop_claim(claim)
+                return False
+            try:
+                moved.unlink()
+            except OSError:
+                pass
+        finally:
+            if fd is not None:
+                os.close(fd)  # the moved file is gone: a holder that takes it now holds nothing
         return self._create()
 
     def acquire(self) -> bool:
         if self._token is not None:
             return self.held()
+        self.os_refused = False
+        if not self._folder_ok():
+            return False
         self._token = uuid.uuid4().hex
         try:
             if self._create():
-                return True
+                return self._keep_os()
             self._sweep()
             judged = self._judge_stale()
             if judged is not None and self._take_over(judged):
-                return True
+                return self._keep_os()
         except OSError:
             pass
         self._token = None
@@ -322,6 +514,23 @@ class Lock:
         """True when the file at the path exists and holds this object's token."""
         return self._holds(self._token)
 
+    def lost(self) -> bool:
+        """True only when the lock is positively no longer this object's: its file is gone or
+        names another holder. A file that cannot be read now is not taken for lost."""
+        if self._token is None:
+            return True
+        try:
+            os.lstat(str(self.path))
+        except FileNotFoundError:
+            return True
+        except OSError:
+            return False
+        text, _ = self._read(self.path)
+        if text is None or text == _IRREGULAR:
+            return False
+        record = _parse(text)
+        return record is not None and record["token"] != self._token
+
     def refresh(self) -> bool:
         """Mark the lock fresh; False when the lock is no longer this object's."""
         if not self.held():
@@ -333,8 +542,22 @@ class Lock:
             return False
         return self.held()
 
-    def release(self) -> None:
-        """Remove the lock file if this object still owns it."""
+    def release(self) -> bool:
+        """Remove the lock file if this object still owns it, then let go of its OS lock. True
+        unless the file at the path still holds this object's token (the rename that removes
+        it failed): the object then keeps the token, so it still holds the lock by its file and
+        can release it again."""
+        token = self._token
+        try:
+            self._release()
+        finally:
+            self._drop_os()
+        if token is not None and self._holds(token):
+            self._token = token
+            return False
+        return True
+
+    def _release(self) -> None:
         token, self._token = self._token, None
         if token is None:
             return

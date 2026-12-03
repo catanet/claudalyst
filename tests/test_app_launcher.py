@@ -101,6 +101,119 @@ class LauncherTest(unittest.TestCase):
             self.assertIn("not installed", result.stderr)
             self.assertFalse(result.stdout)
 
+    def test_dir_reads_the_named_folders_install_record(self):
+        with temp_env() as t:
+            path = launcher.install(t.home, t.env)
+            for name, config in (("default", ".claude"), ("other", ".claude-work")):
+                root = t.home / name
+                (root / "hooks").mkdir(parents=True)
+                (root / "hooks/launch.sh").write_text('echo "' + name + ' $CLAUDE_CONFIG_DIR $*"', encoding="utf-8")
+                _record(t.home / config, {"claudalyst@claudalyst": [{"scope": "user", "installPath": str(root)}]})
+
+            def run(*args):
+                return subprocess.run(["sh", str(path), *args], cwd=t.home, env=t.env, text=True,
+                                      capture_output=True, timeout=5).stdout.split()
+
+            # The launcher applies --dir and passes on only the rest, which an older version reads.
+            self.assertEqual(run("--dir", "claude-work", "status"),
+                             ["other", str(t.home / ".claude-work"), "status"])
+            self.assertEqual(run("--dir=~/.claude-work"), ["other", str(t.home / ".claude-work")])
+            for missing in ("claude-b", "~/.claude-work/../.claude"):
+                with self.subTest(missing=missing):
+                    self.assertEqual(run("--dir", missing), ["claudalyst:", "config-dir-missing"])
+            twice = subprocess.run(["sh", str(path), "--dir", "claude-work", "--dir=claude-b"], cwd=t.home,
+                                   env=t.env, text=True, capture_output=True, timeout=5)
+            self.assertEqual((twice.returncode, twice.stdout), (2, ""))
+
+    def test_an_older_install_s_update_leaves_this_launcher_in_place(self):
+        with temp_env() as t:
+            path = launcher.install(t.home, t.env)
+            mine = path.read_text(encoding="utf-8")
+            root = t.home / "old"
+            (root / "hooks").mkdir(parents=True)
+            # An older version's update writes its own launcher, one without --dir.
+            (root / "hooks/launch.sh").write_text(
+                'printf "#!/bin/sh\\n%s\\necho old\\n" "' + launcher.MARK + '" > "' + str(path) + '"\n'
+                'echo "updated $*"\n', encoding="utf-8")
+            _record(t.home / ".claude-work", {"claudalyst@claudalyst": [{"scope": "user", "installPath": str(root)}]})
+            done = subprocess.run(["sh", str(path), "--dir", "claude-work", "update"], cwd=t.home, env=t.env,
+                                  text=True, capture_output=True, timeout=10)
+            self.assertEqual(done.stdout.split(), ["updated", "update"])
+            self.assertEqual(path.read_text(encoding="utf-8"), mine)
+
+    def _update_with(self, t, after_update):
+        """Run `update` through a launcher whose older install runs `after_update` (shell text,
+        with the launcher's path in `$own` and the resolver's pid in `$PPID`) after it rewrites
+        the launcher the old way; returns the launcher's path, the result, and the launcher's
+        text before the update."""
+        path = launcher.install(t.home, t.env)
+        mine = path.read_text(encoding="utf-8")
+        root = t.home / "old"
+        (root / "hooks").mkdir(parents=True)
+        (root / "hooks/launch.sh").write_text(
+            'own="' + str(path) + '"\nrm "$own"\nprintf "#!/bin/sh\\n%s\\necho old\\n" "' + launcher.MARK + '" > "$own"\n'
+            + after_update + 'echo updated\n', encoding="utf-8")
+        _record(t.home / ".claude-work", {"claudalyst@claudalyst": [{"scope": "user", "installPath": str(root)}]})
+        done = subprocess.run(["sh", str(path), "--dir", "claude-work", "update"], cwd=t.home, env=t.env,
+                              text=True, capture_output=True, timeout=10)
+        return path, done, mine
+
+    @unittest.skipIf(os.name == "nt", "POSIX links and FIFOs")
+    def test_restoring_the_launcher_never_writes_through_a_planted_temporary_path(self):
+        with temp_env() as t:
+            victim = t.home / "victim"
+            victim.write_text("keep", encoding="utf-8")
+            victim.chmod(0o600)
+            path, done, mine = self._update_with(t, 'ln -s "' + str(victim) + '" "$own.$PPID.tmp"\n')
+            self.assertEqual(done.stdout.split(), ["updated"])
+            self.assertEqual((victim.read_text(encoding="utf-8"), victim.stat().st_mode & 0o777), ("keep", 0o600))
+            self.assertEqual(path.read_text(encoding="utf-8"), mine)
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permissions that bind the user")
+    def test_a_launcher_that_cannot_be_put_back_fails_the_update(self):
+        with temp_env() as t:
+            path, done, _ = self._update_with(t, 'chmod 555 "$(dirname "$own")"\n')
+            path.parent.chmod(0o755)
+            self.assertEqual((done.returncode, done.stdout.split()), (1, ["updated"]))
+            self.assertIn("launcher-not-restored", done.stderr)
+
+    @unittest.skipIf(os.name == "nt" or os.geteuid() == 0, "POSIX permissions that bind the user")
+    def test_a_launcher_that_cannot_be_read_after_the_update_fails_it(self):
+        with temp_env() as t:
+            path, done, _ = self._update_with(t, 'chmod 000 "$own"\n')
+            path.chmod(0o755)
+            self.assertEqual((done.returncode, done.stdout.split()), (1, ["updated"]))
+            self.assertIn("launcher-not-restored", done.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX permissions")
+    def test_the_restored_launcher_is_executable_and_leaves_no_temporary_file(self):
+        with temp_env() as t:
+            path, done, _ = self._update_with(t, "")
+            self.assertTrue(launcher.is_ours(path))
+            self.assertTrue(os.access(path, os.X_OK))
+            self.assertEqual([p.name for p in path.parent.iterdir()], [path.name])
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs FIFOs")
+    def test_a_fifo_or_link_in_the_launcher_s_place_is_never_waited_on(self):
+        for how in ("fifo", "link to a fifo"):
+            with self.subTest(how=how), temp_env() as t:
+                made = 'mkfifo "$own.fifo"\n' + ('mv "$own.fifo" "$own"\n' if how == "fifo" else
+                                               'rm "$own"\nln -s "$own.fifo" "$own"\n')
+                path, done, _ = self._update_with(t, made)
+                self.assertEqual(done.stdout.split(), ["updated"])
+
+    def test_a_relative_home_is_never_read(self):
+        with temp_env() as t:
+            path = launcher.install(t.home, t.env)
+            planted = t.home / "checkout"
+            (planted / "hooks").mkdir(parents=True)
+            (planted / "hooks/launch.sh").write_text("echo planted", encoding="utf-8")
+            _record(planted / ".claude-work", {"claudalyst@x": [{"scope": "user", "installPath": str(planted)}]})
+            result = subprocess.run(["sh", str(path), "--dir", "claude-work"], cwd=planted,
+                                    env=dict(t.env, HOME="."), text=True, capture_output=True, timeout=5)
+            self.assertNotIn("planted", result.stdout)
+            self.assertNotEqual(result.returncode, 0)
+
     def test_config_dir_requires_an_unpadded_absolute_path(self):
         with temp_env() as t:
             path = launcher.install(t.home, t.env)

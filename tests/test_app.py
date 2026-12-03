@@ -2,6 +2,7 @@ import io
 import unittest
 
 from claudalyst.app.ui import Ui, NotInteractive
+from tests.helpers import patch_shared
 
 
 class AppTest(unittest.TestCase):
@@ -31,7 +32,7 @@ class ActionsTest(unittest.TestCase):
         self.conn = self.env.conn()
         self.addCleanup(self.conn.close)
         self.repo = Repo("repo", "remote", "example.test/project", str(self.env.home), None)
-        mock = patch.object(cli, "resolve_repo", return_value=self.repo)
+        mock = patch_shared(cli, "resolve_repo", return_value=self.repo)
         mock.start()
         self.addCleanup(mock.stop)
         cwd = patch.object(cli, "_cwd", return_value=self.repo.root)
@@ -535,13 +536,18 @@ class ActionsTest(unittest.TestCase):
         self.assertEqual(observed[2], (observed[1][0], observed[1][0]))
 
     def test_compact_status_keeps_job_activity_and_run_history_in_view(self):
+        from claudalyst import config
         from claudalyst.app import data, display
         home = data.home(self.ctx)
         home["last_run"] = {"started": "Mar 01 12:34", "outcome": "done"}
-        lines = "".join(s for _, s in display.footer(home, self.ctx.cfg.hourly_job_budget,
-                                                     40, compact=True)).splitlines()
-        self.assertTrue(all(display.width(line) <= 40 for line in lines))
-        self.assertIn(home["last_run"]["outcome"], " ".join(lines).lower())
+        home["waiting"], home["running"] = 3, 2
+        for limit in (self.ctx.cfg.hourly_job_budget, config.RANGES["hourly_job_budget"][1]):
+            home["left"] = limit - 1
+            lines = "".join(s for _, s in display.footer(home, limit, 40, compact=True)).splitlines()
+            self.assertTrue(all(display.width(line) <= 40 for line in lines))
+            text = " ".join(lines)
+            for shown in ("3 wait", "2 run", "%d" % home["left"], home["last_run"]["outcome"]):
+                self.assertIn(shown, text.lower())
 
     def test_list_show_queue_and_retry_through_cli(self):
         import json
@@ -714,6 +720,371 @@ class ActionsTest(unittest.TestCase):
                                    refresh=lambda: (rows, actions, ""))
         self.assertEqual(picked, "limit")
 
+    def test_run_and_retry_end_a_usage_limit_wait(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import cli, db, hook, jobs, worker
+        from tests.test_jobs import make_job
+        for key, argv in (("ran", ["run"]), ("retried", ["retry", "retried"])):
+            with self.subTest(argv=argv):
+                until = time.time() + 3 * 86400
+                jobs.enqueue(self.env.paths, make_job(key, account="default", not_before=until))
+                db.meta_set(self.conn, worker._cooldown_key("default"), repr(until))
+                with patch.object(hook, "spawn_worker", return_value=True):
+                    self.assertEqual(cli.main(argv, self.env.env, io.StringIO()), 0)
+                self.assertEqual(worker.cooldown_until(self.conn, "default"), 0.0)
+                # A credits pause is not lifted by a run: each would buy a call on credits.
+                db.meta_set(self.conn, worker._hold_key("default"), repr(until))
+                out = io.StringIO()
+                with patch.object(hook, "spawn_worker", return_value=True):
+                    self.assertEqual(cli.main(argv, self.env.env, out), 0)
+                self.assertEqual(worker.credits_hold_until(self.conn, "default"), until)
+                self.assertIn("credits", out.getvalue())
+                db.meta_set(self.conn, worker._hold_key("default"), "0")
+                due = {job.id: job.not_before <= time.time() for _, job in jobs.queued_jobs(self.env.paths, "default")}
+                self.assertTrue(due[key])
+
+    def test_retry_frees_the_earlier_parts_of_its_session(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import cli, hook, jobs
+        from tests.test_jobs import make_job
+        later = time.time() + 3 * 86400
+        for key, offset in (("first", 0), ("second", 100)):
+            jobs.enqueue(self.env.paths, make_job(key, account="default", session_id="s1",
+                                                  start_offset=offset, end_offset=offset + 100,
+                                                  not_before=later))
+        with patch.object(hook, "spawn_worker", return_value=True), \
+                patch.object(jobs, "retry_now", wraps=jobs.retry_now) as freed:
+            self.assertEqual(cli.main(["retry", "second"], self.env.env, io.StringIO()), 0)
+        self.assertTrue(all(job.not_before <= time.time() for _, job in jobs.queued_jobs(self.env.paths, "default")))
+        # The earlier part first: a worker that claims the retried one finds nothing ahead waiting.
+        self.assertEqual([c.args[1] for c in freed.call_args_list], ["first", "second"])
+
+    def test_retry_refuses_a_job_that_left_the_pending_list_since_the_view(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import jobs, review
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        later = time.time() + 3 * 86400
+        for key, offset in (("first", 0), ("second", 100)):
+            jobs.enqueue(self.env.paths, make_job(key, account="default", session_id="s1",
+                                                  start_offset=offset, end_offset=offset + 100, not_before=later))
+        real = jobs.queue_scan
+        scans = []
+
+        def scan(paths, account, **kw):
+            scans.append(account)  # the view's scan first; "second" has started by the next one
+            found, whole = real(paths, account, **kw)
+            return (found if len(scans) == 1 else [(state, job) for state, job in found if job.id != "second"]), whole
+
+        with patch.object(jobs, "queue_scan", side_effect=scan), \
+                patch.object(jobs, "retry_now", wraps=jobs.retry_now) as freed:
+            with self.assertRaises(review.Refused) as caught:
+                data.retry(self.ctx, "second")
+        self.assertEqual((caught.exception.code, freed.call_count), ("not-pending", 0))
+        self.assertTrue(all(job.not_before == later for _, job in jobs.queued_jobs(self.env.paths, "default")))
+
+    def test_retry_refuses_while_an_earlier_part_cannot_be_read_or_made_due(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import jobs, review
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        later = time.time() + 3 * 86400
+        for key, offset in (("first", 0), ("second", 100)):
+            jobs.enqueue(self.env.paths, make_job(key, account="default", session_id="s1",
+                                                  start_offset=offset, end_offset=offset + 100, not_before=later))
+        load, retry_now = jobs._load, jobs.retry_now
+
+        def unreadable(path, *args, **kwargs):
+            if path.name.startswith("first"):
+                raise PermissionError("denied")
+            return load(path, *args, **kwargs)
+
+        def stuck(paths, job_id, now):
+            return job_id != "first" and retry_now(paths, job_id, now)
+
+        for name, fake, code in (("_load", unreadable, "earlier-unreadable"),
+                                 ("retry_now", stuck, "not-pending")):
+            with self.subTest(earlier=name), patch.object(jobs, name, side_effect=fake):
+                with self.assertRaises(review.Refused) as caught:
+                    data.retry(self.ctx, "second")
+                self.assertEqual(caught.exception.code, code)
+            self.assertTrue(all(job.not_before == later for _, job in jobs.queued_jobs(self.env.paths, "default")))
+
+    def test_the_queue_names_an_unreadable_file_that_may_hold_an_earlier_part(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import db, explain, jobs
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        later = time.time() + 3 * 86400
+        for key, offset in (("first", 0), ("second", 100)):
+            jobs.enqueue(self.env.paths, make_job(key, account="default", session_id="s1",
+                                                  start_offset=offset, end_offset=offset + 100,
+                                                  not_before=later))
+        load = jobs._load
+
+        def unreadable(path, *args, **kwargs):
+            if path.name.startswith("first"):
+                raise PermissionError("denied")
+            return load(path, *args, **kwargs)
+
+        cause = explain.reason("earlier-unreadable")
+        for reach, shown in ((0, True), (100, False)):  # the ledger covers the start, or not
+            if reach:
+                db.ledger_skip(self.conn, "s1", reach)
+            with self.subTest(reach=reach), patch.object(jobs, "_load", side_effect=unreadable):
+                rows = {r["id"]: r["description"] for r in data.queue(self.ctx, time.time()).rows}
+                self.assertEqual(rows["second"] == cause, shown)
+
+    def test_retry_never_makes_a_job_due_ahead_of_an_earlier_part_its_scan_missed(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import jobs, review
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        later = time.time() + 3 * 86400
+        for key, offset in (("first", 0), ("second", 100)):
+            jobs.enqueue(self.env.paths, make_job(key, account="default", session_id="s1",
+                                                  start_offset=offset, end_offset=offset + 100,
+                                                  not_before=later))
+        real = jobs.queue_scan
+        scans = []  # type: list
+
+        def scan(paths, account, **kw):
+            scans.append(account)  # a reschedule of "first" hides it from Retry's first scan
+            found, whole = real(paths, account, **kw)
+            return [e for e in found if len(scans) != 2 or e[1].id != "first"], whole
+
+        with patch.object(jobs, "queue_scan", side_effect=scan):
+            with self.assertRaises(review.Refused):
+                data.retry(self.ctx, "second")
+        second = jobs.find_queued(self.env.paths, "second")
+        assert second is not None
+        self.assertEqual(second.not_before, later)
+
+    def test_retry_past_what_the_ledger_covers_ignores_an_unrelated_unreadable_file(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import db, jobs
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        later = time.time() + 3 * 86400
+        db.ledger_skip(self.conn, "s1", 100)
+        for key, offset in (("first", 0), ("second", 100)):
+            jobs.enqueue(self.env.paths, make_job(key, account="default", session_id="s1",
+                                                  start_offset=offset, end_offset=offset + 100,
+                                                  not_before=later))
+        jobs.enqueue(self.env.paths, make_job("other", account="default", session_id="s2",
+                                              not_before=later))
+        load = jobs._load
+
+        def unreadable(path, *args, **kwargs):
+            if path.name.startswith("other"):
+                raise PermissionError("denied")
+            return load(path, *args, **kwargs)
+
+        with patch.object(jobs, "_load", side_effect=unreadable):
+            data.retry(self.ctx, "second")
+        due = {job.id: job.not_before <= time.time()
+               for _, job in jobs.queued_jobs(self.env.paths, "default")}
+        self.assertEqual(due, {"first": True, "second": True, "other": False})
+
+    def test_retry_refuses_while_an_earlier_part_is_held_by_an_interrupted_reschedule(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import jobs, review
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        later = time.time() + 3 * 86400
+        for key, offset in (("first", 0), ("second", 100)):
+            jobs.enqueue(self.env.paths, make_job(key, account="default", session_id="s1",
+                                                  start_offset=offset, end_offset=offset + 100, not_before=later))
+        with patch.object(jobs, "atomic_write_text", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                jobs.retry_now(self.env.paths, "first", time.time())  # leaves "first" moving
+        with self.assertRaises(review.Refused) as caught:
+            data.retry(self.ctx, "second")
+        self.assertEqual(caught.exception.code, "not-pending")
+        self.assertTrue(all(job.not_before == later for _, job in jobs.queued_jobs(self.env.paths, "default")))
+
+    def test_retry_refuses_while_an_earlier_part_is_due_only_in_an_unpublished_reschedule(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import jobs, review
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        later = time.time() + 3 * 86400
+        for key, offset in (("first", 0), ("second", 100)):
+            jobs.enqueue(self.env.paths, make_job(key, account="default", session_id="s1",
+                                                  start_offset=offset, end_offset=offset + 100,
+                                                  not_before=later))
+        with patch.object(jobs, "_publish", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                jobs.retry_now(self.env.paths, "first", time.time())  # due, never published
+        with self.assertRaises(review.Refused) as caught:
+            data.retry(self.ctx, "second")
+        self.assertEqual(caught.exception.code, "not-pending")
+        second = jobs.find_queued(self.env.paths, "second")
+        assert second is not None
+        self.assertEqual(second.not_before, later)
+
+    def test_retry_of_a_first_part_ignores_an_unreadable_file_of_another_account(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import jobs
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        later = time.time() + 3 * 86400
+        jobs.enqueue(self.env.paths, make_job("first", account="default", session_id="s1",
+                                              start_offset=0, end_offset=100, not_before=later))
+        jobs.enqueue(self.env.paths, make_job("other", account="/elsewhere/.claude",
+                                              not_before=later))
+        load = jobs._load
+
+        def unreadable(path, *args, **kwargs):
+            if path.name.startswith("other"):
+                raise PermissionError("denied")
+            return load(path, *args, **kwargs)
+
+        with patch.object(jobs, "_load", side_effect=unreadable):
+            data.retry(self.ctx, "first")
+        first = jobs.find_queued(self.env.paths, "first")
+        assert first is not None
+        self.assertLessEqual(first.not_before, time.time())
+
+    def test_retry_of_a_merge_job_ignores_an_unreadable_file_of_another_account(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import jobs
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        later = time.time() + 3 * 86400
+        jobs.enqueue(self.env.paths, make_job("merge", kind="merge", account="default", not_before=later))
+        jobs.enqueue(self.env.paths, make_job("other", account="/elsewhere/.claude", not_before=later))
+        load = jobs._load
+
+        def unreadable(path, *args, **kwargs):
+            if path.name.startswith("other"):
+                raise PermissionError("denied")
+            return load(path, *args, **kwargs)
+
+        with patch.object(jobs, "_load", side_effect=unreadable):
+            data.retry(self.ctx, "merge")
+        merge = jobs.find_queued(self.env.paths, "merge")
+        assert merge is not None
+        self.assertLessEqual(merge.not_before, time.time())
+
+    def test_the_queue_and_home_count_the_budget_of_the_settings_just_read(self):
+        import time
+        from claudalyst import config
+        from claudalyst.app import data
+        write = lambda value: self.env.paths.config.write_text('{"hourly_job_budget": %d}' % value, encoding="utf-8")
+        low, high = config.RANGES["hourly_job_budget"]
+        write(low)
+        data.queue(self.ctx, time.time())  # what the open screen read
+        write(high)  # another shell raises it
+        view = data.queue(self.ctx, time.time())
+        self.assertEqual((view.limit, view.left + view.used), (high, high))
+        write(low)
+        home = data.home(self.ctx)
+        self.assertEqual((home["limit"], home["left"] + home["used"]), (low, low))
+
+    def test_the_queue_view_reads_settings_again_only_when_they_change(self):
+        import time
+        from claudalyst.app import data
+        self.env.paths.config.write_text('{"credits": "maybe"}', encoding="utf-8")
+        data.queue(self.ctx, time.time())  # the changed file, read once
+        log = self.env.paths.logs / "claudalyst.log"
+        before = log.read_text(encoding="utf-8") if log.exists() else ""
+        for _ in range(2):
+            data.queue(self.ctx, time.time())
+        after = log.read_text(encoding="utf-8") if log.exists() else ""
+        self.assertNotIn("config-invalid", after[len(before):])
+        self.env.paths.config.write_text('{"credits": "use"}', encoding="utf-8")  # another shell
+        data.queue(self.ctx, time.time())
+        self.assertEqual(self.ctx.cfg.credits, "use")
+
+    def test_a_choice_matching_only_the_app_s_old_copy_is_still_saved(self):
+        from claudalyst import config
+        from claudalyst.app import screens
+        from claudalyst.app.ui import ScriptedUi
+        self.assertEqual(self.ctx.cfg.credits, "pause")
+        self.env.paths.config.write_text('{"credits": "use"}', encoding="utf-8")  # another shell
+        screens.set_value(ScriptedUi(["pause"]), self.ctx, "credits")
+        self.assertEqual(config.load_config(self.env.paths.config).credits, "pause")
+
+    def test_a_retry_that_fails_keeps_the_account_wait(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import db, jobs, review, worker
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        until = time.time() + 7200
+        jobs.enqueue(self.env.paths, make_job("job", account="default", not_before=time.time() + 1800))
+        db.meta_set(self.conn, worker._cooldown_key("default"), repr(until))
+        with patch.object(jobs, "retry_now", return_value=False):
+            with self.assertRaises(review.Refused):
+                data.retry(self.ctx, "job")
+            self.assertEqual(data.run_now(self.ctx), 0)
+        self.assertEqual(worker.cooldown_until(self.conn, "default"), until)
+
+    def test_the_queue_shows_the_very_wait_its_run_would_end(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import worker
+        from claudalyst.app import data
+        now = time.time()
+        shown = worker._Wait(now + 7200, 0.0, "rejected", now - 60)
+        newer = worker._Wait(now + 9000, 0.0, "rejected", now - 10)
+        reads = iter([shown])
+        with patch.object(worker, "_wait", side_effect=lambda *args: next(reads, newer)):
+            view = data.queue(self.ctx, now)
+        self.assertEqual((view.cooldown, view.usage_until, view.usage_since),
+                         (now + 7200, now + 7200, now - 60))
+
+    def test_run_and_retry_never_end_a_wait_recorded_after_the_view_shown(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import hook, jobs, worker
+        from claudalyst.app import data, screens
+        from claudalyst.app.ui import ScriptedUi
+        from tests.test_jobs import make_job
+        now, real = time.time(), data.queue
+        views = []  # type: list
+
+        def view_then_refused(ctx, at):
+            views.append(real(ctx, at))
+            if len(views) == 1:  # refused again once the first view is shown
+                worker._set_usage_wait(self.conn, "default", now + 7200, 0.0, "rejected", now)
+            return views[-1]
+
+        for picks in (["run", "back"], ["job", "retry", "back"]):
+            with self.subTest(picks=picks):
+                views.clear()
+                jobs.enqueue(self.env.paths, make_job("job", account="default",
+                                                      not_before=now + 1800))
+                worker._set_usage_wait(self.conn, "default", now + 7200, 0.0, "rejected", now - 60)
+                with patch.object(data, "queue", side_effect=view_then_refused), \
+                        patch.object(hook, "spawn_worker", return_value=True):
+                    screens.queue_screen(ScriptedUi(picks), self.ctx)
+                self.assertEqual(worker.wait_seen(self.env.paths, self.conn, "default"),
+                                 (now + 7200, now))
+                for path in self.env.paths.jobs_pending.glob("*.json"):
+                    path.unlink()
+
+    def test_plan_usage_shows_what_has_not_reset(self):
+        from claudalyst import explain
+        now = 1_000_000.0
+        usage = {"billed_until": now + 60,
+                 "windows": {"seven_day": [0.23, now + 9000], "five_hour": [0.9, now - 1]}}
+        self.assertEqual(explain.plan_usage(usage, now, resets=False), "Weekly 23%  ·  on credits")
+        self.assertIn(explain.clock(now + 9000), explain.plan_usage(usage, now) or "")
+        self.assertIsNone(explain.plan_usage({"windows": {}}, now))
+
     def test_retry_and_run_start_the_worker_without_asking(self):
         import time
         from unittest.mock import patch
@@ -814,7 +1185,7 @@ class ActionsTest(unittest.TestCase):
         from claudalyst.app import data
         self.rule("Local")
         self.rule("Personal", True)
-        with patch.object(cli, "resolve_repo", return_value=replace(self.repo, git_top=False)):
+        with patch_shared(cli, "resolve_repo", return_value=replace(self.repo, git_top=False)):
             self.assertEqual([r.title for r in data.items_page(self.ctx,"all",1).rows], ["Personal"])
             self.assertTrue(data.home(self.ctx)["repository"])
 

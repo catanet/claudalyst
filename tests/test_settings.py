@@ -242,13 +242,14 @@ class InitTest(SettingsCase):
 
     def test_interactive_setup_applies_all_answers_together(self):
         from claudalyst.app.ui import ScriptedUi, Ui
-        answers = ["global", "propose", "immediate", "off", "8", False]
+        answers = ["global", "propose", "immediate", "off", "use", "8", False]
         project = fake_repo(self.env.home / "project")
         with mock.patch.object(cli, "_cwd", return_value=str(project)), \
                 mock.patch.object(Ui, "for_streams", return_value=ScriptedUi(answers)):
             self.assertEqual(self.run_cli("init")[0], 0)
         self.assertEqual(self.effective("hourly_job_budget"), 8)
         self.assertEqual(self.effective("shared_edits"), "global")
+        self.assertEqual(self.effective("credits"), "use")
 
     def test_canceling_setup_before_the_last_choice_keeps_existing_settings(self):
         from claudalyst.app.ui import ScriptedUi, Ui

@@ -1,4 +1,20 @@
-# Security policy
+<p>
+  <a id="top"></a>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/security-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/security-light.svg">
+    <img src="assets/security-light.svg" alt="Claudalyst security policy: lines of a transcript with secrets scrubbed in red as a scan passes" width="100%">
+  </picture>
+</p>
+
+<p>
+  <a href="README.md"><b>README</b></a> ·
+  <a href="ARCHITECTURE.md"><b>Architecture</b></a> ·
+  <a href="DEV.md"><b>Development</b></a> ·
+  <a href="CONTRIBUTING.md"><b>Contributing</b></a> ·
+  <a href="CODING_GUIDELINES.md"><b>Guidelines</b></a> ·
+  <a href="SECURITY.md"><b>Security</b></a>
+</p>
 
 Claudalyst reads private session transcripts, sends condensed parts of them to a model through your own `claude` login, and writes files into your repositories. A flaw in any of those steps can leak private text, plant instructions in future sessions, or damage files. Reports are taken seriously and handled privately.
 
@@ -7,7 +23,7 @@ Claudalyst reads private session transcripts, sends condensed parts of them to a
 Report it privately, by either of these routes:
 
 - a GitHub private vulnerability report ("Report a vulnerability" under the repository's Security tab), when it is enabled;
-- e-mail to **catanet@pm.me**, with `Claudalyst security` in the subject.
+- email to **catanet@pm.me**, with `Claudalyst security` in the subject.
 
 Never open a public issue, pull request or discussion for a security problem.
 
@@ -54,6 +70,8 @@ Only the latest release receives security fixes.
 
 ## Hardening already in place
 
-The README's [safety guarantees](README.md#safety-guarantees) list them, and the [coding guidelines](CODING_GUIDELINES.md#1-know-which-inputs-you-cannot-trust) describe how each one is kept. A report that shows one of them failing is in scope.
+The [safety guarantees](ARCHITECTURE.md#safety-guarantees) in ARCHITECTURE.md list them, and the [coding guidelines](CODING_GUIDELINES.md#1-know-which-inputs-you-cannot-trust) describe how each one is kept. A report that shows one of them failing is in scope.
 
 The interactive terminal app loads pinned UI libraries from `claudalyst/vendor/`. The refresh script verifies the SHA-256 digest of each wheel before installing it. Hook and worker processes use only the standard library. Browse shows verified evidence quotes to the person at the terminal. The plain item view and its JSON output expose evidence counts and dates.
+
+<p><sub><a href="#top">Back to top</a></sub></p>

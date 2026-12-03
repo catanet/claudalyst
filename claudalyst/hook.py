@@ -23,7 +23,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
-from typing import (TYPE_CHECKING, Callable, Dict, Iterator, List, Mapping, Optional,
+from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional,
                     TextIO, Tuple)
 
 from claudalyst import db, items, jobs, lifetime, settings, upkeep_due
@@ -246,7 +246,7 @@ def _record_start(conn: sqlite3.Connection, ctx: HookContext, account: Account,
         return queued
     if session_id:
         _catch_up(conn, ctx, account, repo, cwd, session_id)
-    # Any account's pending file counts: checking the account would parse every file.
+    # Any account's queued or claimed file counts: checking the account would parse every file.
     return jobs.has_pending_file(ctx.paths)
 
 
@@ -457,12 +457,14 @@ def _paused_end(transcript: str, mark: str, end: int, start: int, seen: int,
 
 
 def _unreadable(ctx: HookContext, conn: sqlite3.Connection, event: str, session_id: str,
-                repo: Repo, transcript: str, reason: Optional[str]
-                ) -> Tuple[Optional[Job], Optional[str]]:
+                repo: Repo, transcript: str, reason: Optional[str],
+                why: str = "transcript-unreadable") -> Tuple[Optional[Job], Optional[str]]:
     """Skip a capture whose transcript could not be measured: unreadable, gone, or with its
     last record unfinished at or past `TAIL_SCAN_BYTES` while it is still being written
     (`transcript.UnfinishedRecord`), so nothing is queued until that record ends or the file
-    sits idle (`transcript.TAIL_IDLE_S`). The session's resume mark (`UNMEASURED`) stays, for a
+    sits idle (`transcript.TAIL_IDLE_S`). It also skips, as `queue-unreadable`, a capture that
+    would skip a stretch whose start the queue could not be checked at (`_published_through`),
+    with the ledger untouched. The session's resume mark (`UNMEASURED`) stays, for a
     transcript that is gone too: one that comes back has its paused bytes skipped at its
     first measurement. A capture in a repository whose pause is open notes the session as
     taking part in it all the same (`note_paused`), as the pause notes one it cannot measure,
@@ -474,9 +476,32 @@ def _unreadable(ctx: HookContext, conn: sqlite3.Connection, event: str, session_
     if _excluded(ctx, repo, transcript, reason):
         mark_unmeasured(conn, session_id, transcript)
     note_paused(conn, session_id, repo.id)
-    log(ctx.paths, "capture-skipped", hook=event, reason="transcript-unreadable",
-        session=session_id)
-    return None, "transcript-unreadable"
+    log(ctx.paths, "capture-skipped", hook=event, reason=why, session=session_id)
+    return None, why
+
+
+def _published_through(paths: StorePaths, session_id: str, start: int, end: int,
+                       generation: int) -> Tuple[int, bool]:
+    """Where the jobs a capture published from the enqueued offset `start` without recording
+    them end, and whether the queue could not be checked there. It is past `end` when the
+    transcript, measured at `end`, is now shorter than one of them (replaced by a shorter file,
+    or shrunk): the caller then finds it below its enqueued offset, as it would had the capture
+    recorded the range, and keeps what a skip covers for the shrink. A capture that
+    published its range and stopped before its ledger write left the job queued under its own
+    id (`jobs.segment_job_id`), so following those ids from `start` finds each in turn. A job
+    the worker closed before the caller's write transaction began needs no search: its range
+    already counts as enqueued (`db.ledger_commit`, `db.ledger_skip_range`), and one cannot
+    close during the search, since closing it records its range in the ledger first, under a
+    write lock the caller holds. The flag is true when no job was found at the offset
+    returned while a queue file that could hold one could not be read (`jobs.find_queued`)."""
+    while end > start:
+        missed = []  # type: List[Path]
+        queued = jobs.find_queued(paths, jobs.segment_job_id(session_id, start, generation),
+                                  missed)
+        if queued is None or queued.end_offset is None or queued.end_offset <= start:
+            return start, queued is None and bool(missed)
+        start = queued.end_offset
+    return start, False
 
 
 def _weaker_than_recorded(conn: sqlite3.Connection, session_id: str, repo: Repo) -> bool:
@@ -525,7 +550,16 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
     (a range that ends before it starts, which the worker turns into a ledger reset) only when
     that complete size is below the offset. `reason` is a skip reason from `_NOT_LEARNED_LATER`
     (or None): nothing is enqueued for it, and the range is marked taken so that resuming
-    later does not learn from the skipped period. The caller's pause check is only a fast
+    later does not learn from the skipped period. A job carries the ledger generation its
+    range was measured under (payload `generation`), so the worker tells it stale after a
+    ledger reset whatever its id (`pipeline.stale_generation`): its own id
+    (`jobs.segment_job_id`), or a generated one when that id is taken in pending/, as by a
+    shrink report from the same offset (`jobs.enqueue`). A job a capture published and stopped
+    before recording (`_published_through`) is recorded before anything is skipped or queued,
+    so no skip ever covers it and only what follows is queued. When a queue file that cannot be
+    read may hold such a job, a capture that would skip from there skips nothing and keeps its mark
+    (`queue-unreadable`), as for a transcript it cannot measure (`_unreadable`), so the stretch
+    stays outstanding until a capture can check. The caller's pause check is only a fast
     path: the pause is read again under the transaction (`_pause_now`), and a capture that
     finds the repository paused notes the session as taking part in the pause
     (`note_paused`). A capture in an excluded repository, paused or not (`_excluded`), that
@@ -569,7 +603,19 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
         except OSError:  # `transcript.UnfinishedRecord` too
             return _unreadable(ctx, conn, event, session_id, repo, transcript, reason)
         generation = db.ledger_generation(conn, session_id)
+        # Recorded before anything is skipped or published: a skip never covers a range a
+        # capture published and stopped before recording, and only what follows is published.
+        published, unchecked = _published_through(ctx.paths, session_id, start, end, generation)
+        if published > start:
+            db.ledger_mark_enqueued(conn, session_id, published)
+            start = published
         mark = db.meta_get(conn, UNMEASURED + session_id)
+        if unchecked and (mark is not None
+                          or _pause_now(ctx, conn, repo, transcript, reason) is not None):
+            # A skip from here could cover a job the queue may hold: the stretch stays
+            # outstanding, and an excluded one marked, until a capture can check.
+            return _unreadable(ctx, conn, event, session_id, repo, transcript, reason,
+                               "queue-unreadable")
         held = False
         if mark is not None:
             # A resume, or a capture while excluded, left this session's period open. The
@@ -627,19 +673,7 @@ def enqueue_segment(ctx: HookContext, conn: sqlite3.Connection, event: str, acco
             log(ctx.paths, "capture-skipped", hook=event, reason="no-new-data",
                 session=session_id)
             return None, "no-new-data"
-        while end > start:
-            # A capture that published its range and stopped before recording it left the
-            # job queued under its own id: record it, and publish only what comes after.
-            queued = jobs.find_queued(ctx.paths, jobs.segment_job_id(session_id, start, generation))
-            if queued is None or queued.end_offset is None or queued.end_offset <= start:
-                break
-            start = min(queued.end_offset, end)
-            db.ledger_mark_enqueued(conn, session_id, start)
-        if end == start:
-            log(ctx.paths, "capture-skipped", hook=event, reason="no-new-data",
-                session=session_id)
-            return None, "no-new-data"
-        job_payload = {}  # type: Dict[str, str]
+        job_payload = {"generation": generation}  # type: Dict[str, Any]
         if end < start:
             # The transcript shrank: the worker repairs the ledger, once per session.
             key = "shrunk:" + session_id

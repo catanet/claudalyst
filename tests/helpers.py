@@ -1,9 +1,11 @@
 """Shared test helpers."""
 
 import atexit
+import importlib
 import itertools
 import json
 import os
+import pkgutil
 import shutil
 import subprocess
 import sys
@@ -11,7 +13,8 @@ import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Tuple, Type, TypeVar
+from types import ModuleType
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Type, TypeVar
 from unittest import mock
 
 from claudalyst.paths import StorePaths, ensure_dirs, store_paths
@@ -229,3 +232,53 @@ def fake_worktree(main: Path, path: Path) -> Path:
     (admin / "gitdir").write_text(str(path / ".git") + "\n", encoding="utf-8")
     (path / ".git").write_text("gitdir: " + str(admin) + "\n", encoding="utf-8")
     return path
+
+
+def patch_shared(package: ModuleType, name: str, new: Any = mock.DEFAULT,
+                 **kwargs: Any) -> "SharedPatch":
+    """Replaces `name` in every module of `package` that holds it, as one `mock.patch.object`.
+
+    A package split from one module imports shared names from one part into another, so a test
+    that replaced a name in the module replaces it in each part that looks it up. Works as a
+    context manager (yielding the replacement) or with `start` and `stop`.
+    """
+    return SharedPatch(package, name, new, **kwargs)
+
+
+class SharedPatch:
+    """The patches `patch_shared` starts and stops together."""
+
+    def __init__(self, package: ModuleType, name: str, new: Any = mock.DEFAULT,
+                 **kwargs: Any) -> None:
+        self.package, self.name, self.new, self.kwargs = package, name, new, kwargs
+        self.patchers = []  # type: List[Any]
+
+    def start(self) -> Any:
+        parts = [self.package] + [
+            importlib.import_module("%s.%s" % (self.package.__name__, info.name))
+            for info in pkgutil.iter_modules(self.package.__path__)]
+        holders = [part for part in parts if self.name in vars(part)]
+        if not holders:
+            raise AttributeError("%s holds no %s" % (self.package.__name__, self.name))
+        original = vars(holders[0])[self.name]
+        value = mock.MagicMock(**self.kwargs) if self.new is mock.DEFAULT else self.new
+        try:
+            for part in holders:
+                if vars(part)[self.name] is original:
+                    patcher = mock.patch.object(part, self.name, value)
+                    patcher.start()
+                    self.patchers.append(patcher)
+        except BaseException:
+            self.stop()  # a start that fails leaves no part patched
+            raise
+        return value
+
+    def stop(self) -> None:
+        while self.patchers:
+            self.patchers.pop().stop()
+
+    def __enter__(self) -> Any:
+        return self.start()
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()

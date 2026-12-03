@@ -220,12 +220,18 @@ def unpaused(events: Sequence[Event], windows: Sequence[Tuple[float, float]]) ->
 
 
 def stale_generation(conn: Any, job: Job) -> bool:
-    """True for a job queued before its session's last ledger reset: its id is the one a
-    capture gave its range in an earlier generation (`jobs.segment_job_id`). Its range was
-    measured on a transcript since replaced, so it says nothing about the ledger now."""
+    """True for a job queued before its session's last ledger reset: the generation it
+    carries (`jobs.job_generation`) is below the ledger's, whatever its id, or for a job that
+    carries none (queued by 0.2.0), its id is the one a capture gave its range in an earlier
+    generation (`jobs.segment_job_id`). Its range was measured on a transcript since
+    replaced, so it says nothing about the ledger now."""
     session_id = job.session_id or ""
+    current = db.ledger_generation(conn, session_id)
+    carried = jobs.job_generation(job)
+    if carried is not None:
+        return carried < current
     return any(job.id == jobs.segment_job_id(session_id, job.start_offset, generation)
-               for generation in range(db.ledger_generation(conn, session_id)))
+               for generation in range(current))
 
 
 # `QUOTED_TYPES` (from `validate`): the candidate types whose quote the provenance check
@@ -980,6 +986,12 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     the session until this one is done or dropped, so the ledger never moves past a range that
     was not read. A job without a transcript path is skipped.
 
+    A commit moves the ledger only when it already reaches the job's start (`db.ledger_reach`:
+    committed work and the skips it reaches). Otherwise an earlier range is still outstanding,
+    such as one a reschedule hid from the worker's scan of the queue, and the job's range is
+    recorded as a skip (`db.ledger_skip_range`) that the ledger crosses once the work before it
+    commits, so no interleaving moves the ledger past a range that was not read.
+
     A job queued before its session's last ledger reset (`stale_generation`) is skipped as
     `stale-generation` and never moves the ledger, which now counts the bytes of the
     transcript that replaced its range: neither at its start nor at its commit, checked again
@@ -1034,15 +1046,17 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     above before any other checkout is sought) commits the ledger to the end of its range, so a
     later resume does not learn from that period. A pause found by a segment's apply ends the job
     there: that segment applies nothing, later segments are not run, and the ledger is not
-    committed. `RepoMismatch` is raised, with the ledger untouched, when the folder now resolves
-    to another repository and no other recorded checkout of the job's repository that is not
-    excluded by its root does.
+    committed; the job's range, never run again, is recorded as a skip, in the transaction that
+    marks the job as having applied all its work. `RepoMismatch` is
+    raised, with the ledger untouched, when the folder now resolves to another repository and no
+    other recorded checkout of the job's repository that is not excluded by its root does.
 
     A segment's apply records in the same transaction that this job applied part of its work,
-    and a commit that ends the job (of its range, or of a skip because of the repository) that
-    it applied all of it (`db.mark_job_applied`). So the worker can tell a job that stopped
-    after all its work from one that stopped partway, and both from one whose range other work
-    covered.
+    and a commit that ends the job (of its range, of a skip because of the repository, or of
+    its range recorded as a skip behind outstanding work or after a pause stopped it) that it
+    applied all of it (`db.mark_job_applied`). So the worker can tell a job that stopped
+    after all its work, which it never runs again, from one that stopped partway, and both
+    from one whose range other work covered.
     """
     if job.kind != "segment":
         raise ValueError("not a segment job")
@@ -1094,12 +1108,21 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
     committed = db.ledger_get(conn, session_id).offset
     start = max(job.start_offset, committed) if committed < end else job.start_offset
 
+    def advance(offset: int, record_id: Optional[str]) -> None:
+        """Commit the ledger to `offset` when it reaches the job's start (`db.ledger_reach`);
+        otherwise an earlier range is still outstanding, and the job's range is recorded as a
+        skip the ledger crosses once that work commits. Inside the caller's transaction."""
+        if db.ledger_reach(conn, session_id) >= job.start_offset:
+            db.ledger_commit(conn, session_id, offset, record_id)
+        else:
+            db.ledger_skip_range(conn, session_id, job.start_offset, offset)
+
     def commit(offset: int, record_id: Optional[str], *, excluded: bool = False) -> None:
         with db.transaction(conn):
             if not stale_generation(conn, job):  # a reset since leaves the new ledger alone
                 if excluded:
                     db.ledger_keep_skipped(conn, session_id, start, offset)
-                db.ledger_commit(conn, session_id, offset, record_id)
+                advance(offset, record_id)
             db.mark_job_applied(conn, job.id)
 
     def skipped_and_committed(reason: str) -> List[SegmentResult]:
@@ -1168,6 +1191,13 @@ def process_job(job: Job, deps: Deps) -> List[SegmentResult]:
         except _Excluded:
             return results + skipped_and_committed("excluded")
         if results[-1].reason == "paused":
+            # The job ends and its range is not run again: a skip the ledger crosses once the
+            # work before it commits, never a commit. The job's work is done, so the worker's
+            # recovery never runs it again (`db.mark_job_applied`).
+            with db.transaction(conn):
+                if not stale_generation(conn, job):
+                    db.ledger_skip_range(conn, session_id, job.start_offset, parsed.end_offset)
+                db.mark_job_applied(conn, job.id)
             log(deps.paths, "job-stopped", job=job.id, reason="paused")
             return results
     if not results:

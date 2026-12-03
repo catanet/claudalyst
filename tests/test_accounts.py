@@ -20,6 +20,16 @@ class AccountsTest(unittest.TestCase):
         self.default_root = self.home / ".claude"
         self.other_root = self.home / "acct-two"
 
+    def test_dir_option_names_a_folder_in_home_or_a_path(self):
+        named = self.home / ".claude-work"
+        named.mkdir()
+        (self.home / "work/.claude-b").mkdir(parents=True)
+        for value in ("claude-work", ".claude-work", "~/.claude-work", str(named), str(named) + "/"):
+            self.assertEqual(accounts.named_config_dir(value, self.home), str(named), value)
+        self.assertEqual(accounts.named_config_dir("~/work/.claude-b", self.home), str(self.home / "work/.claude-b"))
+        for value in ("", "claude-b", "~/missing", str(self.home / "missing")):
+            self.assertIsNone(accounts.named_config_dir(value, self.home), value)
+
     def test_env_var_wins(self):
         other = self.home / "acct-three"
         for scrub in ("1", ""):

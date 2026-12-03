@@ -286,7 +286,9 @@ def footer(home, limit, columns, roomy=False, compact=False):
         counts = "%d learned  %d edits  %d wait  %d run" % (
             sum(home["learnings"].values()), home["proposals"], home["waiting"], home["running"])
         latest = last_run(last)
-        budget = "  %d/%d left  ·  Last " % (home["left"], limit)
+        budget = "  %d/%d left · Last " % (home["left"], limit)
+        if width(budget) + width(latest) > columns:  # the last run's result stays in view
+            budget = "  %d left · Last " % home["left"]
         return [("class:scope", "  " + cell(counts, columns - 2)), ("", "\n"),
                 ("class:muted", cell(budget, columns)), ("class:title", cell(latest, columns - width(budget)))]
     fields = [

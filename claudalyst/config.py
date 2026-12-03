@@ -30,7 +30,7 @@ class Config:
     screen_effort: str = "low"
     write_model: str = "opus"
     write_effort: str = "medium"
-    hourly_job_budget: int = 6
+    hourly_job_budget: int = 60
     min_user_turns: int = 3
     limits: Limits = Limits()
     candidate_cap: int = 5
@@ -53,6 +53,7 @@ class Config:
     edits_confirm: str = "yes"
     personal_rules: str = "hold"
     git_exclude: str = "on"
+    credits: str = "pause"
 
 
 # Inclusive ranges of the integer settings. A value outside its range is ignored (the default
@@ -60,7 +61,7 @@ class Config:
 RANGES = {
     "max_workers": (1, 2),
     "candidate_cap": (1, MAX_CANDIDATES),
-    "hourly_job_budget": (1, 60),
+    "hourly_job_budget": (1, 120),
     "model_timeout_s": (30, 3600),
     "upkeep_interval_days": (1, 90),
     "min_user_turns": (0, 20),
@@ -83,6 +84,7 @@ CHOICES = {
     "edits_confirm": ("yes", "no", "propose"),
     "personal_rules": ("hold", "immediate"),
     "git_exclude": ("on", "off"),
+    "credits": ("pause", "use"),
 }  # type: Dict[str, Tuple[str, ...]]
 MEANINGS = {
     "shared_edits": (
@@ -99,6 +101,10 @@ MEANINGS = {
     "git_exclude": (
         "Whether Claudalyst adds its skill folders to the repository's local git exclude "
         "file: on = yes; off = never, you add the line yourself."),
+    "credits": (
+        "What learning does once your plan's 5-hour or weekly limit is reached and Claude Code "
+        "would bill extra usage (credits): pause = stops after the first call billed to credits "
+        "until that limit resets; use = keeps learning on credits and ends a pause."),
 }  # type: Dict[str, str]
 INITIALIZED = "initialized"  # the `config.json` key `config set` and `init` write
 

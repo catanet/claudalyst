@@ -1,4 +1,5 @@
 import unittest
+from typing import Any, Dict
 
 from claudalyst import explain, runner
 from tests.helpers import temp_env
@@ -25,7 +26,8 @@ class ExplainTest(unittest.TestCase):
 
     def test_wait_states_are_distinguishable(self):
         job = make_job("job", not_before=40)
-        options = dict(budget_left=1, budget_frees_at=None, earlier=False, cooldown_until=None)
+        options = dict(budget_left=1, budget_frees_at=None, earlier=False,
+                       cooldown_until=None)  # type: Dict[str, Any]
         states = set()
         for change in ({}, {"cooldown_until": 100}, {"earlier": True},
                        {"budget_left": 0, "budget_frees_at": 50}):

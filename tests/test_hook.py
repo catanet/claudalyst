@@ -5,6 +5,7 @@ import re
 import sqlite3
 import subprocess
 import sys
+import time
 import unittest
 from contextlib import ExitStack, closing
 from dataclasses import replace
@@ -15,6 +16,7 @@ from unittest import mock
 
 from claudalyst import (db, deliver, hook, items, jobs, lifetime, paths, transcript, upkeep_due,
                         worker)
+from claudalyst.accounts import Account
 from claudalyst.config import INITIALIZED, Config
 from claudalyst.identity import Repo, resolve_repo
 from claudalyst.locks import Lock
@@ -154,7 +156,7 @@ class TestSessionStart(HookCase):
                          (session, 0, path.stat().st_size))
         self.transcript(session, 2)
         with mock.patch.object(cli, "_cwd", return_value=str(repo)), \
-                mock.patch.object(cli, "spawn_detached", self.spawn):
+                mock.patch.object(cli.common, "spawn_detached", self.spawn):
             self.assertEqual(cli.main(["capture", "--session", session], self.te.env, io.StringIO()), 0)
         self.assertIn((repo_id, first["end_offset"], path.stat().st_size),
                       [(j["repo_id"], j["start_offset"], j["end_offset"]) for j in self.pending()])
@@ -875,6 +877,27 @@ class TestCapture(HookCase):
                                   (first["end_offset"], complete_size(path))])
         self.assertEqual(self.enqueued_offset("s1"), complete_size(path))
 
+    def test_a_range_closed_before_its_capture_recorded_it_never_hides_the_next(self) -> None:
+        """The worker closed the job of a capture that stopped before its ledger write: the
+        next range is queued past it, under its own id, and learned."""
+        repo, _ = self.repo("a")
+        path = self.transcript("s1", 2)
+        payload = self.payload(repo, "s1", path)
+        self.capture(payload)
+        (first,) = self.pending()
+        with closing(self.te.conn()) as conn:  # the commit after the publish never happened
+            conn.execute("UPDATE ledger SET enqueued_offset = 0 WHERE session_id = 's1'")
+        worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
+        with open(str(path), "a", encoding="utf-8") as handle:
+            handle.write('{"type": "user", "n": 9}\n')
+        self.capture(payload, "session-end")
+        (job,) = self.pending()
+        self.assertEqual((job["start_offset"], job["end_offset"]),
+                         (first["end_offset"], complete_size(path)))
+        worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
+        with closing(self.te.conn()) as conn:
+            self.assertEqual(db.ledger_get(conn, "s1").offset, complete_size(path))
+
     def test_a_capture_that_adds_nothing_beyond_a_queued_range_only_repairs_the_ledger(self) -> None:
         repo, _ = self.repo("a")
         payload = self.payload(repo, "s1", self.transcript("s1", 2))
@@ -885,6 +908,70 @@ class TestCapture(HookCase):
         self.capture(payload, "session-end")
         self.assertEqual(len(self.pending()), 1)
         self.assertEqual(self.enqueued_offset("s1"), first["end_offset"])
+
+    def test_an_excluded_capture_never_skips_a_range_published_before_its_commit(self) -> None:
+        """The skip starts past the published range, so the ledger cannot cross that range
+        before its job commits, whatever the worker's scan of the queue misses."""
+        repo, _ = self.repo("a")
+        path = self.transcript("s1", 2)
+        payload = self.payload(repo, "s1", path)
+        self.capture(payload)
+        with closing(self.te.conn()) as conn:  # the commit after the publish never happened
+            conn.execute("UPDATE ledger SET enqueued_offset = 0 WHERE session_id = 's1'")
+        with open(str(path), "a", encoding="utf-8") as handle:  # typed while excluded
+            handle.write('{"type": "user", "n": 9}\n')
+        excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
+        self.capture(payload, ctx=excluded)
+        with closing(self.te.conn()) as conn:
+            self.assertEqual(db.ledger_reach(conn, "s1"), 0)
+            self.assertEqual(db.ledger_get(conn, "s1").enqueued_offset, complete_size(path))
+
+    def test_an_excluded_capture_keeps_a_shorter_file_below_a_published_range_skipped(
+            self) -> None:
+        """A file that replaced the transcript below a range a capture published and stopped
+        before recording is below the enqueued offset, as it would be had the capture recorded
+        it: an excluded capture keeps what it holds skipped, so a shrink reset never queues it."""
+        repo, _ = self.repo("a")
+        path = self.transcript("s1", 4)
+        payload = self.payload(repo, "s1", path)
+        self.capture(payload)
+        (first,) = self.pending()
+        with closing(self.te.conn()) as conn:  # the commit after the publish never happened
+            conn.execute("UPDATE ledger SET enqueued_offset = 0 WHERE session_id = 's1'")
+        path.write_text('{"type": "user", "n": 9}\n', encoding="utf-8")  # typed while excluded
+        shorter = complete_size(path)
+        excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
+        self.capture(payload, ctx=excluded)
+        with closing(self.te.conn()) as conn:
+            self.assertEqual(db.ledger_get(conn, "s1").enqueued_offset, first["end_offset"])
+            self.assertEqual(db.ledger_skipped_within(conn, "s1", shorter), shorter)
+
+    def test_an_excluded_capture_that_cannot_check_the_queue_keeps_the_range_outstanding(
+            self) -> None:
+        repo, _ = self.repo("a")
+        path = self.transcript("s1", 2)
+        payload = self.payload(repo, "s1", path)
+        self.capture(payload)
+        (first,) = self.pending()
+        with closing(self.te.conn()) as conn:  # the commit after the publish never happened
+            conn.execute("UPDATE ledger SET enqueued_offset = 0 WHERE session_id = 's1'")
+        with open(str(path), "a", encoding="utf-8") as handle:  # typed while excluded
+            handle.write('{"type": "user", "n": 9}\n')
+
+        def unreadable(paths: Any, job_id: str, missed: Optional[List[Path]] = None) -> None:
+            if missed is not None:
+                missed.append(paths.jobs_pending / (job_id + ".json"))
+
+        excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
+        with mock.patch.object(jobs, "find_queued", unreadable):
+            self.capture(payload, ctx=excluded)
+        with closing(self.te.conn()) as conn:
+            self.assertEqual(db.ledger_reach(conn, "s1"), 0)
+        self.capture(payload)  # included again, the queue readable: nothing typed while excluded
+        self.assertEqual([j["id"] for j in self.pending()], [first["id"]])
+        with closing(self.te.conn()) as conn:
+            self.assertEqual(db.ledger_reach(conn, "s1"), 0)
+            self.assertEqual(db.ledger_get(conn, "s1").enqueued_offset, complete_size(path))
 
     def test_shrunk_transcript_queues_one_job_and_the_worker_repairs_the_ledger(self) -> None:
         repo, _ = self.repo("a")
@@ -907,6 +994,80 @@ class TestCapture(HookCase):
         self.capture(payload, "session-end")
         (job,) = self.pending()
         self.assertEqual((job["start_offset"], job["end_offset"]), (0, complete_size(path)))
+
+    def moot_shrink(self) -> Tuple[dict, dict, Path]:
+        """The payload of session s1, the shrink report a capture queued for it, and its
+        transcript, which then grew back past the report's offset before any worker ran."""
+        repo, _ = self.repo("a")
+        payload = self.payload(repo, "s1", self.transcript("s1", 5))
+        self.capture(payload)
+        with closing(self.te.conn()) as conn:
+            db.ledger_commit(conn, "s1", self.enqueued_offset("s1"), None)
+        self.transcript("s1", 2)
+        self.now += 100.0
+        self.capture(payload)
+        (shrink,) = [j for j in self.pending() if j["end_offset"] < j["start_offset"]]
+        return payload, shrink, self.transcript("s1", 7)
+
+    def test_a_range_queued_where_a_moot_shrink_was_reported_is_learned_under_its_id(
+            self) -> None:
+        payload, shrink, path = self.moot_shrink()
+        worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
+        self.capture(payload, "session-end")
+        (grown,) = self.pending()
+        self.assertEqual(grown["id"], shrink["id"])  # the closed shrink job's id
+        worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
+        with closing(self.te.conn()) as conn:  # learned, never closed as already finished
+            self.assertEqual(db.ledger_get(conn, "s1").offset, complete_size(path))
+
+    def test_a_range_under_a_moot_shrink_reports_id_is_recovered_once_its_worker_stopped(
+            self) -> None:
+        payload, shrink, path = self.moot_shrink()
+        worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
+        self.capture(payload, "session-end")
+        # Claimed by a worker that stopped before its run began, long ago.
+        claimed = jobs.claim(self.te.paths, shrink["account"], self.now)
+        self.assertEqual(claimed.job.id if claimed else None, shrink["id"])
+        worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
+        with closing(self.te.conn()) as conn:  # put back by recovery and learned
+            self.assertEqual(db.ledger_get(conn, "s1").offset, complete_size(path))
+
+    def test_a_shrink_report_takes_no_budget_and_its_ids_next_range_is_budgeted_alone(
+            self) -> None:
+        payload, shrink, _ = self.moot_shrink()
+        cfg = replace(Config(), hourly_job_budget=1)
+        with closing(self.te.conn()) as conn:  # the hour's one place is taken
+            db.run_started(conn, "other", shrink["account"], None, time.time())
+        worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]),
+                          cfg=cfg)
+        self.assertEqual(self.pending(), [])
+        with closing(self.te.conn()) as conn:
+            self.assertIsNone(conn.execute("SELECT 1 FROM runs WHERE job_id = ?",
+                                           (shrink["id"],)).fetchone())
+        self.capture(payload, "session-end")
+        worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]),
+                          cfg=cfg)
+        self.assertEqual([j["id"] for j in self.pending()], [shrink["id"]])  # no place left
+
+    def test_a_pause_while_a_shrink_report_holds_its_id_queues_the_range_before_it(
+            self) -> None:
+        """Queued under a generated id with its generation, and the enqueued offset moved past
+        it, where a resume starts its skip; then the worker commits the range."""
+        payload, shrink, path = self.moot_shrink()
+        with closing(self.te.conn()) as conn:
+            job, why = hook.enqueue_segment(
+                self.ctx(), conn, "pause", Account(shrink["account"], None, None),
+                resolve_repo(payload["cwd"]), payload["cwd"], "s1", str(path), None,
+                before_pause=True)
+        self.assertIsNone(why)
+        assert job is not None
+        self.assertNotEqual(job.id, shrink["id"])
+        self.assertEqual((job.start_offset, job.end_offset, job.payload["generation"]),
+                         (shrink["start_offset"], complete_size(path), 0))
+        self.assertEqual(self.enqueued_offset("s1"), complete_size(path))
+        worker.run_worker(self.te.paths, self.te.env, "default", runner=ScriptedRunner([]))
+        with closing(self.te.conn()) as conn:
+            self.assertEqual(db.ledger_get(conn, "s1").offset, complete_size(path))
 
     def test_the_first_range_after_a_shrink_has_its_own_job_id_and_still_dedupes(self) -> None:
         repo, _ = self.repo("a")

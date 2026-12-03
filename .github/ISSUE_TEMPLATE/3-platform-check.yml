@@ -1,0 +1,57 @@
+name: Platform check
+description: Report the result of a spikes/ checklist on a platform that is not verified yet.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        macOS and native Windows are not verified yet. Pick one checklist in [`spikes/`](https://github.com/catanet/claudalyst/tree/main/spikes), run it as it describes, and report what you saw, failures included.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - macOS on Apple silicon
+        - macOS on Intel
+        - Windows, native
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: checklist
+    attributes:
+      label: Checklist
+      options:
+        - S1 hook invocation
+        - S2 detached worker
+        - S3 print mode
+        - S4 skill sync
+        - S5 transcript records
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: Claudalyst, Claude Code, Python and SQLite.
+      placeholder: claudalyst 0.3.0, Claude Code 2.1.304, Python 3.12.4, SQLite 3.45.3
+    validations:
+      required: true
+
+  - type: textarea
+    id: results
+    attributes:
+      label: Results
+      description: Each step's result, pass or fail, with what you saw when it failed.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: private
+    attributes:
+      label: Before you submit
+      options:
+        - label: The results hold no transcript content, private learned items, secrets or home paths.
+          required: true

@@ -449,9 +449,9 @@ class DbTests(unittest.TestCase):
         db.ledger_commit(self.conn, "s1", 50, "r50")
         entry = db.ledger_get(self.conn, "s1")
         self.assertEqual((entry.offset, entry.record_id), (100, "r100"))
-        db.ledger_mark_enqueued(self.conn, "s1", 80)
-        db.ledger_mark_enqueued(self.conn, "s1", 60)
-        self.assertEqual(db.ledger_get(self.conn, "s1").enqueued_offset, 80)
+        db.ledger_mark_enqueued(self.conn, "s1", 180)
+        db.ledger_mark_enqueued(self.conn, "s1", 160)
+        self.assertEqual(db.ledger_get(self.conn, "s1").enqueued_offset, 180)
         self.assertEqual(db.ledger_get(self.conn, "s1").offset, 100)
         db.ledger_reset(self.conn, "s1", 10)
         entry = db.ledger_get(self.conn, "s1")
@@ -483,6 +483,17 @@ class DbTests(unittest.TestCase):
         self.assertEqual(db.ledger_get(self.conn, "s1").offset, 300)
         db.ledger_skip_range(self.conn, "s1", 100, 250)  # already committed: nothing to record
         self.assertIsNone(db.meta_get(self.conn, db.LEDGER_SKIPS_PREFIX + "s1"))
+
+    def test_a_row_left_enqueued_below_its_committed_offset_reads_as_enqueued_there(self):
+        self.conn.execute("INSERT INTO ledger (session_id, offset, record_id, enqueued_offset) "
+                          "VALUES ('s1', 100, NULL, 0)")  # as an earlier version could leave it
+        self.assertEqual(db.ledger_get(self.conn, "s1").enqueued_offset, 100)
+
+    def test_a_range_done_counts_as_enqueued_though_its_capture_never_recorded_it(self):
+        db.ledger_commit(self.conn, "s1", 100, "r100")
+        self.assertEqual(db.ledger_get(self.conn, "s1").enqueued_offset, 100)
+        db.ledger_skip_range(self.conn, "s1", 150, 200)  # processed with earlier work out
+        self.assertEqual(db.ledger_get(self.conn, "s1").enqueued_offset, 200)
 
     def test_a_shrink_restarts_past_the_skipped_bytes_the_shorter_file_holds(self):
         db.ledger_mark_enqueued(self.conn, "s1", 100)

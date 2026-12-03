@@ -7,7 +7,7 @@ paths:
 ---
 
 Name the changed behavior, the reachable input and the wrong result. Cite the rule in
-CODING_GUIDELINES.md or SECURITY.md, or the test, that defines the expected result.
+CODING_GUIDELINES.md, SECURITY.md or ARCHITECTURE.md, or the test, that defines the expected result.
 
 Check each change against the trust boundaries in CODING_GUIDELINES.md section 1:
 
@@ -20,5 +20,6 @@ Check each change against the trust boundaries in CODING_GUIDELINES.md section 1
 A hook must never call a model, block, or print anything but the session-start context.
 Logs hold reason codes, never content.
 
-Accept documented behavior and the decisions listed in the accepted-design instruction.
+Accept documented behavior and the decisions listed in the accepted-design and accepted-pause
+instructions.
 Report a contradiction, or an exception whose preconditions no longer hold.

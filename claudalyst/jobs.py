@@ -22,7 +22,8 @@ _PENDING_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.json$")
 _RUNNING_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.[0-9a-f]{32}\.json$")
 _MOVING_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.[0-9a-f]{32}\.moving$")
 _NAME_RE = {"pending": _PENDING_NAME, "running": _RUNNING_NAME, "moving": _MOVING_NAME}
-MAX_NOT_BEFORE_AHEAD_S = 86400.0
+# Room for a weekly usage limit's reset (`runner.MAX_RETRY_AFTER`), with a day to spare.
+MAX_NOT_BEFORE_AHEAD_S = 8 * 86400.0
 
 
 @dataclass
@@ -56,12 +57,27 @@ def segment_job_id(session_id: str, start_offset: int, generation: int = 0) -> s
     """The id of the segment job for a session's range starting at `start_offset`: the same
     range always has the same id, so a capture repeated after a crash finds its own job.
     `generation` counts the session's ledger resets, so that the range from the start of a
-    transcript that shrank does not take the id of the first job."""
+    transcript that shrank does not take the id of the first job. A job that reports a shrink
+    has the id of the range from the same offset, which the worker records no run for
+    (`worker.common._shrink_report`), and the run 0.2.0 records for one is no receipt
+    (`worker.common._legacy_shrink_run`), so the range later queued under that id runs. A
+    capture queued while that id is taken in pending/ gets a generated one (`enqueue`): which
+    generation a job belongs to is read from its payload (`job_generation`), and from its id
+    only for a job that carries none."""
     text = "%s:%d" % (session_id, start_offset)
     if generation:
         text += ":%d" % generation
     digest = hashlib.sha256(text.encode("utf-8", errors="surrogateescape")).hexdigest()
     return "seg-" + digest[:32]
+
+
+def job_generation(job: Job) -> Optional[int]:
+    """The ledger generation a capture measured a segment job's range under (its payload's
+    `generation`), which every requeue, recovery and fresh id keeps, as they keep the payload.
+    None for a job that carries none, queued by 0.2.0 or before this field, or a value that
+    is not a non-negative int: its id then tells (`segment_job_id`)."""
+    value = job.payload.get("generation")
+    return value if isinstance(value, int) and _is_int(value) and value >= 0 else None
 
 
 def new_job_id(now: Optional[float] = None) -> str:
@@ -156,13 +172,20 @@ def _set_aside(paths: StorePaths, path: Path, why: str) -> None:
     log(paths, "job_unreadable", reason=why)
 
 
-def _list(paths: StorePaths, folder: Path, kind: str, repair: bool = True) -> List[Path]:
+def _list(paths: StorePaths, folder: Path, kind: str, repair: bool = True,
+          missed: Optional[List[Path]] = None) -> List[Path]:
     """Regular files of the right shape for this folder. A *.json file with any other
-    name is set aside; a link, FIFO, temporary or foreign file is never opened."""
+    name is set aside; a link, FIFO, temporary or foreign file is never opened. A folder or
+    file that cannot be read now is skipped, and added to `missed` when given; a file moved
+    away meanwhile is skipped only."""
     found = []
     try:
         names = sorted(folder.iterdir())
+    except FileNotFoundError:
+        return []
     except OSError:
+        if missed is not None:
+            missed.append(folder)
         return []
     suffix = ".moving" if kind == "moving" else ".json"
     for p in names:
@@ -171,7 +194,11 @@ def _list(paths: StorePaths, folder: Path, kind: str, repair: bool = True) -> Li
         try:
             if not stat.S_ISREG(os.lstat(str(p)).st_mode):
                 continue
+        except FileNotFoundError:
+            continue
         except OSError:
+            if missed is not None:
+                missed.append(p)
             continue
         if _NAME_RE[kind].match(p.name):
             found.append(p)
@@ -180,16 +207,22 @@ def _list(paths: StorePaths, folder: Path, kind: str, repair: bool = True) -> Li
     return found
 
 
-def _scan(paths: StorePaths, folder: Path, kind: str, repair: bool = True) -> Iterator[Tuple[Path, Job]]:
+def _scan(paths: StorePaths, folder: Path, kind: str, repair: bool = True,
+          missed: Optional[List[Path]] = None) -> Iterator[Tuple[Path, Job]]:
     """Yield (path, job) for each valid job file. A file with bad content is set aside;
-    one that cannot be read right now is skipped and left for the next round."""
-    for path in _list(paths, folder, kind, repair):
+    one that cannot be read right now is skipped and left for the next round, and added to
+    `missed` when given (`_list`)."""
+    for path in _list(paths, folder, kind, repair, missed):
         try:
             yield path, _load(path, check_name=kind != "moving")
         except ValueError as exc:  # includes JSON and encoding errors
             if repair:
                 _set_aside(paths, path, type(exc).__name__)
+        except FileNotFoundError:
+            continue
         except OSError:
+            if missed is not None:
+                missed.append(path)
             continue
 
 
@@ -326,7 +359,8 @@ def _move_to_pending(paths: StorePaths, held: Path, job: Job) -> Optional[Path]:
 def reclaim_stale(paths: StorePaths, now: float, max_age_s: float,
                   max_attempts: Optional[int] = None,
                   on_drop: Optional[Callable[[Job], None]] = None,
-                  is_final: Optional[Callable[[Job], bool]] = None) -> int:
+                  is_final: Optional[Callable[[Job], bool]] = None,
+                  is_free: Optional[Callable[[Job], bool]] = None) -> int:
     """Return running jobs older than max_age_s to pending/, counting an attempt for
     each; with max_attempts, a job that exceeds it is dropped. An owned (.moving) file
     in running/ older than max_age_s is recovered the same way. An owned file in pending/
@@ -339,7 +373,8 @@ def reclaim_stale(paths: StorePaths, now: float, max_age_s: float,
     Returns how many were put back. now is the caller's clock, the same one claim() was
     given; owned and temporary files are stamped and judged with the wall clock.
 
-    A job that `is_final` recognizes is removed without using another attempt.
+    A job that `is_final` recognizes is removed without using another attempt, and one that
+    `is_free` recognizes (its last try ended at the usage limit) is put back without one.
     `on_drop` records a drop's outcome before the job's last file is removed; when it
     raises, the file stays owned, and a later call recovers it and drops it again, so
     `on_drop` must be idempotent."""
@@ -388,7 +423,7 @@ def reclaim_stale(paths: StorePaths, now: float, max_age_s: float,
                 except OSError:
                     continue
             job.not_before = min(job.not_before, now)
-        else:
+        elif is_free is None or not is_free(job):
             job.attempts += 1
         if not rescheduling and max_attempts is not None and job.attempts > max_attempts:
             if _queued_besides(paths, job.id, held, other_file=True):  # the copy runs, and decides the drop
@@ -459,13 +494,41 @@ def drop(paths: StorePaths, c: Claimed, reason: str) -> bool:
     return True
 
 
-def queued_jobs(paths: StorePaths, account: Optional[str]) -> List[Tuple[str, Job]]:
+def queued_jobs(paths: StorePaths, account: Optional[str],
+                strict: bool = False) -> List[Tuple[str, Job]]:
+    """The account's queued jobs as ("pending" or "running", job), oldest first. A file that
+    cannot be read now is left out (`queue_scan`), or with strict raises OSError."""
+    found, whole = queue_scan(paths, account)
+    if strict and not whole:
+        raise OSError("the queue could not be read in full")
+    return found
+
+
+def queue_scan(paths: StorePaths, account: Optional[str], moving: bool = False,
+               stamps: Optional[Dict[str, float]] = None
+               ) -> Tuple[List[Tuple[str, Job]], bool]:
+    """The account's queued jobs (`queued_jobs`), and whether the whole queue was read. A
+    folder or job file that cannot be read now may hold a job of the account, so the list is
+    then incomplete: what it holds is known, and it never shows the queue empty. A job held
+    in a `.moving` file, by a reschedule in progress or one that was interrupted, counts as
+    running, or with `moving` as "moving", told apart from a running claim. Each job shows
+    once, where the scan last found it (`_scan_order`). With `stamps`, a job shown in a claim
+    file (running, or `.moving` in either folder) gets that file's time: the claim, or the
+    last stamp of its worker or of `_own`, so the file is recovered once older than its age
+    (`reclaim_stale`); 0 when that time cannot be read now."""
     found = {}
+    missed = []  # type: List[Path]
     for folder, kind in _scan_order(paths) + ((paths.jobs_running, "running"),):
-        for _, job in _scan(paths, folder, kind, repair=False):
+        state = kind if kind == "pending" or (moving and kind == "moving") else "running"
+        for path, job in _scan(paths, folder, kind, repair=False, missed=missed):
             if account is None or account == job.account:
-                found[job.id] = ("pending" if kind == "pending" else "running", job)
-    return sorted(found.values(), key=lambda entry: (entry[1].created, entry[1].id))
+                found[job.id] = (state, job)
+                if stamps is not None and kind != "pending":
+                    try:
+                        stamps[job.id] = os.lstat(str(path)).st_mtime
+                    except OSError:
+                        stamps[job.id] = 0.0  # moved on meanwhile: a worker looks now
+    return sorted(found.values(), key=lambda entry: (entry[1].created, entry[1].id)), not missed
 
 
 def retry_now(paths: StorePaths, job_id: str, now: float) -> bool:
@@ -483,27 +546,50 @@ def retry_now(paths: StorePaths, job_id: str, now: float) -> bool:
         return False
 
 
-def find_queued(paths: StorePaths, job_id: str) -> Optional[Job]:
-    """The job with this id when it is pending, being moved or running, else None."""
-    for folder, how in _scan_order(paths):
-        for _p, job in _scan(paths, folder, how):
+def find_queued(paths: StorePaths, job_id: str,
+                missed: Optional[List[Path]] = None) -> Optional[Job]:
+    """The job with this id when it is pending, being moved or running, else None. The
+    folders are scanned running, moving, pending, moving and running again: every move a job
+    makes (requeued from running, rewritten in pending by `retry_now`, claimed from pending)
+    goes from a folder the scan reads to one it reads later, so a job that makes one move
+    during the scan is still seen.
+    A folder or file that cannot be read now, which may hold that job, is added to `missed`:
+    a `.moving` file (its content's id is not bound to its name) or a pending or running file
+    named for this id. A pending or running file named for another id never holds it, as
+    `_load` refuses a name that differs from the id inside, so it is not added."""
+    unread = []  # type: List[Path]
+    again = ((paths.jobs_pending, "moving"), (paths.jobs_running, "running"))
+    for folder, how in _scan_order(paths) + again:
+        for _p, job in _scan(paths, folder, how, missed=unread):
             if job.id == job_id:
                 return job
+    if missed is not None:
+        missed.extend(path for path in unread if _id_of(path) == job_id
+                      or not (_PENDING_NAME.match(path.name) or _RUNNING_NAME.match(path.name)))
     return None
 
 
 def has_pending_file(paths: StorePaths) -> bool:
-    """True when the pending folder holds a job file of any account. It stops at the first
-    one and reads, sorts and sets aside nothing, so its cost does not grow with the backlog;
-    the account is not in the file name, so a worker it starts may find nothing of its own."""
-    try:
-        with os.scandir(str(paths.jobs_pending)) as entries:
-            for entry in entries:
-                if ((_PENDING_NAME.match(entry.name) or _MOVING_NAME.match(entry.name))
-                        and entry.is_file(follow_symlinks=False)):
-                    return True
-    except OSError:
-        return False
+    """True when the queue holds a job file of any account: one pending, or one held in a
+    claim file (running, or `.moving` in either folder), such as one whose requeue failed, which
+    only a worker's recovery puts back (`reclaim_stale`, which judges its age and owner). It
+    stops at the first one and reads, sorts and sets aside nothing, so its cost does not grow
+    with the backlog; the account is not in the file name, so a worker it starts may find
+    nothing of its own."""
+    for folder, names in ((paths.jobs_pending, (_PENDING_NAME, _MOVING_NAME)),
+                          (paths.jobs_running, (_RUNNING_NAME, _MOVING_NAME))):
+        try:
+            with os.scandir(str(folder)) as entries:
+                for entry in entries:
+                    if not any(name.fullmatch(entry.name) for name in names):
+                        continue
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            return True
+                    except OSError:
+                        continue  # this entry cannot be told now: the next may still count
+        except OSError:
+            continue
     return False
 
 
@@ -568,14 +654,15 @@ def has_pending_any(paths: StorePaths, kind: str, key: str) -> bool:
 
 
 def earlier_jobs(paths: StorePaths, session_id: str, start_offset: int,
-                 exclude_id: str) -> List[Job]:
+                 exclude_id: str, missed: Optional[List[Path]] = None) -> List[Job]:
     """The other jobs of this session that start before start_offset and are running, being
     moved or pending. The folders are scanned running, moving, pending and running again, so
     a job that goes back to the queue during the scan is still seen, and so is one claimed
-    during the pending pass."""
+    during the pending pass. A file that cannot be read now, which may hold such a job, is
+    added to `missed`."""
     found = {}  # type: Dict[str, Job]
     for folder, how in _scan_order(paths) + ((paths.jobs_running, "running"),):
-        for _p, job in _scan(paths, folder, how):
+        for _p, job in _scan(paths, folder, how, missed=missed):
             if (job.session_id == session_id and job.id != exclude_id
                     and job.start_offset < start_offset):
                 found.setdefault(job.id, job)

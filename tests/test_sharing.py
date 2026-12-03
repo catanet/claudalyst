@@ -6,8 +6,8 @@ from claudalyst.condense import condense
 from claudalyst.config import Config, Limits
 from tests.fixtures.sessions import CORRECTION, control_correction
 from tests.helpers import temp_env
-from tests.test_pipeline import (PipelineCase, SKILL_BODY, candidate, create_op, procedure,
-                                 screen_answer, write_answer)
+from tests.pipeline_support import (PipelineCase, SKILL_BODY, candidate, create_op, procedure,
+                                    screen_answer, write_answer)
 
 OTHER = "repo-other"
 CANARY = "zq7canary"

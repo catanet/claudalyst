@@ -43,6 +43,25 @@ def _key_for_root(root: str, home: Path) -> str:
     return DEFAULT if _same(root, _default_root(home)) else root
 
 
+def named_config_dir(value: str, home: Path) -> Optional[str]:
+    """The configuration folder `--dir` names, or None when it is not an existing folder. A
+    bare name is a folder in the home folder, with or without its leading dot: `claude-work` and
+    `.claude-work` both name `~/.claude-work`. A value with a slash, `.` or a leading `~/` is a
+    path. A path with a `..` part is refused: after a link it names another folder than its
+    spelling does. The launcher applies the same rule before it reads the folder's install
+    record."""
+    if ".." in value.split("/"):
+        return None
+    if value == "~" or value.startswith("~/"):
+        value = str(home) + value[1:]
+    elif value and "/" not in value and value not in (".", ".."):
+        value = str(Path(home) / (value if value.startswith(".") else "." + value))
+    if not value:
+        return None
+    folder = _normalize(value)
+    return folder if os.path.isdir(folder) else None
+
+
 def config_root_from_transcript(transcript_path: str) -> Optional[str]:
     """The folder above projects/<slug>/<file>.jsonl, or None."""
     if not transcript_path or not os.path.isabs(transcript_path):

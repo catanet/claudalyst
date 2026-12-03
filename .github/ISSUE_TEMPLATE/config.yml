@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/catanet/claudalyst/security/policy
+    about: Report it privately, as the security policy describes. Never in a public issue.
+  - name: Read the documentation
+    url: https://github.com/catanet/claudalyst#readme
+    about: Installing, first steps, accounts, settings and commands.

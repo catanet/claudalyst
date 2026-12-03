@@ -24,7 +24,7 @@ SETTING_COLUMNS = (display.Column("Group", "heading", 8, 84), display.Column("Se
                    display.Column("Value", "accent", 17, 24), display.Column("Purpose", "muted", 42, 74))
 SETTING_GROUPS = (
     ("Models", ("screen_model", "screen_effort", "write_model", "write_effort", "model_timeout_s")),
-    ("Pace", ("hourly_job_budget", "max_workers", "reclaim_minutes")),
+    ("Pace", ("hourly_job_budget", "credits", "max_workers", "reclaim_minutes")),
     ("Learning", ("min_user_turns", "candidate_cap", "candidates_elsewhere_max", "readme_chars", "exclude_globs")),
     ("Rules", ("personal_rules", "user_rule_budget", "repo_rule_budget", "rule_stale_days")),
     ("Skills", ("prefix", "max_skills_per_repo", "trigger_test", "shared_edits", "edits_confirm", "git_exclude",
@@ -42,7 +42,7 @@ SETTING_LABELS = {
     "rule_stale_days": "Rule goes stale", "prefix": "Skill folder prefix",
     "max_skills_per_repo": "Skills per repository", "trigger_test": "Check skill triggers",
     "shared_edits": "Edits to shared skills", "edits_confirm": "Review skill edits",
-    "git_exclude": "Hide skill folders from Git",
+    "git_exclude": "Hide skill folders from Git", "credits": "At a plan limit",
     "unconfirmed_skill_stale_days": "Unconfirmed skill stale",
     "confirmed_skill_stale_days": "Confirmed skill stale", "upkeep_interval_days": "Upkeep interval",
 }
@@ -76,6 +76,7 @@ SETTING_PURPOSES = {
     "edits_confirm": "Decide how skill edits are reviewed",
     "personal_rules": "When everywhere rules take effect",
     "git_exclude": "Hide learned skill folders from Git",
+    "credits": "Pause or use credits at a plan limit",
     "limits.reply": "Characters retained from a reply",
     "limits.command": "Characters retained from a command",
     "limits.command_run": "Command records retained together",
@@ -93,7 +94,8 @@ def summary(ui, ctx):
         "Learnings  %s | %d proposed edits" % (counts or "None yet", home["proposals"]),
         "Queue      %d waiting, %d running" % (home["waiting"], home["running"]),
         "Last run   " + (last["started"] + "  " + last["outcome"] if last else "None yet"),
-        "Limits     %d of %d jobs left this hour" % (home["left"], ctx.cfg.hourly_job_budget),
+        "Limits     %d of %d jobs left this hour" % (home["left"], home["limit"]) +
+        ("  ·  Plan " + home["plan"] if home["plan"] else ""),
         "Learning   " + ("Paused" if home["paused"] else "On") +
         (" | Settings chosen" if home["initialized"] else " | Setup available")])
     return home
@@ -114,6 +116,8 @@ def home_options(home):
         work = "%d queued, %d running" % (home["waiting"], home["running"])
     else:
         work = "Idle, last run " + display.last_run(home["last_run"]) if home["last_run"] else "Nothing has run yet"
+    if home["plan"]:
+        work += ", plan " + home["plan"].replace("  ·  ", ", ")
     return [
         ("browse", "Browse learnings", learned),
         ("queue", "Queue and runs", work),
@@ -139,7 +143,11 @@ def launch(ctx, job_id=None) -> LaunchResult:
     slot = min((r["budget_frees_at"] or 0 for r in view.rows
                 if r["state"] == "pending" and (job_id is None or r["id"] == job_id)),
                default=view.frees_at or 0)
-    eligible = max(view.cooldown or 0, slot)
+    held = view.held or 0
+    eligible = max(view.cooldown or 0, held, slot)
+    if eligible > now and eligible == held:
+        return LaunchResult(True, "Paused after a call billed to credits until %s. Set credits to "
+                                  "use to keep learning on credits now." % explain.clock(held))
     if eligible > now:
         limit = "usage limit" if eligible == view.cooldown else "hourly limit"
         message = "Earliest eligible time under the %s is %s. %s" % (limit, explain.clock(eligible), wake)
@@ -535,7 +543,7 @@ def start(ui, ctx) -> bool:
     result = launch(ctx)
     if result.started:
         ui.line("%s It uses your Claude plan. %d of %d jobs left this hour." % (
-            result.message, view.left, ctx.cfg.hourly_job_budget))
+            result.message, view.left, view.limit))
     else:
         ui.line(result.message)
     return result.started
@@ -564,7 +572,12 @@ def job_subject(job):
 
 
 def queue_rows(ui, view):
-    """The plain `queue` output: what waits, then what ran, each table under its own header."""
+    """The plain `queue` output: the plan's usage, what waits, then what ran, each table under its
+    own header."""
+    plan = explain.plan_usage(view.usage, time.time())
+    if plan:
+        ui.line("Plan usage  " + plan)
+        ui.line("")
     ui.line("Queued")
     if view.rows:
         ui.table(("Kind", "Status", "Queued", "For", "Job"),
@@ -588,19 +601,25 @@ def queue_screen(ui, ctx):
     initial = None
     find = Find()
     active, recent = {}, {}
+    shown = None  # the view last drawn: Run and Retry end only the usage-limit wait it showed
 
     def snapshot():
-        nonlocal active, recent
-        view = data.queue(ctx, time.time())
+        nonlocal active, recent, shown
+        view = shown = data.queue(ctx, time.time())
         active = {r["id"]: r for r in view.rows}
         recent = {r["id"]: r for r in view.recent if r["id"] not in active}
         pending = any(r["state"] == "pending" for r in view.rows)
         rows = [(key, job_row(r)) for key, r in active.items()]  # type: list
         rows.extend((key, run_row(r)) for key, r in recent.items())
         caption = "%d queued  ·  %d recent runs  ·  %d of %d jobs left this hour" % (
-            len(active), len(recent), view.left, ctx.cfg.hourly_job_budget)
+            len(active), len(recent), view.left, view.limit)
         if view.others:
             caption += "  ·  %d in other accounts" % view.others
+        plan = explain.plan_usage(view.usage, time.time(), resets=False)
+        if plan:
+            caption += "  ·  Plan " + plan
+        if view.lock_failed:
+            caption += "  ·  " + explain.reason("os-lock-failed")
         actions = [("run", "Run queued jobs now")] if pending else []
         return rows, options(*actions, ("limit", "Change hourly limit"), BACK), caption
 
@@ -626,17 +645,18 @@ def queue_screen(ui, ctx):
             return
         with suppress(Back):
             if action == "run":
-                data.run_now(ctx)
+                data.run_now(ctx, shown)
                 ui.line(launch(ctx).message)
             elif action == "limit":
                 set_value(ui, ctx, "hourly_job_budget")
             else:
                 initial = action
-                job_details(ui, ctx, action, active.get(action), recent.get(action))
+                job_details(ui, ctx, action, active.get(action), recent.get(action), shown)
 
 
-def job_details(ui, ctx, key, job, run):
-    """What one job is, what happened to it, and its log on request."""
+def job_details(ui, ctx, key, job, run, shown=None):
+    """What one job is, what happened to it, and its log on request. Run it now ends only the
+    usage-limit wait the `shown` queue view showed (`data.retry`)."""
     while True:
         if job:
             ui.note(explain.kind(job["kind"]) + " job", [
@@ -662,7 +682,7 @@ def job_details(ui, ctx, key, job, run):
             if ui.in_workspace:
                 continue
         elif pick == "retry":
-            data.retry(ctx, key)
+            data.retry(ctx, key, shown)
             ui.line("The job is due now. " + launch(ctx, key).message)
         return
 
@@ -731,6 +751,9 @@ def value_text(cfg, key):
 
 
 def set_value(ui, ctx, key):
+    # The file as it is now: another shell may have changed it since the app read it, and a
+    # choice that matches only the old copy must still be written.
+    ctx.cfg = config.load_config(ctx.paths.config)
     value = value_text(ctx.cfg, key)
     label = setting_label(key)
     ui.note(label, [config.MEANINGS.get(key, SETTING_PURPOSES[key]), "Current value  " + setting_display(ctx.cfg, key)])
@@ -750,7 +773,7 @@ def set_value(ui, ctx, key):
             ui.line("Allowed range  %s to %s" % bounds)
         value = ui.text("New value", value, lambda v: setting_error(key, v, bounds))
     picked = key in config.CHOICES or key == "trigger_test" or key.endswith(("_model", "_effort"))
-    if value == value_text(ctx.cfg, key) or (picked and value == "back"):
+    if value == value_text(config.load_config(ctx.paths.config), key) or (picked and value == "back"):
         return
     cli._write_settings(ctx, {key: value})
     ctx.cfg = config.load_config(ctx.paths.config)

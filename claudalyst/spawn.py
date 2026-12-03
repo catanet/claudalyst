@@ -26,7 +26,8 @@ def spawn_detached(argv: Sequence[str], env: Mapping[str, str], cwd: Path,
 
     The child reports through the structured log, which scrubs what it writes; its raw
     interpreter output (a crash trace naming plugin paths) is not kept, so `log_path` is
-    unused. Returns the child's pid without waiting for it.
+    unused. Returns the child's pid without waiting for it: a caller that lives on collects
+    the child by that pid.
     """
     del log_path
     kwargs = dict(args=list(argv), env=dict(env), cwd=str(cwd),
@@ -42,6 +43,6 @@ def spawn_detached(argv: Sequence[str], env: Mapping[str, str], cwd: Path,
     else:
         proc = subprocess.Popen(start_new_session=True, **kwargs)
     pid = proc.pid
-    # The child is never waited on; mark it reaped so discarding the handle does not warn.
+    # The handle never waits for the child; mark it reaped so discarding it does not warn.
     proc.returncode = 0
     return pid
