@@ -50,7 +50,10 @@ def _meta_time(conn: sqlite3.Connection, key: str) -> float:
 
 
 def cooldown_until(conn: sqlite3.Connection, account: str) -> float:
-    """When the account's usage-limit wait ends; 0 when there is none."""
+    """The account's cooldown on record, which an earlier version reads as its usage-limit
+    wait: the reset of the wait in force, or the end of a credits pause kept there for an
+    earlier version that is later (`_set_hold`); 0 when there is none. `_wait` tells them
+    apart."""
     return _meta_time(conn, _cooldown_key(account))
 
 
@@ -62,6 +65,43 @@ def credits_hold_until(conn: sqlite3.Connection, account: str) -> float:
     """When the pause after a call billed to credits ends; 0 when there is none. It applies only
     while the `credits` setting is pause (`account_wait`)."""
     return _meta_time(conn, _hold_key(account))
+
+
+def _set_hold(conn: sqlite3.Connection, account: str, hold: float) -> None:
+    """Extend the account's credits pause to `hold`, never shortening it, and keep the cooldown
+    (`cooldown_until`) at least as late: an earlier version knows no credits pause, but stops
+    the account's workers at the cooldown, so it makes no call during the pause either."""
+    if hold > credits_hold_until(conn, account):
+        db.meta_set(conn, _hold_key(account), repr(hold))
+    held = credits_hold_until(conn, account)
+    if held > cooldown_until(conn, account):
+        db.meta_set(conn, _cooldown_key(account), repr(held))
+
+
+def mirror_hold(paths: StorePaths, conn: sqlite3.Connection, cfg: Config, account: str,
+                now: float) -> None:
+    """Keep the cooldown at least as late as the credits pause in force (`_set_hold`), for a
+    pause recorded under its own key alone, as an earlier version that knows the pause records
+    it: an earlier version that knows no credits pause then makes no call during it either. A
+    usage-limit wait on record keeps its reset and hourly try (`_probe_record`); one an earlier
+    version recorded and not yet taken over (`_legacy_wait`) is left as it is, as it would
+    then read as the pause and its reset would be lost. A store that refuses the write is left
+    as it is, for the next worker."""
+    try:
+        if held_until(paths, conn, cfg, account) <= max(now, cooldown_until(conn, account)):
+            return
+        with db.transaction(conn):
+            if not _legacy_wait(conn, account, now):
+                _set_hold(conn, account, credits_hold_until(conn, account))
+    except sqlite3.Error as exc:
+        log(paths, "usage-record-error", reason=type(exc).__name__)
+
+
+def _mirrored(conn: sqlite3.Connection, account: str) -> bool:
+    """True when the cooldown on record is the credits pause's end kept for an earlier version
+    (`_set_hold`), not the reset of a usage-limit wait."""
+    cooldown = cooldown_until(conn, account)
+    return cooldown > 0 and cooldown == credits_hold_until(conn, account)
 
 
 def _setting(paths: StorePaths, cfg: Config, fresh: bool) -> str:
@@ -83,11 +123,34 @@ class _Wait(NamedTuple):
 def _wait(paths: StorePaths, conn: sqlite3.Connection, account: str) -> _Wait:
     """The usage-limit wait in force: the one the store records. Its reset, hourly try and word
     on extra usage go together: an older wait never lends its reset or its try to a newer one,
-    and one ended since stays ended (`_end_wait`). A wait the store refused is in no record:
-    the worker that holds it keeps the account until the store takes it or it is over
-    (`_keep_hold`)."""
-    at, overage, since = _probe(conn, account)
-    return _Wait(cooldown_until(conn, account), at, overage, since)
+    and one ended since stays ended (`_end_wait`). A credits pause kept in the cooldown for an
+    earlier version (`_mirrored`) is no wait: the wait is the one its hourly-try record names,
+    or none. A wait the store refused is in no record: the worker that holds it keeps the
+    account until the store takes it or it is over (`_keep_hold`). Its records are read in one
+    snapshot of the store (`snapshot`), so a refusal committed meanwhile never mixes with it."""
+    with snapshot(conn):
+        value = _probe_record(conn, account)
+        if value is not None:
+            until = _number(value.get("until")) or 0.0
+        else:
+            until = 0.0 if _mirrored(conn, account) else cooldown_until(conn, account)
+        at, overage, since = _probe(conn, account)
+    return _Wait(until, at, overage, since)
+
+
+@contextmanager
+def snapshot(conn: sqlite3.Connection) -> Iterator[None]:
+    """Read the block's records from one state of the store: in a read transaction, or in the
+    transaction already open."""
+    if conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")  # it only read
 
 
 @contextmanager
@@ -122,15 +185,20 @@ def _probe_key(account: str) -> str:
 
 def _probe_record(conn: sqlite3.Connection, account: str) -> Optional[Dict[str, object]]:
     """The hourly-try record of the usage-limit wait on record, when it names that wait's
-    reset; None otherwise. An earlier version, run again after this one, may set another
-    reset and leave the record as it was: that record is then not this wait's."""
+    reset: the cooldown's, or, while the cooldown keeps a later credits pause for an earlier
+    version (`_mirrored`), an earlier one. None otherwise. An earlier version, run again after
+    this one, may set another reset and leave the record as it was: that record is then not
+    this wait's."""
     try:
         value = json.loads(db.meta_get(conn, _probe_key(account)) or "")
     except (ValueError, RecursionError):
         return None
-    if not isinstance(value, dict) or _number(value.get("until")) != cooldown_until(conn, account):
+    if not isinstance(value, dict):
         return None
-    return value
+    until, cooldown = _number(value.get("until")), cooldown_until(conn, account)
+    if until == cooldown or (until is not None and until < cooldown and _mirrored(conn, account)):
+        return value
+    return None
 
 
 def _probe(conn: sqlite3.Connection, account: str) -> Tuple[float, Optional[str], float]:
@@ -195,8 +263,11 @@ def account_wait(paths: StorePaths, conn: sqlite3.Connection, cfg: Config, accou
 
 def _set_usage_wait(conn: sqlite3.Connection, account: str, until: float, probe_at: float,
                     overage_status: Optional[str], since: float = 0.0) -> None:
+    """Record the usage-limit wait: its reset and its hourly-try record. The cooldown keeps a
+    later credits pause for an earlier version (`_set_hold`)."""
     with db.transaction(conn):
-        db.meta_set(conn, _cooldown_key(account), repr(until))
+        db.meta_set(conn, _cooldown_key(account),
+                    repr(max(until, credits_hold_until(conn, account))))
         db.meta_set(conn, _probe_key(account), json.dumps(
             {"at": probe_at, "overage": overage_status, "since": since, "until": until},
             sort_keys=True))
@@ -314,8 +385,8 @@ def record_limits(conn: sqlite3.Connection, account: str, limits: RateLimits, no
             if billed is not None and billed > (latest["billed_until"] or 0.0):
                 latest.update(billed_until=billed, overage=True)
                 db.meta_set(conn, _usage_key(account), json.dumps(latest, sort_keys=True))
-            if hold is not None and hold > credits_hold_until(conn, account):
-                db.meta_set(conn, _hold_key(account), repr(hold))
+            if hold is not None:
+                _set_hold(conn, account, hold)
             return
         previous = plan_usage(conn, account, now) or {}
         # A window this call left out is carried on only while its reset is known and ahead.
@@ -330,13 +401,13 @@ def record_limits(conn: sqlite3.Connection, account: str, limits: RateLimits, no
         earlier = _number(previous.get("billed_until"))
         if earlier is not None and earlier > now:
             billed = max(billed or 0.0, earlier)
-        snapshot = {"at": now, "status": limits.status, "kind": limits.kind,
-                    "resets_at": limits.resets_at, "overage": billed is not None,
-                    "billed_until": billed, "overage_status": limits.overage_status,
-                    "windows": windows}
-        db.meta_set(conn, _usage_key(account), json.dumps(snapshot, sort_keys=True))
-        if hold is not None and hold > credits_hold_until(conn, account):
-            db.meta_set(conn, _hold_key(account), repr(hold))
+        report = {"at": now, "status": limits.status, "kind": limits.kind,
+                  "resets_at": limits.resets_at, "overage": billed is not None,
+                  "billed_until": billed, "overage_status": limits.overage_status,
+                  "windows": windows}
+        db.meta_set(conn, _usage_key(account), json.dumps(report, sort_keys=True))
+        if hold is not None:
+            _set_hold(conn, account, hold)
 
 
 def _credits(paths: StorePaths, cfg: Config) -> str:
@@ -378,8 +449,10 @@ def _refused_last(conn: sqlite3.Connection, job: jobs.Job) -> bool:
 
 def _legacy_wait(conn: sqlite3.Connection, account: str, now: float) -> bool:
     """True when a usage-limit wait an earlier version recorded is in force and still to be
-    taken over (`_adopt_legacy_wait`): its reset is ahead and no hourly-try record names it."""
-    return cooldown_until(conn, account) > now and _probe_record(conn, account) is None
+    taken over (`_adopt_legacy_wait`): its reset is ahead, no hourly-try record names it, and
+    it is not a credits pause kept for an earlier version (`_mirrored`)."""
+    return (cooldown_until(conn, account) > now and _probe_record(conn, account) is None
+            and not _mirrored(conn, account))
 
 
 def _adopt_legacy_wait(paths: StorePaths, conn: sqlite3.Connection, account: str,

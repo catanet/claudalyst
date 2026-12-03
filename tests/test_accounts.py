@@ -73,9 +73,10 @@ class AccountsTest(unittest.TestCase):
         account = accounts.resolve_account({}, path, self.home)
         self.assertEqual(account.key, str(self.other_root))
         self.assertIsNone(account.skip_reason)
-        # the worker inherits the session's environment: nothing is set for it
-        self.assertIsNone(account.worker_config_dir)
-        self.assertNotIn("CLAUDE_CONFIG_DIR", accounts.worker_env({}, account))
+        # the worker runs under the login the account is keyed by, not the default one
+        self.assertEqual(account.worker_config_dir, str(self.other_root))
+        self.assertEqual(accounts.worker_env({}, account)["CLAUDE_CONFIG_DIR"],
+                         str(self.other_root))
         # the scrubbed session gets the same key, with the folder set
         scrubbed = accounts.resolve_account(
             {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": "1"}, path, self.home)
@@ -83,16 +84,16 @@ class AccountsTest(unittest.TestCase):
         self.assertEqual(scrubbed.worker_config_dir, str(self.other_root))
 
     def test_scrub_flag_spellings(self):
-        path = transcript_in(self.other_root)
+        # Only a scrubbed session without a usable transcript root is a skip.
         for value in ("1", "true", "TRUE", "Yes", " on ", "On\n"):
             account = accounts.resolve_account(
-                {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": value}, path, self.home)
-            self.assertEqual(account.worker_config_dir, str(self.other_root), value)
+                {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": value}, None, self.home)
+            self.assertEqual(account.skip_reason, "account-unknown", value)
         for value in ("0", "", "no", "false"):
             account = accounts.resolve_account(
-                {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": value}, path, self.home)
+                {"CLAUDE_CODE_SUBPROCESS_ENV_SCRUB": value}, None, self.home)
             self.assertIsNone(account.skip_reason, value)
-            self.assertIsNone(account.worker_config_dir, value)
+            self.assertEqual(account.key, accounts.DEFAULT, value)
 
     def test_empty_env_var_is_absent(self):
         env = {"CLAUDE_CONFIG_DIR": ""}

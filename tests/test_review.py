@@ -618,6 +618,13 @@ class RestoreMergeTest(ReviewCase):
         self.assertEqual(got(self.conn, two.id).status, "unconfirmed")
         self.assertIsNone(got(self.conn, two.id).replaced_by)
 
+    def test_undoing_a_merge_by_restore_marks_every_member_it_changed_seen(self):
+        keep, one, two = self.merged()
+        review.mark_seen(self.conn, [keep.id, one.id, two.id])  # everything was reviewed
+        items.record_change(self.conn, two.id, None, "evidence", 2.0)  # but this, not yet
+        review.restore(self.conn, self.env.paths, one.id, None)
+        self.assertEqual([r["item_id"] for r in db.review_pending(self.conn)], [two.id])
+
     def test_a_changed_kept_item_leaves_the_merge_and_restores_the_item_alone(self):
         keep, one, two = self.merged()
         edited = got(self.conn, keep.id)

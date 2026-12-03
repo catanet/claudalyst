@@ -220,17 +220,19 @@ def unpaused(events: Sequence[Event], windows: Sequence[Tuple[float, float]]) ->
 
 
 def stale_generation(conn: Any, job: Job) -> bool:
-    """True for a job queued before its session's last ledger reset: the generation it
-    carries (`jobs.job_generation`) is below the ledger's, whatever its id, or for a job that
-    carries none (queued by 0.2.0), its id is the one a capture gave its range in an earlier
-    generation (`jobs.segment_job_id`). Its range was measured on a transcript since
-    replaced, so it says nothing about the ledger now."""
+    """True for a job not of its session's current ledger generation: the generation it
+    carries (`jobs.job_generation`) is any other than the ledger's, whatever its id (below it,
+    queued before a reset; above it, from a ledger that is no longer there), or for a job that
+    carries none (queued by 0.2.0), its first id (`jobs.first_id`) is the one a capture gave
+    its range in an earlier generation (`jobs.segment_job_id`). Its range was measured on a
+    transcript the ledger no longer counts, so it says nothing about the ledger now."""
     session_id = job.session_id or ""
     current = db.ledger_generation(conn, session_id)
     carried = jobs.job_generation(job)
     if carried is not None:
-        return carried < current
-    return any(job.id == jobs.segment_job_id(session_id, job.start_offset, generation)
+        return carried != current
+    first = jobs.first_id(job)
+    return any(first == jobs.segment_job_id(session_id, job.start_offset, generation)
                for generation in range(current))
 
 

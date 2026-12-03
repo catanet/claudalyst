@@ -4,13 +4,14 @@ import errno
 import io
 import json
 import os
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, List
 from unittest import mock
 
-from claudalyst import cli, db, deliver, items, jobs, transcript, worker
+from claudalyst import accounts, cli, db, deliver, items, jobs, transcript, worker
 from claudalyst.condense import condense
 from claudalyst.config import Config, Limits
 from claudalyst.paths import store_paths
@@ -54,7 +55,56 @@ class SlotAndLockTests(WorkerCase):
         self.assertEqual(cli.main(["status"], self.sealed, out), 0)
         self.assertEqual(json.loads(out.getvalue())["locking"]["reason"], "os-lock-failed")
         self.work(runner=ScriptedRunner([SCREEN_EMPTY]))
-        self.assertIsNone(worker.os_lock_failed(self.conn))
+        self.assertIsNone(worker.lock_problem(self.conn, ACCOUNT))
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs flock, POSIX permissions and a non-root user")
+    def test_an_account_lock_file_this_user_cannot_open_is_shown_from_its_first_time(self):
+        self.enqueue()
+        self.paths.locks.mkdir(parents=True, exist_ok=True)
+        path = worker._account_lock_path(self.paths, ACCOUNT)
+        path.write_text("{}", encoding="utf-8")
+        old = time.time() - 2 * worker.LOCK_STALE_S
+        os.utime(str(path), (old, old))  # old enough to take over, could its holder be told
+        path.chmod(0)
+        try:
+            for at in (1000.0, 2000.0):
+                self.work(runner=ScriptedRunner([]), clock=lambda: at)
+        finally:
+            path.chmod(0o600)
+        self.assertEqual(self.events("worker-finished")[-1]["reason"], "lock-denied")
+        self.assertEqual(len(self.pending()), 1)  # kept as held, never claimed
+        self.assertEqual(worker.lock_problem(self.conn, ACCOUNT), ("lock-denied", 1000.0))
+        for command in (["status"], ["queue", "--json"]):
+            out = io.StringIO()
+            self.assertEqual(cli.main(command, self.sealed, out), 0)
+            shown = json.loads(out.getvalue())
+            self.assertEqual(shown["locking"]["reason"] if "locking" in shown
+                             else shown["lock_reason"], "lock-denied")
+        # Repaired: a worker that takes the account lock clears it, though no slot is free.
+        busy = [worker.acquire_slot(self.paths, name, 2) for name in ("other-a", "other-b")]
+        try:
+            self.work(runner=ScriptedRunner([]))
+        finally:
+            for slot in busy:
+                if slot is not None:
+                    slot.release()
+        self.assertEqual(self.events("worker-finished")[-1]["reason"], "no-slot")
+        self.assertIsNone(worker.lock_problem(self.conn, ACCOUNT))
+
+    def test_a_lock_problem_is_kept_and_cleared_per_account(self):
+        worker.note_os_lock(self.conn, "a", "lock-denied", 1000.0)
+        worker.note_os_lock(self.conn, "b", None)  # b's worker takes its own lock
+        self.assertEqual(worker.lock_problem(self.conn, "a"), ("lock-denied", 1000.0))
+        self.assertIsNone(worker.lock_problem(self.conn, "b"))
+        worker.note_os_lock(self.conn, "a", None)
+        self.assertIsNone(worker.lock_problem(self.conn, "a"))
+        # The store-wide record of an earlier version counts for every account until one
+        # takes its lock.
+        db.meta_set(self.conn, "os-lock-failed", "500.0")
+        self.assertEqual(worker.lock_problem(self.conn, "a"), ("os-lock-failed", 500.0))
+        worker.note_os_lock(self.conn, "b", None)
+        self.assertIsNone(worker.lock_problem(self.conn, "a"))
 
     def test_account_key_may_be_a_path(self):
         slot = worker.acquire_slot(self.paths, str(self.env.home / "acct"), 1)
@@ -237,6 +287,17 @@ class EnvironmentTests(WorkerCase):
         env, log = self.stub("success", [SCREEN_EMPTY])
         self.work(dict(env, **SPAWNED), account=account)
         self.assertIsNone(self.stub_calls(log)[0]["CLAUDE_CONFIG_DIR"])
+
+    def test_an_unscrubbed_session_of_a_second_folder_bills_that_folder_s_login(self):
+        folder = self.env.home / ".claude-a"
+        env, log = self.stub("success", [SCREEN_EMPTY])
+        env.pop("CLAUDE_CONFIG_DIR", None)
+        env.pop("CLAUDE_CODE_SUBPROCESS_ENV_SCRUB", None)
+        account = accounts.resolve_account(
+            env, str(folder / "projects" / "slug" / "session.jsonl"), self.env.home)
+        self.enqueue(account=account.key)
+        self.work(accounts.worker_env(env, account), account=account.key)
+        self.assertEqual(self.stub_calls(log)[0]["CLAUDE_CONFIG_DIR"], str(folder))
 
     def test_a_store_is_made_private_before_anything_is_written(self):
         fresh = store_paths(self.env.home / "fresh-store")

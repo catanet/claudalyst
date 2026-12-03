@@ -5,8 +5,9 @@ the worker must record (`_keep_hold`)."""
 import os
 import sqlite3
 import time
+import uuid
 from contextlib import closing
-from typing import Callable, Dict, Optional, Set, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 from .. import db, jobs, lifetime
 from ..config import Config
@@ -18,7 +19,26 @@ from .common import (HOLD_WRITE_TRIES, KEEP_PAUSE_MAX_S, KEEP_PAUSE_S, LockLost,
                      PROBE_S, STORE_BUSY_TIMEOUT_S, Slot, _store_state)
 from .usage import (AccountWaiting, CreditsHeld, TryUnreserved, _Wait, _billed_until, _credits,
                     _durable, _end_wait, _reserve_try, _set_usage_wait, credits_hold_until,
-                    record_limits, usage_wait, wait_until)
+                    mirror_hold, record_limits, usage_wait, wait_until)
+
+STORE_ID_KEY = "store-id"  # meta: a random name the store keeps for its life (`_store_id`)
+
+
+def _store_id(conn: sqlite3.Connection, create: bool = False) -> Optional[str]:
+    """The random name the store keeps for its life, by which a keeper tells the store that
+    refused a write from one made at its path since (`_keep_hold`); None when it has none. With
+    create, the store is given one first when it has none, and None also means that failed;
+    without it, a read that fails raises sqlite3.Error."""
+    if not create:
+        return db.meta_get(conn, STORE_ID_KEY)
+    try:
+        if db.meta_get(conn, STORE_ID_KEY) is None:
+            with db.transaction(conn):
+                conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) "
+                             "ON CONFLICT (key) DO NOTHING", (STORE_ID_KEY, uuid.uuid4().hex))
+        return db.meta_get(conn, STORE_ID_KEY)
+    except sqlite3.Error:
+        return None
 
 
 class _GuardedRunner:
@@ -79,7 +99,9 @@ class _UsageGuard:
     usage-limit wait takes that wait's hourly try (`_reserve_try`); one the plan takes ends
     the wait, in the transaction that records its report: the call plainly succeeded
     (`RateLimits.succeeded`), no event refused or billed it, and under pause every event said
-    it was not billed. Under pause, an answered call with no report never ends the wait.
+    it was not billed. Under pause, an answered call with no report never ends the wait. As
+    it starts, it keeps the account's cooldown at least as late as the credits pause in force,
+    which an earlier version may have recorded alone (`mirror_hold`).
 
     It also keeps what the store refused to record (`unrecorded`): that pause (`unsaved`: the
     call's report, its time, the pause's end and its billed window's reset), a usage-limit wait
@@ -88,8 +110,9 @@ class _UsageGuard:
     last two set by `handle_failure`. The worker holds the account until the store takes them
     or they are over (`flush`, `_keep_hold`): marks are let go `MAX_DELAY_S` after the first
     was held, after which recovery may charge their jobs an attempt. The jobs a refused wait
-    left due at a deadline of their own (`deferred`) are made due behind it once the store
-    records it (`record`)."""
+    left due at a deadline of their own (`deferred`: the id each requeue published, with that
+    deadline) are made due behind it once the store records it (`record`), and are held until
+    then or until that deadline."""
 
     def __init__(self, paths: StorePaths, conn: sqlite3.Connection, cfg: Config, account: str,
                  clock: Callable[[], float], pause: Callable[[float], None] = time.sleep) -> None:
@@ -101,11 +124,19 @@ class _UsageGuard:
         self.marks = {}  # type: Dict[str, str]
         self.marks_until = None  # type: Optional[float]  # when held marks are let go
         self.wait_kept = 0.0  # when the held wait is let go (`hold_wait`)
-        self.deferred = set()  # type: Set[str]  # jobs due at their own deadline meanwhile
+        self.deferred = {}  # type: Dict[str, float]  # jobs due at their own deadline meanwhile
         self.tried = 0.0  # the usage-limit wait the last call was tried during
         self.gated = 0.0  # the reset on record when the last call was let through
+        self.store = _store_id(conn, create=True)  # the store `conn` opened (`_keep_hold`)
+        mirror_hold(paths, conn, cfg, account, clock())  # a pause an earlier version recorded
 
     def gate(self) -> None:
+        """Refuse the model call while the account must wait, else let it through, taking the
+        hourly try of a usage-limit wait in force. When the store refused its id (`_store_id`)
+        as the guard was made, the id is tried again first, through the store the worker
+        opened, so a keeper of what the call leaves unrecorded knows it (`_keep_hold`)."""
+        if self.store is None:
+            self.store = _store_id(self.conn, create=True)
         now = self.clock()
         if _credits(self.paths, self.cfg) == "pause":
             hold = max(self.held, credits_hold_until(self.conn, self.account))
@@ -194,17 +225,18 @@ class _UsageGuard:
 
     def unrecorded(self, now: float) -> bool:
         """True while something the store refused is left that is not over: a pause whose
-        reset is still ahead, a wait not yet let go (`hold_wait`), or marks held less than
-        `MAX_DELAY_S`. What is over is let go; the jobs a wait let go left due at their own
-        deadline (`deferred`) are past it then."""
+        reset is still ahead, a wait not yet let go (`hold_wait`), marks held less than
+        `MAX_DELAY_S`, or a job not yet made due behind a wait (`deferred`) before its own
+        deadline. What is over is let go."""
         if self.unsaved is not None and self.unsaved[2] <= now:
             self.unsaved = None
         if self.wait is not None and self.wait_kept <= now:
             self.wait = None
-            self.deferred = set()
         if self.marks_until is not None and self.marks_until <= now:
             self.marks, self.marks_until = {}, None
-        return self.unsaved is not None or self.wait is not None or bool(self.marks)
+        self.deferred = {job_id: due for job_id, due in self.deferred.items() if due > now}
+        return (self.unsaved is not None or self.wait is not None or bool(self.marks)
+                or bool(self.deferred))
 
     def record(self, conn: sqlite3.Connection) -> None:
         """Record what the store refused earlier through `conn`: the pause with its call's plan
@@ -214,8 +246,9 @@ class _UsageGuard:
         have started, as the worker has held the account since the try it marks. A wait whose
         reset has passed is recorded too, as it ends the older one it superseded. Once the wait
         is recorded, the jobs it left due at their own deadline (`deferred`) are made due
-        behind it (`jobs.retry_now`); one that cannot be keeps its deadline. Raises
-        sqlite3.Error while the store still refuses."""
+        behind it (`jobs.retry_now`); one that cannot be stays in `deferred` while its pending
+        file is there, to be tried again. Raises sqlite3.Error while the store still
+        refuses."""
         if self.unsaved is not None:
             limits, at, hold, billed = self.unsaved
             record_limits(conn, self.account, limits, at, hold, billed)
@@ -229,12 +262,13 @@ class _UsageGuard:
                     conn.execute("UPDATE runs SET reason = ? WHERE job_id = ? AND finished IS NULL",
                                  (reason, job_id))
             self.wait, self.marks, self.marks_until = None, {}, None
-        deferred, self.deferred = self.deferred, set()
-        for job_id in sorted(deferred):
+        for job_id in sorted(self.deferred):
             try:
-                jobs.retry_now(self.paths, job_id, self.clock())
+                due = jobs.retry_now(self.paths, job_id, self.clock())
             except (OSError, ValueError):
-                pass  # the job keeps its own deadline
+                due = False
+            if due or not _still_pending(self.paths, job_id):
+                del self.deferred[job_id]  # made due, or claimed, finished or set aside
 
     def flush(self) -> bool:
         """Record what the store refused earlier (`record`), tried `HOLD_WRITE_TRIES` times.
@@ -243,17 +277,28 @@ class _UsageGuard:
         for attempt in range(HOLD_WRITE_TRIES):
             if not self.unrecorded(self.clock()):
                 return True
+            if attempt:
+                self.pause(1.0)
             try:
                 self.record(self.conn)
-                return True
             except sqlite3.Error as exc:
                 log(self.paths, "usage-record-error", reason=type(exc).__name__)
-                if attempt + 1 < HOLD_WRITE_TRIES:
-                    self.pause(1.0)
         if not self.unrecorded(self.clock()):
             return True
         log(self.paths, "credits-hold-unrecorded")
         return False
+
+
+def _still_pending(paths: StorePaths, job_id: str) -> bool:
+    """False only when the job's pending file is positively gone (claimed, finished, or taken
+    aside by a move recovery finishes); True while it is there or that cannot be told."""
+    try:
+        os.lstat(str(paths.jobs_pending / (job_id + ".json")))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        pass
+    return True
 
 
 def _keep_hold(paths: StorePaths, account: str, lock: Lock, guard: _UsageGuard,
@@ -264,20 +309,27 @@ def _keep_hold(paths: StorePaths, account: str, lock: Lock, guard: _UsageGuard,
     account's stale jobs are recovered without an attempt (`_free_on_recovery`). The worker
     holds only the account lock: its slot and the store are let go, so a purge is never
     blocked. Everything is tried again, the wait between tries doubling from `KEEP_PAUSE_S` to
-    `KEEP_PAUSE_MAX_S`, until the store takes it (`_UsageGuard.record`) or it is over. The store is
+    `KEEP_PAUSE_MAX_S` and never lasting past the moment one thing held is over (a pause's
+    reset, a wait or marks let go, a deferred job's deadline), until the store takes it
+    (`_UsageGuard.record`) or it is over. The store is
     held only while a try runs: never while a purge holds it (`lifetime.shared`) or its marker
     says one runs (`purge_in_progress`, which takes a marker past its age for a purge that
     died), and SQLite is opened only while the store is positively there (`_store_state`):
     one that cannot be inspected is tried again. Only positive evidence ends the hold early:
     the lock lost (`Lock.lost`: its file another's or gone, which a purge removes only once
-    the database went), or the store positively gone; a lock refresh or a store hold that
-    fails for any other reason (a full disk, a purge that may still give up) is tried again.
-    True when everything was recorded or is over."""
+    the database went), the store positively gone, or a store found at its path that is not
+    the one the worker opened (`_store_id`, when the worker could give it one): a purge
+    stopped between the database and `locks` and a store made since, which never gets what
+    was held for the old one. A lock refresh or a store hold that fails for any other reason
+    (a full disk, a purge that may still give up) is tried again. True when everything was
+    recorded or is over."""
     pause = KEEP_PAUSE_S
     try:
         while guard.unrecorded(clock()):
             resets = [guard.unsaved[2]] if guard.unsaved is not None else []
             resets += [guard.wait_kept] if guard.wait is not None else []
+            resets += [guard.marks_until] if guard.marks_until is not None else []
+            resets += list(guard.deferred.values())
             sleep(max(0.0, min([pause] + [reset - clock() for reset in resets])))
             pause = min(pause * 2, KEEP_PAUSE_MAX_S)
             if not lock.refresh() and lock.lost():
@@ -296,8 +348,9 @@ def _keep_hold(paths: StorePaths, account: str, lock: Lock, guard: _UsageGuard,
                     break
                 try:
                     with closing(db.connect(paths.db, STORE_BUSY_TIMEOUT_S)) as conn:
+                        if guard.store is not None and _store_id(conn) != guard.store:
+                            return False  # a store made since: what was held is not its own
                         guard.record(conn)
-                    return True
                 except (sqlite3.Error, OSError):
                     pass
         return True

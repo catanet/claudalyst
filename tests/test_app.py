@@ -59,15 +59,13 @@ class ActionsTest(unittest.TestCase):
         rows = {r.id: r for r in data.items_page(self.ctx, "all", 1).rows}
         return Selection(tuple(rows[item.id] for item in items), items[0].id)
 
-    def test_paging_and_open_marks_only_the_displayed_item(self):
+    def test_paging_marks_every_row_shown(self):
         from claudalyst import db
         from claudalyst.app import data
-        rules = [self.rule("Rule %d" % i) for i in range(11)]
-        pg = data.items_page(self.ctx, "rules", 2)
-        self.assertEqual(len(pg.rows), 1)
-        key = pg.rows[0].id
-        self.browse(["next", key, "back", "back"])
-        self.assertEqual({r["item_id"] for r in db.review_pending(self.conn)}, {r.id for r in rules} - {key})
+        [self.rule("Rule %d" % i) for i in range(11)]
+        self.assertEqual(len(data.items_page(self.ctx, "rules", 2).rows), 1)
+        self.browse(["next", "back"])
+        self.assertEqual(db.review_pending(self.conn), [])  # both pages were shown, none opened
 
     def test_filters_combine_and_each_count_is_what_its_choice_shows(self):
         from claudalyst.app import data, screens
@@ -840,6 +838,47 @@ class ActionsTest(unittest.TestCase):
                 rows = {r["id"]: r["description"] for r in data.queue(self.ctx, time.time()).rows}
                 self.assertEqual(rows["second"] == cause, shown)
 
+    def test_queue_and_retry_name_an_unreadable_file_before_an_earlier_part_in_view(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import explain, jobs, review
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        later = time.time() + 3 * 86400
+        for key, offset in (("first", 0), ("second", 100), ("third", 200)):
+            jobs.enqueue(self.env.paths, make_job(key, account="default", session_id="s1",
+                                                  start_offset=offset, end_offset=offset + 100,
+                                                  not_before=later))
+        load = jobs._load
+
+        def unreadable(path, *args, **kwargs):
+            if path.name.startswith("first"):
+                raise PermissionError("denied")
+            return load(path, *args, **kwargs)
+
+        with patch.object(jobs, "_load", side_effect=unreadable):
+            rows = {r["id"]: r["description"] for r in data.queue(self.ctx, time.time()).rows}
+            with self.assertRaises(review.Refused) as caught:
+                data.retry(self.ctx, "third")  # "second" is in view before it
+        self.assertEqual(rows["third"], explain.reason(caught.exception.code))
+        self.assertEqual(caught.exception.code, "earlier-unreadable")
+
+    def test_retry_refuses_while_an_earlier_part_waits_under_another_account(self):
+        import time
+        from claudalyst import jobs, review
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        later = time.time() + 3 * 86400
+        for key, offset, owner in (("first", 0, "other"), ("second", 100, "default")):
+            jobs.enqueue(self.env.paths, make_job(key, account=owner, session_id="s1",
+                                                  start_offset=offset, end_offset=offset + 100,
+                                                  not_before=later))
+        with self.assertRaises(review.Refused) as caught:
+            data.retry(self.ctx, "second")
+        self.assertEqual(caught.exception.code, "earlier-elsewhere")
+        self.assertTrue(all(job.not_before == later  # neither account's job was made due
+                            for _, job in jobs.queued_jobs(self.env.paths, None)))
+
     def test_retry_never_makes_a_job_due_ahead_of_an_earlier_part_its_scan_missed(self):
         import time
         from unittest.mock import patch
@@ -1046,6 +1085,31 @@ class ActionsTest(unittest.TestCase):
         self.assertEqual((view.cooldown, view.usage_until, view.usage_since),
                          (now + 7200, now + 7200, now - 60))
 
+    def test_a_refusal_committed_while_the_queue_reads_its_wait_never_mixes_with_it(self):
+        import time
+        from unittest.mock import patch
+        from claudalyst import jobs, worker
+        from claudalyst.app import data
+        from tests.test_jobs import make_job
+        now, probe = time.time(), worker._probe
+        jobs.enqueue(self.env.paths, make_job("job", account="default", not_before=now + 1800))
+        worker._set_usage_wait(self.conn, "default", now + 7200, 0.0, "rejected", now - 60)
+        committed = []  # type: list
+
+        def refused_meanwhile(conn, account):
+            if not committed:  # refusal B commits between the reads behind the view
+                committed.append(True)
+                worker._set_usage_wait(self.conn, "default", now + 9000, 0.0, "rejected", now)
+            return probe(conn, account)
+
+        with patch.object(worker, "_probe", side_effect=refused_meanwhile):
+            view = data.queue(self.ctx, now)
+        self.assertEqual(committed, [True])
+        self.assertEqual((view.usage_until, view.usage_since), (now + 7200, now - 60))
+        data.run_now(self.ctx, view)  # ends only the wait it showed, which B replaced
+        self.assertEqual(worker.wait_seen(self.env.paths, self.conn, "default"),
+                         (now + 9000, now))
+
     def test_run_and_retry_never_end_a_wait_recorded_after_the_view_shown(self):
         import time
         from unittest.mock import patch
@@ -1189,6 +1253,246 @@ class ActionsTest(unittest.TestCase):
             self.assertEqual([r.title for r in data.items_page(self.ctx,"all",1).rows], ["Personal"])
             self.assertTrue(data.home(self.ctx)["repository"])
 
+    def test_home_reports_the_installed_version(self):
+        from claudalyst import lifecycle
+        from claudalyst.app import data
+        self.assertEqual(data.home(self.ctx)["version"], lifecycle.version())
+
+    def tagged_rules(self):
+        """A rule never shown, one changed since it was seen, and one seen since its last change."""
+        from claudalyst import items, review
+        fresh, seen, quiet = self.rule("Fresh"), self.rule("Seen"), self.rule("Quiet")
+        review.mark_seen(self.conn, [seen.id, quiet.id])
+        items.record_change(self.conn, seen.id, None, "updated", 50)
+        return fresh, seen, quiet
+
+    def test_browse_rows_tag_new_and_changed_learnings(self):
+        from claudalyst import db
+        from claudalyst.app import data
+        fresh, seen, quiet = self.tagged_rules()
+        rows = {r.id: r for r in data.browse_rows(self.ctx, data.NO_FILTERS, "updated")[0]}
+        self.assertEqual((rows[fresh.id].seen, rows[seen.id].seen, rows[quiet.id].seen),
+                         ("new", "changed", ""))
+        self.assertEqual(rows[seen.id].through, db.newest_change(self.conn, seen.id))
+
+    def test_learning_cells_show_the_tag_or_a_dot(self):
+        from claudalyst.app import data, display
+        row = data.ItemRow("r-000000000001", "unconfirmed", "Fresh", "this repository", "rule",
+                           0, 1, "new", 5)
+        self.assertIn(("class:accent", display.cell("New", 7, pad=True)),
+                      display.learning_cells(row, 80))
+        changed = data.ItemRow(*row.__dict__.values())
+        changed.seen = "changed"
+        self.assertIn(("class:scope", display.cell("Changed", 7, pad=True)),
+                      display.learning_cells(changed, 80))
+        narrow = display.learning_cells(row, 40)
+        self.assertTrue(narrow[0][1].startswith("• Fresh"))
+        self.assertIn(("class:columns", display.cell("", 7, pad=True)),
+                      display.learning_cells(None, 80))
+
+    def test_plain_browse_labels_show_the_tag(self):
+        self.tagged_rules()
+        out = self.browse(["back"])
+        self.assertIn("New  unconfirmed  Fresh", out)
+        self.assertIn("Changed  unconfirmed  Seen", out)
+        self.assertIn("unconfirmed  Quiet", out)
+        self.assertNotIn("New  unconfirmed  Quiet", out)
+
+    def pending(self):
+        from claudalyst import db
+        return [row["item_id"] for row in db.review_pending(self.conn, "repo")]
+
+    def test_leaving_browse_marks_only_the_rows_it_showed(self):
+        from claudalyst import items
+        from claudalyst.app import data
+        from tests.test_items import make
+        rules = [make(title="Rule %d" % n, text="Rule %d" % n, repos=["repo"], origin_repo="repo",
+                      created=n, updated=n) for n in range(1, data.ITEMS_PER_PAGE + 2)]
+        for rule in rules:
+            items.put(self.conn, rule)
+        self.browse(["back"])
+        self.assertEqual(self.pending(), [rules[0].id])  # the oldest was on page 2, never shown
+
+    def test_marks_go_through_the_recorded_change_only(self):
+        from claudalyst import db, items
+        from claudalyst.app import screens
+        from claudalyst.app.ui import ScriptedUi
+        rule = self.rule("Shown")
+        through = db.newest_change(self.conn, rule.id)
+        conn = self.conn
+
+        class ChangedMeanwhile(ScriptedUi):
+            def learning_menu(self, rows, actions, **kwargs):
+                items.record_change(conn, rule.id, None, "updated", 60)  # arrives while it is open
+                return "back"
+
+        screens.browse(ChangedMeanwhile([]), self.ctx)
+        self.assertEqual(db.review_mark(self.conn, rule.id), through)
+        self.assertEqual(self.pending(), [rule.id])
+
+    def test_quitting_from_browse_still_marks_what_it_showed(self):
+        from claudalyst.app.ui import Canceled
+        self.rule("Shown")
+        with self.assertRaises(Canceled):
+            self.browse([])
+        self.assertEqual(self.pending(), [])
+
+    def test_acting_on_selected_rows_marks_them_seen(self):
+        rule = self.rule("Confirm me")
+        self.browse([("filter", "state", "unconfirmed"), self.selection(rule), "confirm", "back"])
+        self.assertEqual(self.pending(), [])  # its own confirmation does not come back as Changed
+
+    def test_an_unmeasured_first_page_is_not_recorded(self):
+        from claudalyst.app import screens
+        from claudalyst.app.ui import ScriptedUi
+
+        class Measuring(ScriptedUi):
+            measures = True  # its pages count once measured; this one never is
+
+        rule = self.rule("Never drawn")
+        screens.browse(Measuring(["back"]), self.ctx)
+        self.assertEqual(self.pending(), [rule.id])
+
+    def browse_hint(self):
+        from claudalyst.app import data, screens
+        return {key: hint for key, _, hint in screens.home_options(data.home(self.ctx))}["browse"]
+
+    def test_home_counts_new_and_changed_learnings(self):
+        from claudalyst.app import data, screens
+        from claudalyst.app.ui import ScriptedUi
+        self.tagged_rules()
+        self.assertIn("3 learnings, 1 new, 1 changed", self.browse_hint())
+        home = data.home(self.ctx)
+        self.assertEqual(home["new"] + home["changed"], len(self.pending()))
+        ui = ScriptedUi([])
+        screens.summary(ui, self.ctx)
+        self.assertIn("1 new, 1 changed", ui.buffer.getvalue())
+
+    def test_home_hides_zero_counts(self):
+        from claudalyst import review
+        review.mark_seen(self.conn, [self.rule("Seen").id])
+        hint = self.browse_hint()
+        self.assertNotIn(" new", hint)
+        self.assertNotIn("changed", hint)
+
+    def test_removing_from_the_detail_screen_does_not_come_back_changed(self):
+        rule = self.rule("Gone")
+        self.browse([rule.id, "remove", True, "back"])
+        self.assertEqual(self.pending(), [])
+
+    def test_a_persons_own_removal_and_restore_are_seen(self):
+        from claudalyst import review
+        rule = self.rule("Back again")
+        review.mark_seen(self.conn, [rule.id])
+        review.remove(self.conn, self.env.paths, rule.id, "repo")
+        self.assertEqual(self.pending(), [])
+        review.restore(self.conn, self.env.paths, rule.id, "repo")
+        self.assertEqual(self.pending(), [])
+
+    def test_an_archived_learning_is_not_counted_where_browse_cannot_show_it(self):
+        from claudalyst import db, hook, items, review
+        from claudalyst.app import data
+        kept, archived = self.rule("Kept"), self.rule("Archived")
+        review.mark_seen(self.conn, [kept.id, archived.id])
+        items.set_status(self.conn, archived.id, "archived")
+        home = data.home(self.ctx)
+        self.assertEqual((home["new"], home["changed"]), (0, 0))
+        self.assertIsNone(hook._notice(self.conn, "repo", True))  # the session line agrees
+        self.assertEqual([r["item_id"] for r in db.review_pending(self.conn)], [archived.id])
+
+    def test_a_measured_page_is_marked_when_browse_is_left(self):
+        from claudalyst.app import screens
+        from claudalyst.app.ui import ScriptedUi
+
+        class Measuring(ScriptedUi):
+            measures = True
+
+            def learning_menu(self, rows, actions, *, navigate=None, **kwargs):
+                assert navigate is not None
+                navigate("fit", lines=20, focus=None)  # as the interactive app does before a frame
+                return "back"
+
+        self.rule("Drawn")
+        screens.browse(Measuring([]), self.ctx)
+        self.assertEqual(self.pending(), [])
+
+    def test_a_row_below_a_tiny_list_area_keeps_its_tag(self):
+        from claudalyst.app import screens
+        from claudalyst.app.ui import ScriptedUi
+
+        class Tiny(ScriptedUi):
+            measures = True
+
+            def learning_menu(self, rows, actions, *, navigate=None, **kwargs):
+                assert navigate is not None
+                navigate("fit", lines=2, focus=None)  # room for two rows of the three
+                return "back"
+
+        [self.rule("Rule %d" % n) for n in range(3)]
+        screens.browse(Tiny([]), self.ctx)
+        self.assertEqual(len(self.pending()), 1)
+
+    def test_a_change_landing_after_a_browse_action_keeps_its_tag(self):
+        from unittest.mock import patch
+        from claudalyst import items, review
+        rule = self.rule("Confirm me")
+        files, conn = review._files, self.conn
+
+        def files_then_evidence(*args):
+            files(*args)
+            items.record_change(conn, rule.id, None, "evidence", 70)  # a worker, right after
+
+        with patch.object(review, "_files", files_then_evidence):
+            self.browse([("filter", "state", "unconfirmed"), self.selection(rule), "confirm",
+                         "back"])
+        self.assertEqual(self.pending(), [rule.id])
+
+    def test_leaving_browse_while_the_store_is_busy_returns_quietly(self):
+        import sqlite3
+        from unittest.mock import patch
+        from claudalyst.app import data
+        from claudalyst.app.ui import Canceled
+        rule = self.rule("Shown")
+        busy = sqlite3.OperationalError("database is locked")
+        busy.sqlite_errorname = "SQLITE_BUSY"  # type: ignore[attr-defined]
+        with patch.object(data, "mark_shown", side_effect=busy):
+            self.browse(["back"])
+            with self.assertRaises(Canceled):  # what ended Browse reaches the caller
+                self.browse([])
+        self.assertEqual(self.pending(), [rule.id])  # the tag stays for next time
+
+    def test_home_counts_changes_when_no_live_learning_remains(self):
+        from claudalyst import items, review
+        rule = self.rule("Gone")
+        review.mark_seen(self.conn, [rule.id])
+        items.tombstone(self.conn, rule, "repo")  # removed from another session
+        self.assertIn("1 changed", self.browse_hint())
+
+    def test_list_json_carries_no_tags(self):
+        import json
+        from claudalyst import cli
+        self.rule("Listed")
+        out = io.StringIO()
+        self.assertEqual(cli.main(["list", "--json"], self.env.env, out, io.StringIO()), 0)
+        [row] = json.loads(out.getvalue())["rows"]
+        self.assertFalse({"seen", "through"} & set(row))
+
+    def test_browse_reads_its_rows_and_their_tags_from_one_state(self):
+        from unittest.mock import patch
+        from claudalyst import db, items
+        from claudalyst.app import data
+        rule = self.rule("Before")
+        shown = db.newest_change(self.conn, rule.id)
+        unseen, conn = data.unseen, self.conn
+
+        def changed_meanwhile(*args):
+            items.record_change(conn, rule.id, None, "updated", 80)  # a worker, between reads
+            return unseen(*args)
+
+        with patch.object(data, "unseen", side_effect=changed_meanwhile):
+            rows, _ = data.browse_rows(self.ctx, dict(data.NO_FILTERS), "updated")
+        self.assertEqual({r.id: r.through for r in rows}[rule.id], shown)
+
     def test_actions_offered_fit_the_learning_state(self):
         from claudalyst.app import screens
         from claudalyst.app.ui import ScriptedUi
@@ -1317,3 +1621,45 @@ class UiTest(unittest.TestCase):
         with self.assertRaises(NotInteractive):
             ui.confirm("Continue?")
 
+
+
+class HeaderTest(unittest.TestCase):
+    HOME = {"running": 0, "paused": False, "repository": "example.test/project", "version": "0.3.1"}
+
+    def render(self, columns, rows=30, **changes):
+        from claudalyst.app import display
+        tokens = display.header({**self.HOME, **changes}, columns, rows)
+        return tokens, "".join(text for _, text in tokens)
+
+    def test_the_version_sits_under_the_name(self):
+        tokens, text = self.render(100)
+        lines = text.split("\n")
+        self.assertEqual(len(lines), 3)
+        self.assertIn("Claudalyst", lines[0])
+        self.assertIn("Learning on", lines[0])
+        self.assertTrue(lines[1].rstrip().endswith("0.3.1"))
+        self.assertIn("example.test/project", lines[2])
+        self.assertIn(("class:muted", "  0.3.1"), tokens)
+
+    def test_an_unknown_version_is_not_shown(self):
+        _, text = self.render(100, version="unknown")
+        self.assertNotIn("unknown", text)
+        self.assertEqual(len(text.split("\n")), 3)
+
+    def test_a_narrow_header_puts_the_version_after_the_name(self):
+        _, text = self.render(44)
+        self.assertIn("Claudalyst 0.3.1", text.split("\n")[0])
+
+    def test_a_narrow_header_drops_a_version_that_does_not_fit(self):
+        _, text = self.render(30)
+        self.assertNotIn("0.3.1", text)
+        self.assertTrue(text.split("\n")[0].startswith("  Ͼ  Claudalyst"))
+
+    def test_a_narrow_header_keeps_its_status_and_shows_the_version_only_where_both_fit(self):
+        from claudalyst.app import display
+        fits = display.width("  Ͼ  Claudalyst 0.3.1  Learning on")
+        for columns, shown in ((fits, True), (fits - 1, False)):
+            with self.subTest(columns=columns):
+                line = self.render(columns)[1].split("\n")[0]
+                self.assertIn("Learning on", line)
+                self.assertEqual("0.3.1" in line, shown)

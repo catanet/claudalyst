@@ -1,5 +1,6 @@
 """Tests for the worker's retry policy: backoff, usage-limit waits and dropped jobs."""
 
+import errno
 import io
 import json
 import os
@@ -9,13 +10,14 @@ import time
 import unittest
 from contextlib import ExitStack
 from dataclasses import replace
-from typing import Any, List, cast
+from typing import Any, List, Optional, cast
 from unittest import mock
 
 from claudalyst import cli, db, jobs, pipeline, spawn, transcript, worker
 from claudalyst.config import Config
+from claudalyst.locks import Lock
 from claudalyst.runner import (MalformedOutput, RateLimits, RunnerError, TransientError,
-                               UsageLimitError, Window)
+                               UsageLimitError, Window, rate_limits)
 from tests import ROOT
 from tests.helpers import ScriptedRunner
 from tests.worker_support import ACCOUNT, SCREEN_EMPTY, WorkerCase
@@ -442,22 +444,78 @@ class RetryPolicyTests(WorkerCase):
         taken.account_lock.release()
 
     def test_another_account_never_charges_a_job_while_its_account_is_held(self):
+        # With OS locks a live holder is told, so its job is recovered free; without them (no
+        # `fcntl`, or a filesystem without `flock`) the lock is judged by its file alone, and
+        # recovery in another account's worker charges the attempt as usual.
+        try:
+            import fcntl
+        except ImportError:
+            fcntl = None
+        supported = fcntl is not None
+        if fcntl is not None:  # the filesystem the locks are on may not support `flock` either
+            self.paths.locks.mkdir(parents=True, exist_ok=True)
+            probe = self.paths.locks / "probe"
+            fd = os.open(str(probe), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno not in (errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", None)):
+                    raise
+                supported = False
+            finally:
+                os.close(fd)
+                probe.unlink()
+        unsupported = OSError(errno.EOPNOTSUPP, "flock")
+        for os_locks in ((True, False) if supported else (False,)):
+            with self.subTest(os_locks=os_locks), ExitStack() as stack:
+                if fcntl is not None and not os_locks:
+                    stack.enter_context(mock.patch.object(fcntl, "flock",
+                                                          side_effect=unsupported))
+                for path in self.paths.jobs_pending.glob("*.json"):
+                    path.unlink()
+                self.enqueue()
+                held = worker.acquire_slot(self.paths, ACCOUNT, 1)  # as a keeper holds it
+                assert held is not None
+                held.slot_lock.release()
+
+                def stale_attempts() -> int:
+                    claimed = self.claim()
+                    os.utime(str(claimed.path), (time.time() - 7200, time.time() - 7200))
+                    jobs.reclaim_stale(self.paths, time.time(), 1800, worker.MAX_RETRIES,
+                                       is_free=lambda job: worker._free_on_recovery(
+                                           self.paths, self.conn, "other-account", job))
+                    return self.pending()[0]["attempts"]
+
+                self.assertEqual(stale_attempts(), 0 if os_locks else 1)
+                held.account_lock.release()
+                self.assertEqual(stale_attempts(), 1 if os_locks else 2)
+
+    def test_a_mark_the_keeper_records_as_it_lets_go_spares_the_job_an_attempt(self):
         self.enqueue()
         held = worker.acquire_slot(self.paths, ACCOUNT, 1)  # as a keeper holds it
         assert held is not None
         held.slot_lock.release()
+        claimed = self.claim()
+        self.assertTrue(worker.start_run(self.conn, claimed.job, ACCOUNT, 10, time.time()))
+        os.utime(str(claimed.path), (time.time() - 7200, time.time() - 7200))
+        probe = Lock._os_live
+        let_go = []  # type: List[bool]
 
-        def stale_attempts() -> int:
-            claimed = self.claim()
-            os.utime(str(claimed.path), (time.time() - 7200, time.time() - 7200))
+        def keeper_lets_go(lock: Lock) -> Optional[bool]:
+            if not let_go:  # the keeper records the job's refusal, then lets the account go
+                let_go.append(True)
+                with db.transaction(self.conn):
+                    self.conn.execute("UPDATE runs SET reason = 'UsageLimitError' "
+                                      "WHERE job_id = ?", (claimed.job.id,))
+                held.account_lock.release()
+            return probe(lock)
+
+        with mock.patch.object(Lock, "_os_live", keeper_lets_go):
             jobs.reclaim_stale(self.paths, time.time(), 1800, worker.MAX_RETRIES,
                                is_free=lambda job: worker._free_on_recovery(
                                    self.paths, self.conn, "other-account", job))
-            return self.pending()[0]["attempts"]
-
-        self.assertEqual(stale_attempts(), 0)
-        held.account_lock.release()
-        self.assertEqual(stale_attempts(), 1)
+        self.assertEqual(let_go, [True])
+        self.assertEqual(self.pending()[0]["attempts"], 0)
 
     def reclaim_and_expect_no_attempt(self) -> None:
         left = list(self.paths.jobs_running.glob("*.moving"))
@@ -614,6 +672,24 @@ class RetryPolicyTests(WorkerCase):
         record(0.98, now + 100, now)
         self.assertEqual(record(None, now + 100, now + 10), {"five_hour": [0.98, now + 100]})
         self.assertEqual(record(None, now + 5000, now + 20), {"five_hour": [None, now + 5000]})
+
+    def test_a_stored_share_never_returns_to_a_report_that_named_no_reset_of_its_own(self):
+        now = time.time()
+        reset = now + 3600
+        worker.record_limits(self.conn, ACCOUNT, RateLimits(
+            "allowed", None, None, None, (), (), False, (Window("five_hour", 0.98, reset),)), now)
+
+        def event(window: dict) -> str:
+            return json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+                "status": "allowed", "isUsingOverage": False,
+                "unifiedWindows": {"five_hour": window}}})
+        stream = "\n".join([event({"utilization": 0.23, "resetsAt": reset}), event({})])
+        limits = rate_limits(stream, 0)
+        assert limits is not None
+        worker.record_limits(self.conn, ACCOUNT, limits, now + 10)
+        usage = worker.plan_usage(self.conn, ACCOUNT)
+        assert usage is not None
+        self.assertNotEqual(usage["windows"]["five_hour"][0], 0.98)
 
     def test_damaged_plan_usage_reads_without_failing(self):
         huge = "1" + "0" * 400

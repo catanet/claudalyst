@@ -95,6 +95,7 @@ def choice_label(label: str, width: int) -> str:
 
 class Ui:
     interactive = False
+    measures = False  # whether Browse pages are measured to fit the screen before they are drawn
     in_workspace = False
 
     def __init__(self, stdin=sys.stdin, stdout=sys.stdout):
@@ -140,7 +141,9 @@ class Ui:
         while True:
             if caption:
                 self.line(caption)
-            choices = [(r.id, "%s  %s  | %s, %dd" % (r.state, r.title, r.scope, r.age_days), "") for r in rows]
+            tags = {"new": "New  ", "changed": "Changed  "}
+            choices = [(r.id, "%s%s  %s  | %s, %dd" % (
+                tags.get(r.seen, ""), r.state, r.title, r.scope, r.age_days), "") for r in rows]
             pick = self.select("Browse learnings", choices + actions, initial)
             if navigate is not None and isinstance(pick, tuple) and pick[0] == "filter":
                 rows, actions, caption, markable = navigate("filter", facet=pick[1], value=pick[2])
@@ -187,6 +190,7 @@ class Ui:
 
 class InteractiveUi(Ui):
     interactive = True
+    measures = True
 
     def __init__(self, stdin=sys.stdin, stdout=sys.stdout):
         super().__init__(stdin, stdout)

@@ -98,7 +98,9 @@ def resolve_account(env: Mapping[str, str], transcript_path: Optional[str],
     transcript, and with no usable transcript root that is the default account, not a skip.
     Without it, the root the transcript sits under decides, and no usable root is the default
     account; a scrubbed session with no usable root is an `account-unknown` skip, never a
-    guess."""
+    guess. An account the transcript's root names, other than the default one, gives the
+    worker that root as its configuration folder, so its model calls bill the login the
+    account is keyed by, whether or not the session was scrubbed."""
     unknown = Account(DEFAULT, None, _UNKNOWN)
     raw = env.get("CLAUDE_CONFIG_DIR", "")
     if raw:
@@ -107,14 +109,10 @@ def resolve_account(env: Mapping[str, str], transcript_path: Optional[str],
             return unknown
         return Account(_key_for_root(_normalize(configured), home), None, None)
     root = config_root_from_transcript(transcript_path or "")
-    if _scrubbed(env):
-        if root is None:
-            return unknown
-        key = _key_for_root(root, home)
-        return Account(key, None if key == DEFAULT else root, None)
     if root is None:
-        return Account(DEFAULT, None, None)
-    return Account(_key_for_root(root, home), None, None)
+        return unknown if _scrubbed(env) else Account(DEFAULT, None, None)
+    key = _key_for_root(root, home)
+    return Account(key, None if key == DEFAULT else root, None)
 
 
 def shell_account(env: Mapping[str, str], home: Path) -> Optional[Account]:

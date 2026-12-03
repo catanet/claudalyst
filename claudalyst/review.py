@@ -642,11 +642,15 @@ def check_restore(conn: sqlite3.Connection, item_id: str, repo_id: Optional[str]
 
 def remove(conn: sqlite3.Connection, paths: StorePaths, item_id: str,
            repo_id: Optional[str]) -> None:
-    """Tombstone the item everywhere, or only for `repo_id`, so it is never learned again."""
+    """Tombstone the item everywhere, or only for `repo_id`, so it is never learned again. The
+    person's own removal is seen (`_mark_own`)."""
     code = check_remove(conn, item_id, repo_id)
     if code is not None:
         raise Refused(code)
-    items.tombstone(conn, _existing(conn, item_id), repo_id)
+    with db.transaction(conn):
+        before = _own_mark(conn, item_id)
+        items.tombstone(conn, _existing(conn, item_id), repo_id)
+        _mark_own(conn, item_id, before)
     log(paths, "item-removed", item=item_id, repo=repo_id)
 
 
@@ -683,6 +687,15 @@ def _restore_in(conn: sqlite3.Connection, item_id: str, repo_id: Optional[str],
         else:
             upkeep.restore_absorbed(conn, merge[0], item_id)
     return merge, restored, left
+
+
+def _merge_members(conn: sqlite3.Connection, item_id: str) -> List[str]:
+    """The kept and absorbed items of the open merge that archived this item; [] for none."""
+    merge = upkeep.open_merge_of(conn, item_id)
+    row = db.merge_get(conn, merge[0]) if merge is not None else None
+    if merge is None or row is None:
+        return []
+    return [merge[1]] + [str(entry["id"]) for entry in json.loads(row["absorbed"])]
 
 
 class _Trial(Exception):
@@ -731,14 +744,20 @@ def restore(conn: sqlite3.Connection, paths: StorePaths, item_id: str,
     changed since (`upkeep.MergeChanged`), the named item alone goes back after the checks of
     `check_restore`, and the merge stays in place (`left_in_place` names the kept item). Each
     path, checks included, is one transaction. The store files the restore queued are written
-    after it commits; a failure there is logged, and they stay queued for the next sync."""
+    after it commits; a failure there is logged, and they stay queued for the next sync. The
+    person's own restore is seen (`_mark_own`): the named item and, when a merge is undone,
+    each item of the merge."""
     with db.transaction(conn):
+        before = {i: _own_mark(conn, i) for i in [item_id] + (
+            _merge_members(conn, item_id) if repo_id is None else [])}
         if expected_revision is not None and conn.execute(
                 "SELECT 1 FROM items JOIN tombstones ON items.id=tombstones.item_id "
                 "WHERE items.id=? AND items.revision=? AND tombstones.repo_id IS ?",
                 (item_id, expected_revision, repo_id)).fetchone() is None:
             raise Refused("stale")
         merge, restored, left = _restore_in(conn, item_id, repo_id, max_skills)
+        for member, mark in before.items():
+            _mark_own(conn, member, mark)
     _files(conn, paths, [item_id] + ([merge[1]] + restored if merge is not None else []))
     if merge is None:
         log(paths, "item-restored", item=item_id, repo=repo_id)

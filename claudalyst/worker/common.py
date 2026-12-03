@@ -9,11 +9,11 @@ import sqlite3
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Mapping, Optional
+from typing import List, Mapping, Optional, Tuple
 
 from .. import accounts, db, jobs
 from ..config import Config
-from ..locks import Lock
+from ..locks import LOCK_DENIED, OS_LOCK_FAILED, Lock
 from ..paths import StorePaths
 from ..runner import MAX_RETRY_AFTER, RunnerError
 
@@ -86,17 +86,19 @@ def _account_lock_path(paths: StorePaths, account: str) -> Path:
 
 def acquire_slot(paths: StorePaths, account: str, max_workers: int,
                  stale_after_s: float = LOCK_STALE_S,
-                 refused: Optional[List[bool]] = None) -> Optional[Slot]:
-    """The account lock, then the first free slot; None when either is not available. When the
-    system refused the account lock's OS lock (`Lock.os_refused`), True is added to
-    `refused`, when given."""
+                 seen: Optional[List[Optional[str]]] = None) -> Optional[Slot]:
+    """The account lock, then the first free slot; None when either is not available. `seen`,
+    when given, gets what file locking did to the account lock: None when it was taken, or the
+    problem that kept it (`Lock.problem`); nothing when a holder simply has it."""
     paths.locks.mkdir(parents=True, exist_ok=True)
     account_lock = Lock(_account_lock_path(paths, account),
                         stale_after_s, os_held=True)  # a live worker keeps its account
     if not account_lock.acquire():
-        if account_lock.os_refused and refused is not None:
-            refused.append(True)
+        if account_lock.problem is not None and seen is not None:
+            seen.append(account_lock.problem)
         return None
+    if seen is not None:
+        seen.append(None)
     for i in range(max_workers):
         slot_lock = Lock(paths.locks / ("slot-%d.lock" % i), stale_after_s)
         if slot_lock.acquire():
@@ -105,34 +107,57 @@ def acquire_slot(paths: StorePaths, account: str, max_workers: int,
     return None
 
 
-# Meta key: when a worker last found its account lock's OS lock refused (`note_os_lock`).
-OS_LOCK_KEY = "os-lock-failed"
+# Meta key prefixes, each the reason code of a problem file locking gave a worker's account lock
+# (`Lock.problem`); the account hash follows, and the record holds when a worker of that account
+# first met it (`note_os_lock`). An earlier version kept `os-lock-failed` for the whole store.
+OS_LOCK_KEY = OS_LOCK_FAILED
+LOCK_KEYS = (OS_LOCK_FAILED, LOCK_DENIED)
 
 
-def note_os_lock(conn: sqlite3.Connection, failed_at: Optional[float]) -> None:
-    """Record when a worker found its account lock's OS lock refused (`Lock.os_refused`), or
-    with None, that a worker took its account lock: the record goes. Nothing is written when
-    there is nothing to change; a store that refuses the write is left as it is, for the next
-    worker to try again."""
+def _lock_key(problem: str, account: str) -> str:
+    return "%s:%s" % (problem, _account_hash(account))
+
+
+def note_os_lock(conn: sqlite3.Connection, account: str, problem: Optional[str],
+                 now: float = 0.0) -> None:
+    """Record that file locking kept a worker from the account's lock (`problem`, one of
+    `LOCK_KEYS`), as of `now` unless that problem is on record already for the account, which
+    keeps the time it was first met; or with None, that a worker took the account's lock,
+    which also clears the store-wide record of an earlier version. Either way the account's
+    record of any other problem goes; another account's records are kept. Nothing is written
+    when there is nothing to change; a store that refuses the write is left as it is, for the
+    next worker to try again."""
+    stale = [_lock_key(key, account) for key in LOCK_KEYS if key != problem]
+    stale += [OS_LOCK_KEY] if problem is None else []
     try:
-        if failed_at is not None:
-            db.meta_set(conn, OS_LOCK_KEY, repr(failed_at))
-        elif db.meta_get(conn, OS_LOCK_KEY) is not None:
-            with db.transaction(conn):
-                conn.execute("DELETE FROM meta WHERE key = ?", (OS_LOCK_KEY,))
+        kept = problem is None or db.meta_get(conn, _lock_key(problem, account)) is not None
+        if kept and all(db.meta_get(conn, key) is None for key in stale):
+            return
+        with db.transaction(conn):
+            for key in stale:
+                conn.execute("DELETE FROM meta WHERE key = ?", (key,))
+            if problem is not None and db.meta_get(conn, _lock_key(problem, account)) is None:
+                db.meta_set(conn, _lock_key(problem, account), repr(now))
     except sqlite3.Error:
         pass
 
 
-def os_lock_failed(conn: sqlite3.Connection) -> Optional[float]:
-    """When a worker last found its account lock's OS lock refused, the store being on a
-    filesystem whose `flock` fails, so no worker runs a job there; None when none did since a
-    worker last took its account lock, or the record is not a time."""
-    value = db.meta_get(conn, OS_LOCK_KEY)
-    try:
-        return _number(float(value)) if value is not None else None
-    except ValueError:
-        return None
+def lock_problem(conn: sqlite3.Connection, account: str) -> Optional[Tuple[str, float]]:
+    """The problem file locking gave a worker of the account its lock since one last took it,
+    as its reason code (`LOCK_KEYS`), with when a worker first met it: `os-lock-failed` while
+    the store sits on a filesystem whose `flock` fails, `lock-denied` while the account's lock
+    file, which this user cannot open, is kept as held. An earlier version's store-wide
+    `os-lock-failed` counts for every account. None when there is none, or its record is not a
+    time."""
+    for key in [_lock_key(key, account) for key in LOCK_KEYS] + [OS_LOCK_KEY]:
+        value = db.meta_get(conn, key)
+        try:
+            at = _number(float(value)) if value is not None else None
+        except ValueError:
+            at = None
+        if at is not None:
+            return key.split(":")[0], at
+    return None
 
 
 def _own_run_counted(conn: sqlite3.Connection, job_id: str, account: str,

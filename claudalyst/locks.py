@@ -66,6 +66,9 @@ _NOT_HELD = frozenset((errno.ENOENT, errno.ELOOP, errno.ENXIO))
 # A file this user cannot open: a holder that opened it before its mode changed may still hold
 # its OS lock, so for a lock whose holders keep one (os_held) this tells nothing.
 _DENIED = frozenset((errno.EACCES, errno.EPERM))
+# Why file locking kept a lock from being taken (`Lock.problem`), as reason codes.
+OS_LOCK_FAILED = "os-lock-failed"  # the system refused an OS lock, or a probe of one failed
+LOCK_DENIED = "lock-denied"  # an os_held lock file this user cannot open was kept as held
 _MAX_LOCK_BYTES = 4096
 
 
@@ -109,7 +112,7 @@ class Lock:
     asleep past stale_after_s) keeps it until it lets go, and one that died is taken over as
     before. Where OS locks are missing or unsupported (no `fcntl` module, or `_UNSUPPORTED`),
     the age rules alone apply; any other failure to take the OS lock refuses the acquisition
-    (`os_refused` tells it), and so does a hold whose file cannot be shown to be the one it made.
+    (`problem` tells it), and so does a hold whose file cannot be shown to be the one it made.
     The OS lock is taken through a writable descriptor, as some network filesystems require for
     an exclusive one. Any lock is judged live while its file carries such a hold, and while
     that cannot be told (a probe that fails for another reason, or for os_held a file this user
@@ -149,9 +152,17 @@ class Lock:
         self._notified = False
         self._token = None  # type: Optional[str]
         self._fd = None  # type: Optional[int]  # the OS lock this holder keeps (os_held)
-        # True after an acquisition the system refused an OS lock for a reason other than
-        # locking being unsupported (`_UNSUPPORTED`), as on a filesystem whose `flock` fails.
-        self.os_refused = False
+        # Why the last acquisition was refused by file locking, when it was: `OS_LOCK_FAILED`
+        # when the system refused an OS lock, or a probe could not tell whether one is held, for
+        # a reason other than locking being unsupported (`_UNSUPPORTED`), as on a filesystem
+        # whose `flock` fails; `LOCK_DENIED` when a lock file this user cannot open was kept as
+        # held (os_held). None otherwise.
+        self.problem = None  # type: Optional[str]
+
+    @property
+    def os_refused(self) -> bool:
+        """True when the last acquisition was refused because OS locks fail here (`problem`)."""
+        return self.problem == OS_LOCK_FAILED
 
     def _folder_ok(self) -> bool:
         """True when the lock's folder is a folder of its own, not a symbolic link."""
@@ -187,7 +198,7 @@ class Lock:
                 continue
             except OSError as exc:
                 taken = exc.errno in _UNSUPPORTED  # no OS locks on this file system
-                self.os_refused = not taken
+                self.problem = None if taken else OS_LOCK_FAILED
                 break
             if self._same(fd, self.path) and self.held():
                 self._fd = fd
@@ -214,7 +225,8 @@ class Lock:
         so a holder that takes its OS lock after the probe (`_os_live`) is never moved aside.
         (True, fd) when taken; (True, None) when no holder can hold one (no `fcntl` module,
         `_UNSUPPORTED`, or no file a holder could have opened: `_NOT_HELD`); (False, None) when
-        a process holds it or that cannot be told."""
+        a process holds it or that cannot be told (`problem` names a file this user cannot open
+        or a failing `flock`)."""
         if not self.os_held:
             return True, None
         try:
@@ -224,6 +236,8 @@ class Lock:
         try:
             fd = os.open(str(self.path), os.O_RDWR | _NOFOLLOW | _NONBLOCK)
         except OSError as exc:
+            if exc.errno in _DENIED:
+                self.problem = LOCK_DENIED
             return exc.errno in _NOT_HELD, None
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -234,7 +248,7 @@ class Lock:
             os.close(fd)
             if exc.errno in _UNSUPPORTED:
                 return True, None
-            self.os_refused = True
+            self.problem = OS_LOCK_FAILED
             return False, None
         return True, fd
 
@@ -260,7 +274,8 @@ class Lock:
         holder could have opened (`_NOT_HELD`: a holder opens the regular file it made), or no
         OS locks here (`_UNSUPPORTED`). A file this user cannot open (`_DENIED`) is such a file
         only for a lock whose holders keep no OS lock. None when it cannot be told: the file
-        cannot be opened or `flock` fails for another reason."""
+        cannot be opened or `flock` fails for another reason; `problem` then names a file this
+        user cannot open (`LOCK_DENIED`) or a failing `flock` (`OS_LOCK_FAILED`)."""
         try:
             import fcntl
         except ImportError:
@@ -270,13 +285,18 @@ class Lock:
         except OSError as exc:
             if exc.errno in _NOT_HELD or (exc.errno in _DENIED and not self.os_held):
                 return False
+            if exc.errno in _DENIED:
+                self.problem = LOCK_DENIED
             return None
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             return True
         except OSError as exc:
-            return False if exc.errno in _UNSUPPORTED else None
+            if exc.errno in _UNSUPPORTED:
+                return False
+            self.problem = OS_LOCK_FAILED
+            return None
         finally:
             os.close(fd)  # which also lets go of the shared lock just taken
         return False
@@ -315,13 +335,16 @@ class Lock:
         """The lock's exact content and modification time when it is stale; None when
         it is live or unreadable. A folder at the path is never judged stale, nor a file a
         live process holds an OS lock on (`_os_live`), whatever its age. When that hold cannot
-        be told, only a file whose recorded process is positively gone on this host is stale."""
+        be told, only a file whose recorded process is positively gone on this host is stale; one
+        kept for that leaves the probe's `problem` in place."""
         judged = self._judge_by_record()
         if judged is None:
             return None
         live = self._os_live()
         if live is None:
-            return judged if self._owner_gone(judged[0]) else None
+            if not self._owner_gone(judged[0]):
+                return None
+            self.problem = None  # what the probe could not tell no longer matters
         return None if live else judged
 
     @staticmethod
@@ -330,6 +353,17 @@ class Lock:
         record = None if text == _IRREGULAR else _parse(text)
         return (record is not None and record["host"] in (None, socket.gethostname())
                 and not pid_alive(record["pid"]))
+
+    def _note_denied(self) -> None:
+        """With os_held, name a lock file this user cannot open (`LOCK_DENIED`) in `problem`,
+        however recent: its holder may still hold its OS lock, so it is kept as held."""
+        if not self.os_held:
+            return
+        try:
+            os.close(os.open(str(self.path), os.O_RDONLY | _NOFOLLOW | _NONBLOCK))
+        except OSError as exc:
+            if exc.errno in _DENIED:
+                self.problem = LOCK_DENIED
 
     def _judge_by_record(self) -> Optional[Tuple[str, float]]:
         try:
@@ -349,6 +383,8 @@ class Lock:
         # By modification time alone, a time too far in the future counts as stale too.
         by_mtime = abs(now - mtime) > self.stale_after_s
         if record is None:
+            if text == _IRREGULAR and not by_mtime and stat.S_ISREG(info.st_mode):
+                self._note_denied()  # a recent file is kept as held: say why it cannot be read
             return (text, mtime) if by_mtime else None
         if record["host"] in (None, socket.gethostname()) and not pid_alive(record["pid"]):
             return (text, mtime)
@@ -485,7 +521,7 @@ class Lock:
     def acquire(self) -> bool:
         if self._token is not None:
             return self.held()
-        self.os_refused = False
+        self.problem = None
         if not self._folder_ok():
             return False
         self._token = uuid.uuid4().hex

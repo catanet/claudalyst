@@ -1,15 +1,18 @@
 import io
 import json
 import sqlite3
+import time
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
-from claudalyst import cli, db, explain, items, jobs, polish
+from claudalyst import cli, db, explain, items, jobs, polish, review, worker
 from claudalyst.app import data, screens
 from claudalyst.app.ui import ScriptedUi
 from claudalyst.identity import Repo
 from tests.helpers import patch_shared, temp_env
 from tests.test_items import make, stored
+from tests.test_jobs import make_job
 
 
 class AppDataTest(unittest.TestCase):
@@ -108,3 +111,67 @@ class AppDataTest(unittest.TestCase):
             view = data.queue(self.ctx, now)
         self.assertNotIn(old, fetched)
         self.assertIn(explain.reason("RunnerTimeout"), view.rows[0]["description"])
+
+    def test_queue_reads_the_wait_and_the_credits_pause_from_one_state(self):
+        until = 4102444800.0  # far ahead
+        real = worker.held_until
+
+        def paused_meanwhile(paths, conn, *args, **kwargs):
+            with closing(self.env.conn()) as writer, db.transaction(writer):
+                # A worker commits a pause after the wait was read.
+                db.meta_set(writer, worker._hold_key("default"), repr(until))
+            return real(paths, conn, *args, **kwargs)
+
+        with patch.object(worker, "held_until", side_effect=paused_meanwhile):
+            view = data.queue(self.ctx, 10000)
+        self.assertEqual((view.cooldown, view.held), (0.0, None))
+        self.assertEqual(data.queue(self.ctx, 10000).held, until)  # the next look shows it
+
+    def test_run_skips_a_job_it_cannot_move_and_makes_the_rest_due(self):
+        later = time.time() + 3 * 86400
+        for key in ("stuck", "free"):
+            jobs.enqueue(self.env.paths, make_job(key, account="default", not_before=later))
+        publish = jobs._publish
+
+        def busy(src, target):
+            if target.name.startswith("stuck"):
+                raise OSError("the queue's publish lock is busy")
+            return publish(src, target)
+
+        with patch.object(jobs, "_publish", side_effect=busy):
+            self.assertEqual(data.run_now(self.ctx), 1)
+        free = jobs.find_queued(self.env.paths, "free")
+        assert free is not None
+        self.assertLess(free.not_before, later)
+
+    def test_run_sets_aside_a_damaged_job_and_makes_the_rest_due(self):
+        later = time.time() + 3 * 86400
+        for key in ("damaged", "sound"):
+            jobs.enqueue(self.env.paths, make_job(key, account="default", not_before=later))
+        own = jobs._own
+
+        def damaged_after_the_scan(path, folder=None):
+            held = own(path, folder)
+            if held is not None and path.name == "damaged.json":
+                held.write_text("{", encoding="utf-8")
+            return held
+
+        with patch.object(jobs, "_own", side_effect=damaged_after_the_scan):
+            self.assertEqual(data.run_now(self.ctx), 1)
+        sound = jobs.find_queued(self.env.paths, "sound")
+        assert sound is not None
+        self.assertLess(sound.not_before, later)
+        self.assertEqual(len(list(self.env.paths.jobs_bad.iterdir())), 1)
+
+    def test_a_refused_retry_makes_no_earlier_part_due(self):
+        later = time.time() + 3 * 86400
+        for key, offset, owner in (("first", 0, "other"), ("second", 100, "default"),
+                                   ("third", 200, "default")):
+            jobs.enqueue(self.env.paths, make_job(key, account=owner, session_id="s1",
+                                                  start_offset=offset, end_offset=offset + 100,
+                                                  not_before=later))
+        with self.assertRaises(review.Refused) as caught:
+            data.retry(self.ctx, "third")
+        self.assertEqual(caught.exception.code, "earlier-elsewhere")
+        self.assertTrue(all(job.not_before == later
+                            for _, job in jobs.queued_jobs(self.env.paths, None)))

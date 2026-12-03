@@ -8,7 +8,7 @@
 </p>
 
 <p>
-  <a href="./README.md"><img src="https://img.shields.io/badge/Claudalyst-v0.3.0%20%C2%B7%20Claude%20Code%20plugin%20%C2%B7%20Python%203.9%2B%20%C2%B7%20Terminal%20app%20%C2%B7%20MIT-C1121F?style=for-the-badge&labelColor=0B0B0B" alt="Claudalyst v0.3.0 · Claude Code plugin · Python 3.9+ · Terminal app · MIT"></a>
+  <a href="./README.md"><img src="https://img.shields.io/badge/Claudalyst-v0.3.1%20%C2%B7%20Claude%20Code%20plugin%20%C2%B7%20Python%203.9%2B%20%C2%B7%20Terminal%20app%20%C2%B7%20MIT-C1121F?style=for-the-badge&labelColor=0B0B0B" alt="Claudalyst v0.3.1 · Claude Code plugin · Python 3.9+ · Terminal app · MIT"></a>
 </p>
 
 <p>
@@ -133,9 +133,9 @@ Either way, start Claude Code, or run `/reload-plugins` in a running session. Le
 
 ### The terminal app
 
-On Home, `b` opens Browse, `r` opens Queue and runs, `s` opens Settings, `p` pauses or resumes learning in this repository, `l` learns from past sessions, and `q` returns to the shell. Press `?` on any screen for its keys.
+On Home, `b` opens Browse, `r` opens Queue and runs, `s` opens Settings, `p` pauses or resumes learning in this repository, `l` learns from past sessions, and `q` returns to the shell. Press `?` on any screen for its keys. The header shows the installed version.
 
-- **Browse learnings.** Find with `/`, filter with `f`, sort with `s`, and page with `[` and `]`. Space marks rows for bulk actions; Enter opens a learning with the words that taught it, where you edit or remove it.
+- **Browse learnings.** Find with `/`, filter with `f`, sort with `s`, and page with `[` and `]`. Space marks rows for bulk actions; Enter opens a learning with the words that taught it, where you edit or remove it. A learning new or changed since you last saw it is tagged `New` or `Changed`. The tag clears once its row has been on screen and you leave Browse, and your own confirm, edit, removal or restore never sets one. Home counts these learnings, as the session-start line does.
 - **Queue and runs.** Waiting jobs and recent runs, refreshed every two seconds. Press `r` to run queued jobs now, or open a job to read its log.
 - **Settings.** Every setting with its purpose. Press `/` to find one.
 
@@ -162,7 +162,7 @@ Press `d`, and answer once. A removed item is never learned again in that reposi
 
 <br>
 
-Every model call runs through your own `claude` login and counts toward your plan's usage. By default each account runs at most 60 background jobs per hour, and a backfill moves on in the hours you use Claude Code, as many as it needs. Parts of a session that cannot hold a lesson are skipped before any model call. A job stopped by the 5-hour or weekly limit is never dropped. That account's work waits for the reset time Claude Code reports. When Claude Code reports that extra usage is unavailable, or `credits` is `use`, the work may be tried again after an hour, by the next worker a session or `claudalyst run` starts, so a plan upgrade or an early reset is noticed. Work stopped at a usage limit, or held back by the hourly job limit, waits for your next session or `claudalyst run`, so a backfill does not run around the clock on its own; a worker a session started may still finish its queue after you close Claude Code. **Run** in **Queue and runs**, or `claudalyst run`, ends a usage-limit wait at once. Once your plan's limit is reached and Claude Code would bill extra usage, learning pauses after the first call billed to credits until that limit resets. Run does not end this pause, since each try would bill again; setting `credits` to `use` ends it and keeps learning on credits. **Queue and runs** shows the 5-hour and weekly use the last call reported.
+Every model call runs through your own `claude` login and counts toward your plan's usage. By default each account runs at most 60 background jobs per hour, and a backfill moves on in the hours you use Claude Code, as many as it needs. Parts of a session that cannot hold a lesson are skipped before any model call. A job stopped by the 5-hour or weekly limit is never dropped. That account's work waits for the reset time Claude Code reports. When Claude Code reports that extra usage is unavailable, or `credits` is `use`, the work may be tried again after an hour, by the next worker a session or `claudalyst run` starts, so a plan upgrade or an early reset is noticed. Work stopped at a usage limit, or held back by the hourly job limit, waits for your next session or `claudalyst run`, so a backfill does not run around the clock on its own; a worker a session started may still finish its queue after you close Claude Code. **Run** in **Queue and runs**, or `claudalyst run`, ends a usage-limit wait at once. Once your plan's limit is reached and Claude Code would bill extra usage, learning pauses after the first call billed to credits until that limit resets. Run does not end this pause, since each try would bill again; setting `credits` to `use` ends it and keeps learning on credits. Neither Run nor `use` ends a wait or pause the store could not record yet: the worker that met it keeps the account until the store takes it or it is over. **Queue and runs** shows the 5-hour and weekly use the last call reported.
 
 </details>
 
@@ -227,7 +227,7 @@ Run `claudalyst uninstall` to uninstall it. It asks once, keeps an install that 
 - **Scrubbed before any model sees it.** Secrets and home paths are removed from transcripts, and every item is scanned for them again before it is stored.
 - **Model output is untrusted.** Every answer must match a strict schema and pass checks in code, or it is dropped, never repaired by guesswork.
 - **Model calls run without tools,** in print mode, with MCP tools disallowed and no saved session.
-- **Repositories are written narrowly.** Claudalyst writes only its own skill folders, `.claude/skills/learned-*/` with the default `prefix`, never follows a symbolic link, and runs git read-only.
+- **Repositories are written narrowly.** Claudalyst writes only its own skill folders, `.claude/skills/learned-*/` with the default `prefix`, and, with `git_exclude` on, one line in the local `info/exclude`. It never follows a symbolic link and runs git read-only.
 - **Your decisions hold.** A removal, a pause or an edit stays in force until you reverse it.
 
 > [!NOTE]
