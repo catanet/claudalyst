@@ -8,7 +8,7 @@ from claudalyst import cli, db, explain, items, jobs, polish
 from claudalyst.app import data, screens
 from claudalyst.app.ui import ScriptedUi
 from claudalyst.identity import Repo
-from tests.helpers import temp_env
+from tests.helpers import patch_shared, temp_env
 from tests.test_items import make, stored
 
 
@@ -23,7 +23,7 @@ class AppDataTest(unittest.TestCase):
         folder = str(self.env.home)
         self.repo = Repo("plain-folder", "path", folder, folder, None, git_top=False)
         for stub in (patch.object(cli, "_cwd", return_value=folder),
-                     patch.object(cli, "resolve_repo", return_value=self.repo)):
+                     patch_shared(cli, "resolve_repo", return_value=self.repo)):
             stub.start()
             self.addCleanup(stub.stop)
 
@@ -50,7 +50,7 @@ class AppDataTest(unittest.TestCase):
         skill = make("skill", repos=[self.repo.id], files={"example.py": "if ready:\n\trun()"})
         items.put(self.conn, skill)
         repo = Repo(self.repo.id, "path", self.repo.root, self.repo.root, None)
-        with patch.object(cli, "resolve_repo", return_value=repo):
+        with patch_shared(cli, "resolve_repo", return_value=repo):
             out = io.StringIO()
             self.assertEqual(cli.main(["show", skill.id, "--json"], self.env.env, out), 0)
             detail = json.loads(out.getvalue())

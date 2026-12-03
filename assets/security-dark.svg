@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 240" width="1280" height="240" role="img" aria-labelledby="security-title security-desc">
+  <title id="security-title">Claudalyst: Security policy</title>
+  <desc id="security-desc">Claudalyst security policy: lines of a transcript with secrets scrubbed in red as a scan passes.</desc>
+  <defs>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#C1121F" stop-opacity="0.2"/>
+      <stop offset="1" stop-color="#C1121F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="scan" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0" stop-color="#C1121F" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#C1121F" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#C1121F" stop-opacity="0"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: ui-sans-serif, system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace; }
+      .kicker { font-size: 13px; font-weight: 700; letter-spacing: 4px; fill: #E5484D; }
+      .title { font-size: 44px; font-weight: 800; letter-spacing: -1px; fill: #F5F5F5; }
+      .tag { font-size: 17px; font-weight: 500; fill: #A3A3A3; }
+      .loop { fill: none; stroke: #F5F5F5; stroke-width: 15; stroke-linecap: round; }
+      .code { fill: #FFFFFF; fill-opacity: 0.13; }
+      .label { font-size: 13px; font-weight: 600; fill: #F5F5F5; }
+      .term { font-size: 14px; fill: #F5F5F5; }
+      .hint { fill: #FFFFFF; fill-opacity: 0.5; }
+      .scan { animation: sweep 6s ease-in-out infinite; }
+      @keyframes sweep { 0%, 100% { transform: translateY(-40px); } 45%, 60% { transform: translateY(130px); } }
+      .secret { fill: #FFFFFF; fill-opacity: 0.13; animation: hide 6s ease-in-out infinite; }
+      @keyframes hide { 0%, 30% { fill: #FFFFFF; fill-opacity: 0.13; } 38%, 92% { fill: #C1121F; fill-opacity: 1; } 100% { fill: #FFFFFF; fill-opacity: 0.13; } }
+      @media (prefers-reduced-motion: reduce) { .scan, .secret { animation: none; } .secret { fill: #C1121F; fill-opacity: 1; } }
+    </style>
+  </defs>
+
+  <circle cx="122" cy="120" r="118" fill="url(#glow)"/>
+  <g aria-label="An open loop around a red point">
+    <path class="loop" d="M 169.5 159.9 A 62 62 0 1 1 169.5 80.1"/>
+    <circle cx="122" cy="120" r="8.5" fill="#C1121F"/>
+  </g>
+
+  <text x="244" y="86" class="mono kicker">CLAUDALYST · SECURITY</text>
+  <text x="241" y="138" class="sans title">Security policy</text>
+  <text x="244" y="174" class="sans tag">Report privately. What is in scope, and what is already guarded.</text>
+
+  <clipPath id="sec"><rect x="900" y="44" width="320" height="152" rx="14"/></clipPath>
+  <rect x="900" y="44" width="320" height="152" rx="14" fill="#FFFFFF" fill-opacity="0.04"/>
+  <rect x="900" y="44" width="320" height="152" rx="14" fill="none" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.5"/>
+  <g clip-path="url(#sec)">
+    <rect x="924" y="68" width="150" height="8" rx="4" class="code"/>
+    <rect x="924" y="90" width="92" height="8" rx="4" class="code"/><rect x="1024" y="90" width="120" height="8" rx="4" class="secret"/>
+    <rect x="924" y="112" width="210" height="8" rx="4" class="code"/>
+    <rect x="924" y="134" width="60" height="8" rx="4" class="code"/><rect x="992" y="134" width="96" height="8" rx="4" class="secret"/>
+    <rect x="924" y="156" width="176" height="8" rx="4" class="code"/>
+    <rect x="900" y="44" width="320" height="40" fill="url(#scan)" class="scan"/>
+  </g>
+  <text x="1200" y="180" text-anchor="end" class="mono label" fill-opacity="0.8">scrubbed</text>
+</svg>

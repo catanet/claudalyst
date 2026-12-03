@@ -95,6 +95,7 @@ def overview() -> str:
              "  claudalyst COMMAND [ARGS] [OPTIONS]  Run a command.",
              "  claudalyst COMMAND --help            Show the command's parameters.",
              "", "Global options",
+             "  --dir NAME   Use the Claude Code folder ~/.NAME, or a path. Put it first.",
              "  -h, --help   Show this command list.",
              "  --version    Print the installed plugin version."]
     for group, commands in _GROUPS.items():

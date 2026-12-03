@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 240" width="1280" height="240" role="img" aria-labelledby="architecture-title architecture-desc">
+  <title id="architecture-title">Claudalyst: How it works</title>
+  <desc id="architecture-desc">Claudalyst architecture: capture, learn and deliver, three steps joined by a red pulse.</desc>
+  <defs>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#C1121F" stop-opacity="0.2"/>
+      <stop offset="1" stop-color="#C1121F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="scan" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0" stop-color="#C1121F" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#C1121F" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#C1121F" stop-opacity="0"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: ui-sans-serif, system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace; }
+      .kicker { font-size: 13px; font-weight: 700; letter-spacing: 4px; fill: #E5484D; }
+      .title { font-size: 44px; font-weight: 800; letter-spacing: -1px; fill: #F5F5F5; }
+      .tag { font-size: 17px; font-weight: 500; fill: #A3A3A3; }
+      .loop { fill: none; stroke: #F5F5F5; stroke-width: 15; stroke-linecap: round; }
+      .code { fill: #FFFFFF; fill-opacity: 0.13; }
+      .label { font-size: 13px; font-weight: 600; fill: #F5F5F5; }
+      .term { font-size: 14px; fill: #F5F5F5; }
+      .hint { fill: #FFFFFF; fill-opacity: 0.5; }
+      .travel { animation: travel 4.5s ease-in-out infinite; }
+      @keyframes travel { 0% { transform: translateX(0); } 40%, 50% { transform: translateX(130px); } 90%, 100% { transform: translateX(260px); } }
+      .node { animation: lit 4.5s ease-in-out infinite; }
+      .n2 { animation-delay: 1.8s; } .n3 { animation-delay: 4.05s; }
+      @keyframes lit { 0%, 10% { stroke-opacity: 1; } 30%, 100% { stroke-opacity: 0.35; } }
+      @media (prefers-reduced-motion: reduce) { .travel, .node { animation: none; } }
+    </style>
+  </defs>
+
+  <circle cx="122" cy="120" r="118" fill="url(#glow)"/>
+  <g aria-label="An open loop around a red point">
+    <path class="loop" d="M 169.5 159.9 A 62 62 0 1 1 169.5 80.1"/>
+    <circle cx="122" cy="120" r="8.5" fill="#C1121F"/>
+  </g>
+
+  <text x="244" y="86" class="mono kicker">CLAUDALYST · ARCHITECTURE</text>
+  <text x="241" y="138" class="sans title">How it works</text>
+  <text x="244" y="174" class="sans tag">Capture, learn and deliver, and what keeps each step safe.</text>
+
+  <g stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="2">
+    <line x1="975" y1="120" x2="1005" y2="120"/>
+    <line x1="1105" y1="120" x2="1135" y2="120"/>
+  </g>
+  <rect x="875" y="96" width="100" height="48" rx="10" fill="#FFFFFF" fill-opacity="0.04" stroke="#C1121F" stroke-width="2" class="node n1"/>
+  <text x="925" y="125" text-anchor="middle" class="mono label">Capture</text>
+  <rect x="1005" y="96" width="100" height="48" rx="10" fill="#FFFFFF" fill-opacity="0.04" stroke="#C1121F" stroke-width="2" class="node n2"/>
+  <text x="1055" y="125" text-anchor="middle" class="mono label">Learn</text>
+  <rect x="1135" y="96" width="100" height="48" rx="10" fill="#FFFFFF" fill-opacity="0.04" stroke="#C1121F" stroke-width="2" class="node n3"/>
+  <text x="1185" y="125" text-anchor="middle" class="mono label">Deliver</text>
+  <circle cx="925" cy="168" r="6" fill="#C1121F" class="travel"/>
+  <line x1="925" y1="168" x2="1185" y2="168" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1.5" stroke-dasharray="3 5"/>
+</svg>

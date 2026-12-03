@@ -2,7 +2,7 @@
 # CodeRabbit configuration (V3). Reference: https://docs.coderabbit.ai/reference/configuration-v3
 #
 # Claudalyst is a Claude Code plugin (Python 3.9+ supported, 3.11+ recommended; standard-library hooks and workers) that learns rules and
-# skills from session transcripts. Its guarantees are stated in README.md, SECURITY.md and
+# skills from session transcripts. Its guarantees are stated in ARCHITECTURE.md, SECURITY.md and
 # CODING_GUIDELINES.md and pinned by the test suite and Pyright (see .github/workflows/ci.yml).
 # Review guidance lives in .coderabbit/instructions/; there are no custom checks in this file.
 version: 3
@@ -21,6 +21,8 @@ reviews:
         - files: CODING_GUIDELINES.md
           applyTo: "claudalyst/**,hooks/**,tests/**"
         - files: SECURITY.md
+          applyTo: "claudalyst/**,hooks/**"
+        - files: ARCHITECTURE.md
           applyTo: "claudalyst/**,hooks/**"
     merge_risk_instructions: >-
       Rate merge risk higher for changes to: which transcript text counts as typed
@@ -50,9 +52,9 @@ reviews:
           - label: sync
             instructions: Changes to delivering skills into repositories or importing edits (deliver.py, sync.py, edits.py, materialized.py, safedir.py, skillfile.py, rules.py).
           - label: worker
-            instructions: Changes to hooks, the worker, the job queue, locks, accounts or the model runner (hooks/, hook.py, worker.py, jobs.py, locks.py, lifetime.py, spawn.py, runner.py, accounts.py, identity.py, paths.py).
+            instructions: Changes to hooks, the worker, the job queue, locks, accounts or the model runner (hooks/, hook.py, worker/, jobs.py, locks.py, lifetime.py, spawn.py, runner.py, accounts.py, identity.py, paths.py).
           - label: cli
-            instructions: Changes to commands, settings or the learn skill (cli.py, settings.py, config.py, skills/).
+            instructions: Changes to commands, settings or the learn skill (cli/, settings.py, config.py, skills/).
           - label: tests
             instructions: Changes under tests/.
           - label: docs
@@ -62,7 +64,7 @@ reviews:
           - label: dependencies
             instructions: Changes that only update a pinned version of a tool or action.
           - label: security
-            instructions: Changes that affect a guarantee in SECURITY.md or a trust boundary in CODING_GUIDELINES.md.
+            instructions: Changes that affect a guarantee in SECURITY.md or ARCHITECTURE.md, or a trust boundary in CODING_GUIDELINES.md.
           - label: breaking-change
             instructions: Changes that alter a command, a setting, the store layout or schema, or the hook contract in a way existing users notice.
 fun:

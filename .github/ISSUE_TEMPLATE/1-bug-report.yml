@@ -1,0 +1,103 @@
+name: Bug report
+description: Claudalyst did something wrong, or failed to do what it should.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting it. Update first with `claudalyst update` and check that the bug is still there.
+
+        > [!CAUTION]
+        > Never paste transcript content, learned rules or skills from private work, secrets, or anything from `state.db`. If the bug only shows with your data, describe its shape (a paste inside an answer, a skill with three supporting files) or build a synthetic session that reproduces it.
+
+  - type: checkboxes
+    id: preflight
+    attributes:
+      label: Before you submit
+      options:
+        - label: I searched the open and closed issues, and this is not reported yet.
+          required: true
+        - label: I am on the latest release, and this report covers one bug.
+          required: true
+        - label: This report holds no transcript content, private learned items, secrets or home paths.
+          required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened
+      description: What Claudalyst did, with any message it printed.
+      placeholder: After `claudalyst --dir claude-work backfill`, Queue and runs shows every job as failed with "Reported reason".
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Numbered steps in a scratch repository, with a synthetic session if the bug needs one.
+      placeholder: |
+        1. `git init demo && cd demo`
+        2. Start a session, correct Claude twice, and end it.
+        3. Run `claudalyst queue`.
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Claudalyst version
+      description: "`claudalyst version`"
+      placeholder: claudalyst 0.3.0
+    validations:
+      required: true
+
+  - type: input
+    id: claude-code
+    attributes:
+      label: Claude Code version
+      description: "`claude --version`"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux
+        - WSL
+        - macOS
+        - Windows
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: python
+    attributes:
+      label: Python and SQLite versions
+      description: "`python3 -I -c 'import sys, sqlite3; print(sys.version.split()[0], sqlite3.sqlite_version)'`"
+      placeholder: 3.11.9 3.45.1
+    validations:
+      required: true
+
+  - type: textarea
+    id: status
+    attributes:
+      label: Status
+      description: The parts of `claudalyst status` that bear on the problem, such as the counts, runs and failures. Replace your home folder with `~`, and repository, profile and skill folder names with placeholders.
+      render: json
+
+  - type: textarea
+    id: log
+    attributes:
+      label: Log lines
+      description: The relevant lines of `logs/claudalyst.log` in the store (`claudalyst status` shows where it is). They hold reason codes, not transcript text. Replace your home folder with `~`, and repository, profile and skill folder names with placeholders.
+      render: text

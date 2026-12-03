@@ -17,6 +17,9 @@ REASONS = {
     "other": "The model reported an unspecified error",
     "RunnerError": "The model run failed", "PendingAnswer": "The model has not returned an answer",
     "UsageLimitError": "The account reached its usage limit",
+    "AccountWaiting": "The account was waiting for its usage limit to reset",
+    "CreditsHeld": "Extra usage is paused until the billed window resets",
+    "TryUnreserved": "The hourly try at the usage limit could not be taken",
     "TransientError": "The model service was temporarily unavailable",
     "NoOutputTimeout": "No model output arrived before the timeout",
     "RunnerTimeout": "The model ran past its time limit", "MalformedOutput": "The answer was unreadable",
@@ -41,8 +44,16 @@ REASONS = {
     "not-in-scope": "The learning is no longer in this repository",
     "ConfigUnreadable": "The settings could not be read",
     "config-unreadable": "The settings could not be read",
+    "config-dir-missing": "No Claude Code folder by that name. --dir claude-work names ~/.claude-work.",
     "launcher-exists": "An existing command at ~/.local/bin/claudalyst was left in place.",
     "worker-spawn-failed": "The worker could not start. Queued work is saved.",
+    "os-lock-failed": ("Learning stopped: file locks fail where the store is kept. Keep the store "
+                       "on a local filesystem with working file locks."),
+    "queue-unreadable": ("A queue file could not be read, so this part of the session waits "
+                         "for the next capture"),
+    "earlier-unreadable": ("A queue file Claudalyst cannot read may hold an earlier part of "
+                           "this session, so this part waits. Check the permissions of the "
+                           "store's jobs folder."),
 }
 WAIT_REASONS = {"checkout": "CheckoutMissing", "unfinished": "UnfinishedRecord", "config": "ConfigUnreadable"}
 KINDS = {"segment": "Learn", "polish": "Details", "merge": "Merge"}
@@ -52,7 +63,7 @@ EVENTS = {
     "job-stopped": "Stopped", "job-error": "Failed", "job-lost": "Lost its queue file",
     "job_dropped": "Dropped", "segment-skipped": "Skipped", "segment-finished": "Session part finished",
     "purpose-rejected": "Purpose check failed", "merge-finished": "Merge finished",
-    "merge-skipped": "Merge skipped", "merge-dropped": "Merge dropped",
+    "merge-skipped": "Merge skipped", "merge-dropped": "Merge dropped", "job-waiting": "Waiting",
 }
 
 
@@ -124,12 +135,46 @@ def clock(at) -> str:
         return "unknown time"
 
 
-def job_state(job, run, now, *, budget_left, budget_frees_at, earlier, cooldown_until):
+WINDOWS = {"five_hour": "5-hour", "seven_day": "Weekly", "seven_day_opus": "Weekly Opus",
+           "seven_day_sonnet": "Weekly Sonnet"}
+
+
+def plan_usage(usage, now, *, resets=True) -> Optional[str]:
+    """The plan usage calls last reported (`worker.plan_usage`), in words: each window that
+    has not reset since, with its share used and, with resets, when it resets; then whether
+    calls run on credits. None when there is nothing to show."""
+    if not usage:
+        return None
+    windows = usage.get("windows") or {}
+    known = list(WINDOWS)
+    parts = []
+    for name in sorted(windows, key=lambda n: (known.index(n) if n in known else len(known), n)):
+        used, reset = windows[name]
+        if used is None or (reset is not None and reset <= now):
+            continue
+        text = "%s %d%%" % (WINDOWS.get(name) or name.replace("_", " ").capitalize(), round(used * 100))
+        if resets and reset is not None:
+            text += " (resets %s)" % clock(reset)
+        parts.append(text)
+    billed = usage.get("billed_until")
+    if isinstance(billed, (int, float)) and not isinstance(billed, bool) and billed > now:
+        parts.append("on credits")
+    return "  ·  ".join(parts) or None
+
+
+def job_state(job, run, now, *, budget_left, budget_frees_at, earlier, cooldown_until,
+              held_until=None, unreadable=False):
+    """A queued job's state in words. With unreadable, a queue file that cannot be read may
+    hold an earlier part of its session, which it waits for (`earlier-unreadable`)."""
     from . import worker
+    if held_until and held_until > now and held_until >= (cooldown_until or 0):
+        return "Paused on credits until " + clock(held_until)
     if cooldown_until and cooldown_until > now:
         return "Account usage limit until " + clock(cooldown_until)
     if earlier:
         return "Waiting for an earlier part of this session"
+    if unreadable:
+        return reason("earlier-unreadable")
     if budget_left <= 0 and budget_frees_at:
         return "Waiting for the hourly limit until " + clock(budget_frees_at)
     if job.not_before > now:

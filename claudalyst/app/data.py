@@ -1,13 +1,14 @@
 """Store reads shared by screens and plain commands."""
 import json
 import math
+import os
 import time
 from collections import Counter
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple, TypedDict
 
-from .. import cli, db, explain, hook, items, jobs, polish, review, settings, worker
+from .. import cli, config, db, explain, hook, items, jobs, polish, review, settings, worker
 from ..log import LOG_NAME
 
 
@@ -197,11 +198,35 @@ class QueueView:
     left: int
     cooldown: Optional[float]
     frees_at: Optional[float] = None
+    usage: Optional[dict] = None  # the plan usage calls last reported (`worker.shown_usage`)
+    held: Optional[float] = None  # the end of the credits pause in force (`worker.held_until`)
+    usage_until: Optional[float] = None  # the usage limit's own reset (`worker.cooldown_until`)
+    limit: int = 0  # the hourly budget `left` was counted against
+    usage_since: Optional[float] = None  # when that limit's refusal was recorded
+    # When a worker last found its account lock's OS lock refused (`worker.os_lock_failed`).
+    lock_failed: Optional[float] = None
+
+
+def _settings(ctx):
+    """ctx.cfg, read again from the file when the file changed since the last look."""
+    try:
+        info = os.stat(str(ctx.paths.config))
+        stamp = (info.st_mtime_ns, info.st_size, info.st_ino)  # type: Optional[tuple]
+    except OSError:
+        stamp = None
+    if getattr(ctx, "_settings_stamp", "unread") != stamp:
+        ctx.cfg = config.load_config(ctx.paths.config)
+        ctx._settings_stamp = stamp
+    return ctx.cfg
 
 
 def queue(ctx, now) -> QueueView:
     key = account(ctx).key
-    all_jobs = jobs.queued_jobs(ctx.paths, None)
+    # Settings read again only when the file changed, and before the budget is counted: a
+    # refresh every two seconds must not log a bad file each time, nor go on with a choice
+    # another shell replaced.
+    _settings(ctx)
+    all_jobs, whole = jobs.queue_scan(ctx.paths, None)
     earliest = {}
     for _, job in all_jobs:
         if job.session_id:
@@ -216,10 +241,13 @@ def queue(ctx, now) -> QueueView:
         def frees_at(runs) -> Optional[float]:
             return runs[-limit]["started"] + worker.HOUR_S if len(runs) >= limit else None
         frees = frees_at(starts)
-        try:
-            cooldown = float(db.meta_get(conn, worker._cooldown_key(key)) or 0)
-        except ValueError:
-            cooldown = 0
+        # The wait shown and the one a run from this view may end come from one read.
+        cooldown, usage_until, usage_since = worker.wait_shown(ctx.paths, conn, ctx.cfg, key,
+                                                               fresh=False)
+        usage_until = usage_until or None
+        held = worker.held_until(ctx.paths, conn, ctx.cfg, key, fresh=False) or None
+        usage = worker.shown_usage(ctx.paths, conn, key, now)
+        lock_failed = worker.os_lock_failed(conn)
         rows = []
         for state, job in all_jobs:
             if job.account != key:
@@ -229,13 +257,16 @@ def queue(ctx, now) -> QueueView:
                 row = conn.execute("SELECT code, reason FROM runs WHERE job_id=? AND account=? AND finished IS NOT NULL",
                                    (job.id, db.account_value(key))).fetchone()
             earlier = bool(job.session_id and earliest[job.session_id] < job.start_offset)
+            # A file that cannot be read may hold an earlier part, which a worker waits for.
+            unreadable = (state == "pending" and not earlier and not whole
+                          and _uncovered_before(conn, job))
             # The worker reuses a retry's own place, even when the limit was lowered.
             slot = frees
             if slot is not None and job.id in counted:
                 slot = frees_at([r for r in starts if r["job_id"] != job.id])
             sentence = "Running" if state == "running" else explain.job_state(
                 job, row, now, budget_left=1 if slot is None else 0, budget_frees_at=slot,
-                earlier=earlier, cooldown_until=cooldown)
+                earlier=earlier, cooldown_until=cooldown, held_until=held, unreadable=unreadable)
             items_count = 0
             if job.kind == polish.KIND:
                 targets = job.payload.get("items")
@@ -257,7 +288,8 @@ def queue(ctx, now) -> QueueView:
                                duration=None if r["finished"] is None else round(r["finished"]-r["started"], 1),
                                reason=r["reason"], code=r["code"], exit_code=r["exit_code"], api_status=r["api_status"],
                                summary=summary))
-    return QueueView(rows, recent, len(all_jobs)-len(rows), len(counted), left, cooldown, frees)
+    return QueueView(rows, recent, len(all_jobs)-len(rows), len(counted), left, cooldown, frees, usage,
+                     held, usage_until, limit, usage_since, lock_failed)
 
 
 def run_kind(job_id: str, summary: dict) -> str:
@@ -280,7 +312,9 @@ class Home(TypedDict):
     running: int
     used: int
     left: int
+    limit: int
     last_run: Optional[dict]
+    plan: Optional[str]
     paused: bool
     initialized: bool
 
@@ -297,27 +331,95 @@ def home(ctx, *, queue_view=None) -> Home:
                 learnings={" ".join(k): n for k, n in counts.items()}, proposals=pending,
                 unconfirmed=sum(n for (_, status), n in counts.items() if status != "confirmed"),
                 waiting=sum(r["state"] == "pending" for r in view.rows), running=sum(r["state"] == "running" for r in view.rows),
-                used=view.used, left=view.left, last_run=view.recent[0] if view.recent else None,
-                paused=paused, initialized=settings.initialized(ctx.paths.config))
+                used=view.used, left=view.left, limit=view.limit, last_run=view.recent[0] if view.recent else None,
+                plan=explain.plan_usage(view.usage, time.time(), resets=False), paused=paused, initialized=settings.initialized(ctx.paths.config))
 
 
-def retry(ctx, job_id):
+def _end_cooldown(ctx, view) -> None:
+    """The person asked for the run: the usage-limit wait the view showed ends, and the worker
+    tries once (`worker.end_wait`); a wait recorded since is kept, even one with the same
+    reset. A credits pause stays until the setting changes."""
+    if view.usage_until and view.usage_until > time.time():
+        with closing(ctx.connect()) as conn:
+            worker.end_wait(ctx.paths, conn, account(ctx).key, view.usage_until,
+                            view.usage_since)
+
+
+def _uncovered_before(conn, job: jobs.Job) -> bool:
+    """True when an earlier part of the job's session may still be outstanding: a segment job
+    that starts past where the session's ledger reaches (`db.ledger_reach`, committed work and
+    recorded skips). Nothing can precede offset 0."""
+    if job.kind != "segment" or not job.session_id or job.start_offset <= 0:
+        return False
+    return job.start_offset > db.ledger_reach(conn, job.session_id)
+
+
+def _refuse_unread(ctx, job: jobs.Job, whole: bool) -> None:
+    """Refuse a retry with `earlier-unreadable` when the scan was not whole and an earlier part
+    of the job's session may be outstanding (`_uncovered_before`): a queue file that cannot
+    be read may hold it, and a worker would make the job wait for it."""
+    if not whole:
+        with closing(ctx.connect()) as conn:
+            if _uncovered_before(conn, job):
+                raise review.Refused("earlier-unreadable")
+
+
+def retry(ctx, job_id, shown=None):
+    """Make one waiting job due now, with the earlier parts of its session it waits for, ending
+    the account's usage-limit wait too: the one the `shown` view showed the person, else the
+    one read here (`_end_cooldown`). Whether the job may be retried is always read afresh. It
+    is refused (`not-pending`) when the job started or finished since the view, or when an
+    earlier part could not be made due, or is held only by a reschedule (a `.moving` file, due
+    or not, with no pending or running copy): a worker would make the job wait for that part
+    again. The queue is scanned again before the job is made due, so an earlier part a
+    reschedule hid from the first scan is still found. A queue file that cannot be read
+    refuses it (`earlier-unreadable`) on either scan only where an earlier part may be
+    outstanding (`_uncovered_before`)."""
     view = queue(ctx, time.time())
-    if view.cooldown and view.cooldown > time.time():
-        raise review.Refused("usage-limit")
     if not any(r["id"] == job_id and r["state"] == "pending" for r in view.rows):
         raise review.Refused("not-pending")
-    if not jobs.retry_now(ctx.paths, job_id, time.time()):
+    key = account(ctx).key
+    queued, whole = jobs.queue_scan(ctx.paths, key, moving=True)
+    target = next((job for state, job in queued if state == "pending" and job.id == job_id), None)
+    if target is None:
         raise review.Refused("not-pending")
+    _refuse_unread(ctx, target, whole)  # only a segment job has earlier parts
+    now = time.time()
+    earlier = {job.id for _, job in queued if target.session_id and job.id != job_id
+               and job.session_id == target.session_id and job.start_offset < target.start_offset}
+    # The earlier parts first: a worker that claims the job the moment it is due then finds
+    # nothing ahead of it still waiting. Each must be due, running or finished before the job
+    # is made due. The account's wait ends last, and only for a job that was made due: until
+    # then no worker takes any of them.
+    for state, job in queued:
+        if state == "pending" and job.id in earlier:
+            jobs.retry_now(ctx.paths, job.id, now)
+    if target.session_id:
+        # Every earlier part, even one the first scan missed while a reschedule moved it. A
+        # part seen only in a `.moving` file is claimable by no worker until it is published,
+        # whatever time it carries.
+        after, whole = jobs.queue_scan(ctx.paths, key, moving=True)
+        _refuse_unread(ctx, target, whole)
+        if any(job.id != job_id and job.session_id == target.session_id
+               and job.start_offset < target.start_offset
+               and (state == "moving" or state == "pending" and job.not_before > now)
+               for state, job in after):
+            raise review.Refused("not-pending")
+    if not jobs.retry_now(ctx.paths, job_id, now):
+        raise review.Refused("not-pending")
+    _end_cooldown(ctx, view if shown is None else shown)
 
 
-def run_now(ctx) -> int:
-    """Make every waiting job of this account due now, as `retry` does for one; a usage-limit
-    wait is left alone, since the account cannot run until it resets. Returns how many."""
+def run_now(ctx, shown=None) -> int:
+    """Make every waiting job of this account due now, as `retry` does for one, ending the
+    account's usage-limit wait too: the one the `shown` view showed the person, else the one
+    read here. The jobs are read afresh. Returns how many."""
     view = queue(ctx, time.time())
-    if view.cooldown and view.cooldown > time.time():
-        return 0
-    return sum(jobs.retry_now(ctx.paths, r["id"], time.time()) for r in view.rows if r["state"] == "pending")
+    due = [r["id"] for r in view.rows if r["state"] == "pending"]
+    made = sum(jobs.retry_now(ctx.paths, job_id, time.time()) for job_id in due)
+    if made:  # the wait ends only for work that was made due
+        _end_cooldown(ctx, view if shown is None else shown)
+    return made
 
 
 def job_log(ctx, job_id):

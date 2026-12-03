@@ -7,7 +7,7 @@ paths:
 ---
 
 Name the changed behavior, the reachable input and the wrong result. Cite the rule in
-CODING_GUIDELINES.md or SECURITY.md, or the test, that defines the expected result.
+CODING_GUIDELINES.md, SECURITY.md or ARCHITECTURE.md, or the test, that defines the expected result.
 
 Check each change against the trust boundaries in CODING_GUIDELINES.md section 1:
 

@@ -670,7 +670,7 @@ class InteractiveUi(Ui):
 
         return ConditionalContainer(panel, filter=Condition(lambda: menu.filtering))
 
-    def _layout(self, app, method, message, menu, cells, home, limit, bindings, live, shortcuts,
+    def _layout(self, app, method, message, menu, cells, home, bindings, live, shortcuts,
                 navigate, search, preview, refresh, facets=None):
         from prompt_toolkit.data_structures import Point
         from prompt_toolkit.filters import Condition
@@ -839,7 +839,7 @@ class InteractiveUi(Ui):
                            for key, action, label in shortcuts if self._available(menu, action))
             return current
 
-        self._help_layout(app, parts, focus, bindings, active_keys, method, home, limit, menu, page_hint, shortcuts)
+        self._help_layout(app, parts, focus, bindings, active_keys, method, home, menu, page_hint, shortcuts)
 
         class WorkspaceRenderer(Renderer):
             def render(self, app, layout, is_done=False):
@@ -872,7 +872,7 @@ class InteractiveUi(Ui):
         app.renderer = WorkspaceRenderer(app.renderer.style, app.output, full_screen=True)
         app.erase_when_done = True
 
-    def _help_layout(self, app, parts, focus, bindings, keys, method, home, limit, menu, page_hint, shortcuts):
+    def _help_layout(self, app, parts, focus, bindings, keys, method, home, menu, page_hint, shortcuts):
         from prompt_toolkit.data_structures import Point
         from prompt_toolkit.filters import Condition
         from prompt_toolkit.layout import ConditionalContainer, Dimension, FormattedTextControl, HSplit, Layout, Window
@@ -912,7 +912,7 @@ class InteractiveUi(Ui):
         bindings.add("pagedown", filter=showing_help, eager=True)(scroll_help(1))
         def footer_text():
             size = app.output.get_size()
-            return display.footer(home, limit, size.columns, roomy(), compact=size.rows < 17)
+            return display.footer(home, home["limit"], size.columns, roomy(), compact=size.rows < 17)
 
         footer = Window(FormattedTextControl(footer_text), style="class:footer",
                         height=lambda: 1 + sum(s.count("\n") for _, s in footer_text()))
@@ -1031,7 +1031,7 @@ class InteractiveUi(Ui):
         if self.ctx is not None:
             from . import data
             self._layout(question.application, method, message, menu, cells, data.home(self.ctx),
-                         self.ctx.cfg.hourly_job_budget, bindings, live, shortcuts, navigate, search, preview, refresh,
+                         bindings, live, shortcuts, navigate, search, preview, refresh,
                          facets)
         if menu is not None and navigate is not None:
             @bindings.add("escape", filter=Condition(lambda: bool(menu.marked) and not self.show_keys), eager=True)

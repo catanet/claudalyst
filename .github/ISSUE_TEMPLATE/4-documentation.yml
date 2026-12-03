@@ -1,0 +1,33 @@
+name: Documentation
+description: Something in the docs is wrong, unclear or missing.
+labels: [docs]
+body:
+  - type: dropdown
+    id: page
+    attributes:
+      label: Where
+      options:
+        - README
+        - ARCHITECTURE.md
+        - DEV.md
+        - CONTRIBUTING.md
+        - CODING_GUIDELINES.md
+        - SECURITY.md
+        - The learn skill
+        - Command help (claudalyst --help)
+        - The terminal app's text
+    validations:
+      required: true
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is wrong or missing
+      description: Quote the passage, or name the section.
+    validations:
+      required: true
+
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested wording

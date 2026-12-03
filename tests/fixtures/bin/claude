@@ -122,10 +122,27 @@ def plugin(args):
 if sys.argv[1:2] == ["plugin"]:
     sys.exit(plugin(sys.argv[2:]))
 
+def emit(result, limits=None):
+    """Print the run's output: the message stream, one object per line, when asked for
+    stream-json (with a rate_limit_event when `limits` is given), else the lone envelope."""
+    if "stream-json" not in sys.argv:
+        print(json.dumps(result))
+        return
+    print(json.dumps({"type": "system", "subtype": "init"}))
+    if limits is not None:
+        print(json.dumps({"type": "rate_limit_event", "rate_limit_info": limits}))
+    print(json.dumps(result))
+
+
 if mode == "slow":
     time.sleep(30)
 elif mode in ("flood-stdout", "flood-stderr"):
+    # With CLAUDALYST_STUB_LIMITS, an event first, then output past any small limit.
     out = sys.stdout if mode == "flood-stdout" else sys.stderr
+    limits = os.environ.get("CLAUDALYST_STUB_LIMITS")
+    if limits:
+        print(json.dumps({"type": "rate_limit_event", "rate_limit_info": json.loads(limits)}))
+        sys.stdout.flush()  # before the flood, on whichever stream it is
     try:
         for _ in range(64):
             out.write("x" * 4096)
@@ -133,16 +150,36 @@ elif mode in ("flood-stdout", "flood-stderr"):
     except OSError:
         pass
     time.sleep(30)
+elif mode == "stall":
+    # The stream starts (and reports CLAUDALYST_STUB_LIMITS, then prints the line
+    # CLAUDALYST_STUB_RESULT), then the answer never comes.
+    print(json.dumps({"type": "system", "subtype": "init"}))
+    limits = os.environ.get("CLAUDALYST_STUB_LIMITS")
+    if limits:
+        print(json.dumps({"type": "rate_limit_event", "rate_limit_info": json.loads(limits)}))
+    if os.environ.get("CLAUDALYST_STUB_RESULT"):
+        print(os.environ["CLAUDALYST_STUB_RESULT"])
+    sys.stdout.flush()
+    time.sleep(30)
+elif mode == "refused-event":
+    # Only an event refusing the call under the plan, no result, and a clean exit.
+    print(json.dumps({"type": "system", "subtype": "init"}))
+    print(json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+        "status": "rejected", "resetsAt": int(time.time()) + 7200, "rateLimitType": "five_hour",
+        "isUsingOverage": False}}))
 elif mode == "malformed":
     print("this is not json {")
 elif mode == "usage-limit":
     reset = int(time.time()) + 3600
-    print(json.dumps({"type": "result", "subtype": "success", "is_error": True,
-                      "api_error_status": 429,
-                      "result": "Claude AI usage limit reached|%d" % reset}))
+    emit({"type": "result", "subtype": "success", "is_error": True, "api_error_status": 429,
+          "result": "Claude AI usage limit reached|%d" % reset},
+         {"status": "rejected", "resetsAt": reset, "rateLimitType": "five_hour",
+          "isUsingOverage": False})
     sys.exit(1)
 else:
     answers = json.loads(os.environ.get("CLAUDALYST_STUB_ANSWERS", "[]"))
     answer = answers[index] if index < len(answers) else {}
-    print(json.dumps({"type": "result", "subtype": "success", "is_error": False,
-                      "result": json.dumps(answer), "structured_output": answer}))
+    limits = os.environ.get("CLAUDALYST_STUB_LIMITS")
+    emit({"type": "result", "subtype": "success", "is_error": False,
+          "result": json.dumps(answer), "structured_output": answer},
+         json.loads(limits) if limits else None)

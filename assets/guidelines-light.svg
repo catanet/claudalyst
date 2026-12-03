@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 240" width="1280" height="240" role="img" aria-labelledby="guidelines-title guidelines-desc">
+  <title id="guidelines-title">Claudalyst: Coding guidelines</title>
+  <desc id="guidelines-desc">Claudalyst coding guidelines: a checklist whose items are ticked in red one by one.</desc>
+  <defs>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#C1121F" stop-opacity="0.1"/>
+      <stop offset="1" stop-color="#C1121F" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="scan" x1="0" x2="0" y1="0" y2="1">
+      <stop offset="0" stop-color="#C1121F" stop-opacity="0"/>
+      <stop offset="0.5" stop-color="#C1121F" stop-opacity="0.45"/>
+      <stop offset="1" stop-color="#C1121F" stop-opacity="0"/>
+    </linearGradient>
+    <style>
+      .sans { font-family: ui-sans-serif, system-ui, -apple-system, &quot;Segoe UI&quot;, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, &quot;Liberation Mono&quot;, monospace; }
+      .kicker { font-size: 13px; font-weight: 700; letter-spacing: 4px; fill: #C1121F; }
+      .title { font-size: 44px; font-weight: 800; letter-spacing: -1px; fill: #0B0B0B; }
+      .tag { font-size: 17px; font-weight: 500; fill: #525252; }
+      .loop { fill: none; stroke: #0B0B0B; stroke-width: 15; stroke-linecap: round; }
+      .code { fill: #000000; fill-opacity: 0.09; }
+      .label { font-size: 13px; font-weight: 600; fill: #0B0B0B; }
+      .term { font-size: 14px; fill: #0B0B0B; }
+      .hint { fill: #000000; fill-opacity: 0.45; }
+      .tick { opacity: 0; animation: tick 6s ease-in-out infinite; }
+      .t2 { animation-delay: 0.6s; } .t3 { animation-delay: 1.2s; } .t4 { animation-delay: 1.8s; }
+      @keyframes tick { 0%, 15% { opacity: 0; } 22%, 90% { opacity: 1; } 100% { opacity: 0; } }
+      @media (prefers-reduced-motion: reduce) { .tick { animation: none; opacity: 1; } }
+    </style>
+  </defs>
+
+  <circle cx="122" cy="120" r="118" fill="url(#glow)"/>
+  <g aria-label="An open loop around a red point">
+    <path class="loop" d="M 169.5 159.9 A 62 62 0 1 1 169.5 80.1"/>
+    <circle cx="122" cy="120" r="8.5" fill="#C1121F"/>
+  </g>
+
+  <text x="244" y="86" class="mono kicker">CLAUDALYST · CODING GUIDELINES</text>
+  <text x="241" y="138" class="sans title">Coding guidelines</text>
+  <text x="244" y="174" class="sans tag">The rules that keep its promises true in the code.</text>
+
+  <rect x="900" y="44" width="320" height="152" rx="14" fill="#000000" fill-opacity="0.03"/>
+  <rect x="900" y="44" width="320" height="152" rx="14" fill="none" stroke="#000000" stroke-opacity="0.12" stroke-width="1.5"/>
+  <rect x="924" y="70" width="16" height="16" rx="4" fill="none" stroke="#000000" stroke-opacity="0.35" stroke-width="1.5"/>
+  <path d="M 927 78 l 4 4 l 7 -8" fill="none" stroke="#C1121F" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="tick t1"/>
+  <rect x="954" y="74" width="190" height="8" rx="4" class="code"/>
+  <rect x="924" y="100" width="16" height="16" rx="4" fill="none" stroke="#000000" stroke-opacity="0.35" stroke-width="1.5"/>
+  <path d="M 927 108 l 4 4 l 7 -8" fill="none" stroke="#C1121F" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="tick t2"/>
+  <rect x="954" y="104" width="150" height="8" rx="4" class="code"/>
+  <rect x="924" y="130" width="16" height="16" rx="4" fill="none" stroke="#000000" stroke-opacity="0.35" stroke-width="1.5"/>
+  <path d="M 927 138 l 4 4 l 7 -8" fill="none" stroke="#C1121F" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="tick t3"/>
+  <rect x="954" y="134" width="210" height="8" rx="4" class="code"/>
+  <rect x="924" y="160" width="16" height="16" rx="4" fill="none" stroke="#000000" stroke-opacity="0.35" stroke-width="1.5"/>
+  <path d="M 927 168 l 4 4 l 7 -8" fill="none" stroke="#C1121F" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" class="tick t4"/>
+  <rect x="954" y="164" width="120" height="8" rx="4" class="code"/>
+</svg>

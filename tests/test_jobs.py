@@ -604,6 +604,136 @@ class LockTests(unittest.TestCase):
             self.assertTrue((path / "inner").exists())
             self.assertEqual(list(t.paths.locks.glob("x.lock.*")), [])
 
+    @unittest.skipIf(os.name == "nt", "no flock")
+    def test_a_live_holder_of_an_os_held_lock_keeps_it_past_its_age(self):
+        with temp_env() as t:
+            path = t.paths.locks / "x.lock"
+            holder = locks.Lock(path, 60, clock=lambda: 1000.0, os_held=True)
+            self.assertTrue(holder.acquire())
+            os.utime(str(path), (1000.0, 1000.0))
+            for later in (9000.0, 1000.0 + 30 * 86400):  # a machine asleep for a month
+                self.assertFalse(locks.Lock(path, 60, clock=lambda: later).acquire())
+            self.assertTrue(holder.held())
+            holder.release()
+            dead = locks.Lock(path, 60, clock=lambda: 1000.0, os_held=True)
+            self.assertTrue(dead.acquire())
+            os.utime(str(path), (1000.0, 1000.0))
+            dead._drop_os()  # as when its process ends
+            taker = locks.Lock(path, 60, clock=lambda: 9000.0)
+            self.assertTrue(taker.acquire())
+            taker.release()
+
+    @unittest.skipIf(os.name == "nt", "no flock")
+    def test_an_os_lock_that_cannot_be_taken_or_told_protects_nothing_by_guess(self):
+        import errno
+        import fcntl
+
+        def failing(code: int) -> Any:
+            def call(fd: int, operation: int) -> None:
+                raise OSError(code, "flock")
+            return call
+
+        with temp_env() as t:
+            path = t.paths.locks / "x.lock"
+            for code, taken in ((errno.ENOLCK, False), (errno.EOPNOTSUPP, True)):
+                with self.subTest(code=code):
+                    lock = locks.Lock(path, 60, os_held=True)
+                    with mock.patch.object(fcntl, "flock", side_effect=failing(code)):
+                        self.assertEqual(lock.acquire(), taken)
+                    self.assertEqual(lock.os_refused, not taken)  # the store's locks fail
+                    self.assertEqual(path.exists(), taken)  # a refused lock leaves no file
+                    lock.release()
+            # A contender old enough to take over for its age, whose OS lock cannot be probed:
+            # kept while its process lives, taken over once it is positively gone.
+            for pid, taken in ((os.getpid(), False), (2 ** 31 - 1, True)):
+                with self.subTest(pid=pid):
+                    path.write_text(json.dumps({"host": socket.gethostname(), "pid": pid,
+                                                "time": 1.0}), encoding="utf-8")
+                    self._old(path)
+                    taker = locks.Lock(path, 60)
+                    with mock.patch.object(fcntl, "flock", side_effect=failing(errno.ENOLCK)):
+                        self.assertEqual(taker.acquire(), taken)
+                    taker.release()
+                    if path.exists():
+                        path.unlink()
+
+    @unittest.skipIf(os.name == "nt", "no flock")
+    def test_an_os_held_lock_is_never_won_without_shown_ownership(self):
+        import fcntl
+        with temp_env() as t:
+            path = t.paths.locks / "x.lock"
+            # A read of its own file that fails just after `flock` is no hold.
+            lock = locks.Lock(path, 60, os_held=True)
+            with mock.patch.object(locks.Lock, "held", return_value=False):
+                self.assertFalse(lock.acquire())
+            lock.release()
+            # A holder that takes its OS lock after a taker's probe keeps its file.
+            path.write_text(json.dumps({"host": socket.gethostname(), "pid": os.getpid(),
+                                        "time": 1.0, "token": "holder"}), encoding="utf-8")
+            self._old(path)
+            probe = locks.Lock._os_live
+            held = []  # type: List[int]
+
+            def probed(lock: locks.Lock) -> Any:
+                found = probe(lock)
+                fd = os.open(str(path), os.O_RDWR)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(fd)
+                return found
+
+            with mock.patch.object(locks.Lock, "_os_live", autospec=True, side_effect=probed):
+                self.assertFalse(locks.Lock(path, 60, os_held=True).acquire())
+            os.close(held[0])
+            self.assertIn("holder", path.read_text(encoding="utf-8"))
+
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs flock, POSIX permissions and a non-root user")
+    def test_an_os_held_lock_this_user_can_no_longer_open_is_kept(self):
+        with temp_env() as t:
+            path = t.paths.locks / "x.lock"
+            holder = locks.Lock(path, 60, clock=lambda: 1000.0, os_held=True)
+            self.assertTrue(holder.acquire())
+            os.utime(str(path), (1000.0, 1000.0))
+            path.chmod(0)
+            try:
+                self.assertFalse(locks.Lock(path, 60, os_held=True).acquire())
+            finally:
+                path.chmod(0o600)
+            self.assertTrue(holder.held())
+            holder.release()
+
+    @unittest.skipIf(os.name == "nt", "no flock")
+    def test_an_exclusive_os_lock_is_taken_through_a_writable_descriptor(self):
+        import errno
+        import fcntl
+        flock = fcntl.flock
+
+        def nfs(fd: int, operation: int) -> None:
+            # Byte-range lock emulation refuses an exclusive lock on a read-only descriptor.
+            mode = fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE
+            if operation & fcntl.LOCK_EX and mode == os.O_RDONLY:
+                raise OSError(errno.EBADF, "flock")
+            flock(fd, operation)
+
+        with temp_env() as t:
+            lock = locks.Lock(t.paths.locks / "x.lock", 60, os_held=True)
+            with mock.patch.object(fcntl, "flock", side_effect=nfs):
+                self.assertTrue(lock.acquire())
+            self.assertFalse(lock.os_refused)
+            lock.release()
+
+    def test_a_lock_is_never_made_through_a_linked_folder(self):
+        with temp_env() as t:
+            elsewhere = t.paths.root / "elsewhere"
+            elsewhere.mkdir()
+            linked = t.paths.root / "linked"
+            try:
+                linked.symlink_to(elsewhere, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest("no symbolic links here")
+            self.assertFalse(locks.Lock(linked / "x.lock", 60).acquire())
+            self.assertEqual(list(elsewhere.iterdir()), [])
+
     def test_pid_alive(self):
         self.assertTrue(locks.pid_alive(os.getpid()))
         self.assertFalse(locks.pid_alive(0))
@@ -882,11 +1012,12 @@ class JobTests(unittest.TestCase):
             path = jobs.enqueue(t.paths, make_job("j1", not_before=1e300, created=1e300))
             wrote = path.stat().st_mtime
             self.assertIsNone(jobs.claim(t.paths, "a", wrote + 1000))
-            self.assertIsNone(jobs.claim(t.paths, "a", wrote + 86400 - 5))
+            cap = jobs.MAX_NOT_BEFORE_AHEAD_S
+            self.assertIsNone(jobs.claim(t.paths, "a", wrote + cap - 5))
             # the cap is tied to the file, so it does not slide with the wall clock
-            old = wrote - 3 * 86400
+            old = wrote - 3 * cap
             os.utime(str(path), (old, old))
-            c = claimed(t.paths, "a", old + 86400 + 1)
+            c = claimed(t.paths, "a", old + cap + 1)
             self.assertEqual(c.job.id, "j1")
             self.assertLessEqual(c.job.created, old + 1)
 
@@ -1150,6 +1281,49 @@ class JobTests(unittest.TestCase):
                 jobs.enqueue(t.paths, make_job("x1", account="b"))
                 self.assertTrue(jobs.has_pending_file(t.paths))
 
+    def test_has_pending_file_skips_an_entry_it_cannot_inspect_or_whose_name_only_starts_right(
+            self):
+        """A claim-shaped name with a trailing line feed is no claim, and an entry whose type
+        cannot be read now does not hide a later claim in the same folder."""
+        claim = "c1.%s.json" % ("0" * 32)
+
+        class Entry:
+            def __init__(self, name: str, kind: Any) -> None:
+                self.name, self.kind = name, kind
+
+            def is_file(self, follow_symlinks: bool = True) -> bool:
+                if isinstance(self.kind, Exception):
+                    raise self.kind
+                return bool(self.kind)
+
+        def listing(*entries: Entry) -> Any:
+            def scandir(folder: str) -> Any:
+                found = list(entries) if folder.endswith("running") else []
+                return mock.MagicMock(__enter__=lambda _: iter(found),
+                                      __exit__=lambda *_: False)
+            return scandir
+
+        with temp_env() as t:
+            for entries, expected in (
+                    ((Entry(claim + "\n", True), Entry(claim, OSError(5, "io"))), False),
+                    ((Entry(claim, OSError(5, "io")), Entry("c2.%s.moving" % ("0" * 32), True)),
+                     True)):
+                with mock.patch.object(jobs.os, "scandir", listing(*entries)):
+                    self.assertIs(jobs.has_pending_file(t.paths), expected)
+
+    def test_has_pending_file_counts_a_claim_left_in_running(self):
+        """A job whose requeue failed sits only in `running/`: a session start must still start
+        a worker, whose recovery puts it back."""
+        with temp_env() as t:
+            t.paths.jobs_running.mkdir(parents=True, exist_ok=True)
+            (t.paths.jobs_running / "notes.json").write_text("x", encoding="utf-8")
+            self.assertFalse(jobs.has_pending_file(t.paths))
+            for name in ("c1.%s.json" % ("0" * 32), "c2.%s.moving" % ("0" * 32)):
+                path = t.paths.jobs_running / name
+                path.write_text("x", encoding="utf-8")
+                self.assertTrue(jobs.has_pending_file(t.paths), name)
+                path.unlink()
+
     def test_earlier_jobs_sees_a_job_claimed_during_the_pending_pass(self):
         with temp_env() as t:
             jobs.enqueue(t.paths, make_job("e1", session_id="s", start_offset=0, end_offset=10))
@@ -1158,15 +1332,68 @@ class JobTests(unittest.TestCase):
             real = jobs._scan
             state = {"claimed": False}
 
-            def scan(paths, folder, kind):
+            def scan(paths, folder, kind, **kwargs):
                 if kind == "pending" and not state["claimed"]:
                     state["claimed"] = True
                     claimed(paths, "a", 1000.0)  # claimed after the running pass looked
-                yield from real(paths, folder, kind)
+                yield from real(paths, folder, kind, **kwargs)
 
             with mock.patch.object(jobs, "_scan", scan):
                 self.assertEqual([j.id for j in jobs.earlier_jobs(t.paths, "s", 10, "l1")],
                                  ["e1"])
+
+    def test_find_queued_sees_a_job_claimed_during_the_pending_pass(self):
+        with temp_env() as t:
+            jobs.enqueue(t.paths, make_job("e1"))
+            real = jobs._scan
+            state = {"claimed": False}
+
+            def scan(paths, folder, kind, **kwargs):
+                if kind == "pending" and not state["claimed"]:
+                    state["claimed"] = True
+                    claimed(paths, "a", 1000.0)  # claimed after the running pass looked
+                yield from real(paths, folder, kind, **kwargs)
+
+            with mock.patch.object(jobs, "_scan", scan):
+                found = jobs.find_queued(t.paths, "e1")
+            self.assertEqual(found.id if found else None, "e1")
+
+    def test_find_queued_sees_a_job_rewritten_during_the_pending_pass(self):
+        with temp_env() as t:
+            path = jobs.enqueue(t.paths, make_job("e1"))
+            real = jobs._scan
+            state = {"moved": False}
+
+            def scan(paths, folder, kind, **kwargs):
+                if kind == "pending" and not state["moved"]:
+                    state["moved"] = True  # `retry_now` took it aside after the moving pass
+                    path.rename(path.with_name("e1.%s.moving" % ("0" * 32)))
+                yield from real(paths, folder, kind, **kwargs)
+
+            with mock.patch.object(jobs, "_scan", scan):
+                found = jobs.find_queued(t.paths, "e1")
+            self.assertEqual(found.id if found else None, "e1")
+
+    def test_find_queued_counts_only_unreadable_files_that_may_hold_the_job(self):
+        with temp_env() as t:
+            path = jobs.enqueue(t.paths, make_job("other"))
+            with mock.patch.object(jobs, "_load", side_effect=PermissionError):
+                missed = []  # type: List[Path]
+                self.assertIsNone(jobs.find_queued(t.paths, "mine", missed))
+                self.assertEqual(missed, [])  # named for another job: it cannot hold this one
+                os.rename(str(path), str(path.with_name("other.%s.moving" % ("0" * 32))))
+                self.assertIsNone(jobs.find_queued(t.paths, "mine", missed))
+                self.assertNotEqual(missed, [])  # a moving file may hold any job
+                missed.clear()
+                jobs.enqueue(t.paths, make_job("mine"))
+                self.assertIsNone(jobs.find_queued(t.paths, "mine", missed))
+                self.assertIn(t.paths.jobs_pending / "mine.json", missed)
+
+    def test_job_generation_reads_only_a_non_negative_int(self):
+        found = [jobs.job_generation(make_job("e1", payload=payload))
+                 for payload in ({"generation": 2}, {"generation": 0}, {"generation": True},
+                                 {"generation": -1}, {"generation": "1"}, {})]
+        self.assertEqual(found, [2, 0, None, None, None, None])
 
     def test_earlier_jobs_lists_same_session_jobs_that_start_sooner(self):
         with temp_env() as t:
@@ -1187,8 +1414,8 @@ class JobTests(unittest.TestCase):
         real = jobs._scan
         state = {"scans": 0}
 
-        def scan(paths, folder, kind):
-            yield from real(paths, folder, kind)
+        def scan(paths, folder, kind, **kwargs):
+            yield from real(paths, folder, kind, **kwargs)
             state["scans"] += 1
             if state["scans"] == 1:
                 self.assertTrue(jobs.requeue(paths, c, 0.0, count_attempt=False))

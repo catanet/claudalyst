@@ -39,7 +39,6 @@ operation that cannot publish its shared hold is refused too, because a purge co
 store under it.
 """
 
-import errno
 import fnmatch
 import os
 import socket
@@ -50,8 +49,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Callable, Iterator, Optional
 
-from .locks import _IRREGULAR, Lock, _parse, pid_alive
-from .paths import PURGE_STALE_S, StorePaths
+from .locks import _IRREGULAR, _UNSUPPORTED, Lock, _parse, pid_alive
+from .paths import PURGE_STALE_S, StorePaths, purge_in_progress
 
 SHARED_STALE_S = 24 * 3600.0  # no operation holds the store this long
 WAIT_S = 2.0  # how long purge waits for the operations already running to finish
@@ -61,9 +60,6 @@ _HELD = "exclusive.held"  # purge holds an OS lock (`flock`) on it for as long a
 _SHARED_GLOB = "shared-*.lock"
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
-# The errors by which a filesystem says it has no `flock`; any other failure is not trusted.
-_UNSUPPORTED = frozenset(getattr(errno, name) for name in ("EOPNOTSUPP", "ENOTSUP")
-                         if hasattr(errno, name))
 _GONE, _STALE, _LIVE = "gone", "stale", "live"
 
 
@@ -124,7 +120,7 @@ def _own(path: Path) -> bool:
             and record["host"] == socket.gethostname())
 
 
-def acquire_shared(paths: StorePaths) -> Optional[Callable[[], None]]:
+def acquire_shared(paths: StorePaths) -> Optional[Callable[[], object]]:
     """Hold the store shared; the function that releases it, or None, with nothing held, while
     a purge holds it exclusively or when the hold cannot be published."""
     folder = lock_dir(paths)
@@ -143,6 +139,56 @@ def acquire_shared(paths: StorePaths) -> Optional[Callable[[], None]]:
             return None
         return lock.release
     return None
+
+
+def purging(paths: StorePaths) -> bool:
+    """True while a purge holds the store or may hold it (its marker, its exclusive lock, or
+    the OS lock it takes)."""
+    folder = lock_dir(paths)
+    return (paths.purging.exists() or _live(folder / _EXCLUSIVE, PURGE_STALE_S)
+            or _os_held(folder))
+
+
+def purge_holds(paths: StorePaths) -> bool:
+    """True only on positive evidence that a purge holds the store now: its marker is recent
+    (`purge_in_progress`, which ignores one a purge that died left), and a live process holds
+    its OS lock, or the record read from its exclusive lock file names a live process on this
+    host and the file is not stale. A marker, a file or a folder that cannot be inspected is no
+    such evidence, nor a record of another host, whose process cannot be checked, however
+    recent: unlike `purging`, which a caller about to touch the store asks, this is for a caller
+    deciding whether to give up waiting for it."""
+    if not purge_in_progress(paths):
+        return False
+    folder = lock_dir(paths)
+    if _os_held_now(folder):
+        return True
+    exclusive = folder / _EXCLUSIVE
+    text, _ = Lock._read(exclusive)
+    record = None if text is None or text == _IRREGULAR else _parse(text)
+    return (record is not None and record["host"] in (None, socket.gethostname())
+            and pid_alive(record["pid"]) and _judged(exclusive, PURGE_STALE_S) == _LIVE)
+
+
+def _os_held_now(folder: Path) -> bool:
+    """True only when a live process positively holds purge's OS lock (`flock` is refused as
+    busy); False when it is free, missing, or cannot be checked."""
+    try:
+        import fcntl
+    except ImportError:
+        return False
+    try:
+        fd = os.open(str(folder / _HELD), os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)  # which also lets go of the shared flock just taken
+    return False
 
 
 def _others_live(folder: Path) -> bool:
