@@ -252,20 +252,24 @@ def _scan(paths: StorePaths, folder: Path, kind: str, repair: bool = True,
             continue
 
 
-def _publish(src: Path, target: Path) -> bool:
+def _hold_publish(target: Path) -> Lock:
+    """Hold the lock for publishing `target` (`_publish_lock`); OSError when it stays busy."""
+    lock = Lock(_publish_lock(target), PUBLISH_LOCK_STALE_S)
+    for _ in range(_PUBLISH_TRIES):
+        if lock.acquire():
+            return lock
+        time.sleep(0.005)
+    raise OSError("the queue's publish lock is busy")
+
+
+def _publish(src: Path, target: Path, held: bool = False) -> bool:
     """Make src's content appear as target without replacing an existing target.
     False when target exists. Every publisher holds a lock named for target (`_publish_lock`),
     so two publishers of one name never both succeed, even when only one can make hard links.
     Without them it checks for target and then uses os.replace; the source is consumed then.
-    OSError, with nothing published, when that lock stays busy. Otherwise the source stays and
-    the caller removes it."""
-    lock = Lock(_publish_lock(target), PUBLISH_LOCK_STALE_S)
-    for _ in range(_PUBLISH_TRIES):
-        if lock.acquire():
-            break
-        time.sleep(0.005)
-    else:
-        raise OSError("the queue's publish lock is busy")
+    OSError, with nothing published, when that lock stays busy; with `held`, the caller holds
+    it already (`_hold_publish`). Otherwise the source stays and the caller removes it."""
+    lock = None if held else _hold_publish(target)
     try:
         try:
             os.link(str(src), str(target))
@@ -279,7 +283,8 @@ def _publish(src: Path, target: Path) -> bool:
         os.replace(str(src), str(target))
         return True
     finally:
-        lock.release()
+        if lock is not None:
+            lock.release()
 
 
 def _publish_lock(target: Path) -> Path:
@@ -366,7 +371,8 @@ def _own(c_path: Path, folder: Optional[Path] = None) -> Optional[Path]:
     return mine
 
 
-def _move_to_pending(paths: StorePaths, held: Path, job: Job) -> Optional[Path]:
+def _move_to_pending(paths: StorePaths, held: Path, job: Job,
+                     locked: bool = False) -> Optional[Path]:
     """Publish the job from its owned file into pending/ without replacing a pending
     job of the same id. A running job gets a fresh id on collision; a segment job that
     carries no generation records the id it had first (`first_id`). A reschedule
@@ -375,7 +381,8 @@ def _move_to_pending(paths: StorePaths, held: Path, job: Job) -> Optional[Path]:
     file to a name nobody else knows (OSError if the claim was lost meanwhile), the
     content put in place and the file linked into pending. The held path is never
     re-created. A stall of more than max_age_s inside the few calls after the
-    confirmation is the one gap left."""
+    confirmation is the one gap left. With `locked`, the caller holds the publish lock of the
+    job's pending name (`_hold_publish`), which it keeps as a pending job keeps its id."""
     mine = None  # type: Optional[Path]
     for _ in range(8):
         staging = held.with_name("%s.%s.tmp" % (_id_of(held), uuid.uuid4().hex))
@@ -392,7 +399,7 @@ def _move_to_pending(paths: StorePaths, held: Path, job: Job) -> Optional[Path]:
         finally:
             _remove(staging)
         target = paths.jobs_pending / (job.id + ".json")
-        if _publish(mine, target):
+        if _publish(mine, target, held=locked):
             _remove(mine)
             return target
         if held.parent == paths.jobs_pending:
@@ -581,24 +588,33 @@ def queue_scan(paths: StorePaths, account: Optional[str], moving: bool = False,
 
 def retry_now(paths: StorePaths, job_id: str, now: float) -> bool:
     """Make the pending job due at `now`, keeping its attempts. False when it is not pending
-    or cannot be moved now (any OSError): it is then not made due, and a move cut short is
-    left for recovery (`reclaim_stale`), so a caller making several jobs due goes on. A file
-    damaged since it was listed is set aside as bad, and False returned."""
+    or cannot be moved now (any OSError): it is then not made due, so a caller making several
+    jobs due goes on. Its publish lock (`_hold_publish`) is held before the file is touched,
+    so one that stays busy changes nothing; a move cut short after that is left for recovery
+    (`reclaim_stale`). A file damaged since it was listed is set aside as bad, and False
+    returned."""
     if not _PENDING_NAME.fullmatch(job_id + ".json"):
         return False
     path = paths.jobs_pending / (job_id + ".json")
-    held = _own(path)
-    if held is None:
-        return False
     try:
-        job = _load(held)
-        job.not_before = now
-        return _move_to_pending(paths, held, job) is not None
-    except ValueError as exc:
-        _set_aside(paths, held, type(exc).__name__)
-        return False
+        lock = _hold_publish(path)
     except OSError:
         return False
+    try:
+        held = _own(path)
+        if held is None:
+            return False
+        try:
+            job = _load(held)
+            job.not_before = now
+            return _move_to_pending(paths, held, job, locked=True) is not None
+        except ValueError as exc:
+            _set_aside(paths, held, type(exc).__name__)
+            return False
+        except OSError:
+            return False
+    finally:
+        lock.release()
 
 
 def _find(paths: StorePaths, match: Callable[[Job], bool], may_hold: Callable[[Path], bool],

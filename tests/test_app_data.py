@@ -131,14 +131,14 @@ class AppDataTest(unittest.TestCase):
         later = time.time() + 3 * 86400
         for key in ("stuck", "free"):
             jobs.enqueue(self.env.paths, make_job(key, account="default", not_before=later))
-        publish = jobs._publish
+        hold = jobs._hold_publish
 
-        def busy(src, target):
+        def busy(target):
             if target.name.startswith("stuck"):
                 raise OSError("the queue's publish lock is busy")
-            return publish(src, target)
+            return hold(target)
 
-        with patch.object(jobs, "_publish", side_effect=busy):
+        with patch.object(jobs, "_hold_publish", side_effect=busy):
             self.assertEqual(data.run_now(self.ctx), 1)
         free = jobs.find_queued(self.env.paths, "free")
         assert free is not None

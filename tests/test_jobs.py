@@ -867,11 +867,11 @@ class JobTests(unittest.TestCase):
 
             publish = jobs._publish
             recovered = []
-            def concurrent(src, target):
+            def concurrent(src, target, held=False):
                 # Another recovery publishes the other leftover just before this one.
                 with mock.patch.object(jobs, "_publish", publish):
                     recovered.append(jobs.reclaim_stale(t.paths, 200, 30))
-                return publish(src, target)
+                return publish(src, target, held)
 
             with mock.patch.object(jobs, "_publish", concurrent):
                 recovered.append(jobs.reclaim_stale(t.paths, 200, 30))
@@ -1391,7 +1391,7 @@ class JobTests(unittest.TestCase):
                 if p == path and not state["retried"]:  # listed by the pending pass
                     state["retried"] = True
                     with mock.patch.object(jobs, "_move_to_pending",
-                                           lambda *args: deferred.append(args)):
+                                           lambda *args, **kw: deferred.append(args)):
                         jobs.retry_now(t.paths, "e1", 100.0)
                 return load(p, check_name)
 
@@ -1547,6 +1547,21 @@ class JobTests(unittest.TestCase):
                         jobs._publish(second, other)
             finally:
                 held.release()
+
+    def test_a_retry_refused_by_a_busy_publish_lock_changes_nothing(self):
+        with temp_env() as t:
+            later = time.time() + 3 * 86400
+            jobs.enqueue(t.paths, make_job("x", not_before=later))
+            path = t.paths.jobs_pending / "x.json"
+            held = locks.Lock(jobs._publish_lock(path), jobs.PUBLISH_LOCK_STALE_S)
+            self.assertTrue(held.acquire())
+            try:
+                with mock.patch.object(jobs, "_PUBLISH_TRIES", 1):
+                    self.assertFalse(jobs.retry_now(t.paths, "x", time.time()))
+            finally:
+                held.release()
+            self.assertEqual([p.name for p in t.paths.jobs_pending.iterdir()], ["x.json"])
+            self.assertEqual(jobs._load(path).not_before, later)
 
     def test_a_job_whose_generation_is_present_but_invalid_is_set_aside(self):
         with temp_env() as t:
