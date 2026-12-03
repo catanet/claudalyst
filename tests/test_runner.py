@@ -105,8 +105,12 @@ class TestCliRunner(unittest.TestCase):
     def test_slash_prompt_is_refused(self):
         r, log = self.runner("success", [{"a": 1}])
         for prompt in ("/compact", "  /clear"):
+            # What an earlier call reported is cleared, so a guard never observes it again.
+            r.limits = runner.RateLimits(None, None, None, None, (None,), (), False, (), None, ())
+            r.answered = True
             with self.assertRaises(ValueError):
                 self.call(r, prompt)
+            self.assertEqual((r.limits, r.answered), (None, False))
         self.assertEqual(read_log(log), [])
 
     def test_runs_in_given_cwd_with_given_env(self):

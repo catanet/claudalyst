@@ -203,6 +203,7 @@ def _end_paused_period(conn: sqlite3.Connection, session_id: str, path: Path,
             return
         if published > start:
             db.ledger_mark_enqueued(conn, session_id, published)
+            start = published  # past `end` when a shorter file replaced the transcript
     if end < start:
         db.ledger_skip_shorter(conn, session_id, end)
     else:

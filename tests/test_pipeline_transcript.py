@@ -150,6 +150,24 @@ class TranscriptStateTest(PipelineCase):
         self.assertEqual(db.ledger_reach(self.conn, sid), 0)  # the skip starts past it
         self.assertEqual(db.ledger_get(self.conn, sid).enqueued_offset, end)
 
+    def test_a_resume_keeps_a_shorter_file_below_a_published_range_paused(self):
+        """Below a range a capture published and stopped before recording, a file that
+        replaced the transcript during the pause is kept paused for the shrink."""
+        builder, _ = control_correction(str(self.proj))
+        path = self.session(builder)
+        sid = builder.session_id
+        end = transcript.complete_size(path)
+        first = self.job(builder, path, start=0, end=end,
+                         id=jobs.segment_job_id(sid, 0))  # published, its ledger write lost
+        jobs.enqueue(self.env.paths, first)
+        data = path.read_bytes()
+        path.write_bytes(data[:data.find(b"\n") + 1])
+        shorter = transcript.complete_size(path)
+        with db.transaction(self.conn):
+            cli._end_paused_period(self.conn, sid, path, self.env.paths)
+        self.assertEqual(db.ledger_get(self.conn, sid).enqueued_offset, end)
+        self.assertEqual(db.ledger_skipped_within(self.conn, sid, shorter), shorter)
+
     def test_a_record_unfinished_past_the_scan_cap_stops_the_job_with_the_ledger_untouched(self):
         builder, _ = control_correction(str(self.proj))
         path = self.session(builder)

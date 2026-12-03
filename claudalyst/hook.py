@@ -483,7 +483,10 @@ def _unreadable(ctx: HookContext, conn: sqlite3.Connection, event: str, session_
 def _published_through(paths: StorePaths, session_id: str, start: int, end: int,
                        generation: int) -> Tuple[int, bool]:
     """Where the jobs a capture published from the enqueued offset `start` without recording
-    them end, cut at `end`, and whether the queue could not be checked there. A capture that
+    them end, and whether the queue could not be checked there. It is past `end` when the
+    transcript, measured at `end`, is now shorter than one of them (replaced by a shorter file,
+    or shrunk): the caller then finds it below its enqueued offset, as it would had the capture
+    recorded the range, and keeps what a skip covers for the shrink. A capture that
     published its range and stopped before its ledger write left the job queued under its own
     id (`jobs.segment_job_id`), so following those ids from `start` finds each in turn. A job
     the worker closed before the caller's write transaction began needs no search: its range
@@ -497,7 +500,7 @@ def _published_through(paths: StorePaths, session_id: str, start: int, end: int,
                                   missed)
         if queued is None or queued.end_offset is None or queued.end_offset <= start:
             return start, queued is None and bool(missed)
-        start = min(queued.end_offset, end)
+        start = queued.end_offset
     return start, False
 
 

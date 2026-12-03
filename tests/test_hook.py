@@ -926,6 +926,26 @@ class TestCapture(HookCase):
             self.assertEqual(db.ledger_reach(conn, "s1"), 0)
             self.assertEqual(db.ledger_get(conn, "s1").enqueued_offset, complete_size(path))
 
+    def test_an_excluded_capture_keeps_a_shorter_file_below_a_published_range_skipped(
+            self) -> None:
+        """A file that replaced the transcript below a range a capture published and stopped
+        before recording is below the enqueued offset, as it would be had the capture recorded
+        it: an excluded capture keeps what it holds skipped, so a shrink reset never queues it."""
+        repo, _ = self.repo("a")
+        path = self.transcript("s1", 4)
+        payload = self.payload(repo, "s1", path)
+        self.capture(payload)
+        (first,) = self.pending()
+        with closing(self.te.conn()) as conn:  # the commit after the publish never happened
+            conn.execute("UPDATE ledger SET enqueued_offset = 0 WHERE session_id = 's1'")
+        path.write_text('{"type": "user", "n": 9}\n', encoding="utf-8")  # typed while excluded
+        shorter = complete_size(path)
+        excluded = self.ctx(cfg=replace(Config(), exclude_globs=("example.com/org/*",)))
+        self.capture(payload, ctx=excluded)
+        with closing(self.te.conn()) as conn:
+            self.assertEqual(db.ledger_get(conn, "s1").enqueued_offset, first["end_offset"])
+            self.assertEqual(db.ledger_skipped_within(conn, "s1", shorter), shorter)
+
     def test_an_excluded_capture_that_cannot_check_the_queue_keeps_the_range_outstanding(
             self) -> None:
         repo, _ = self.repo("a")

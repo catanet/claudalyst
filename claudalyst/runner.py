@@ -812,7 +812,10 @@ class CliRunner(ModelRunner):
 
     def run(self, prompt: str, *, model: str, effort: str, schema: dict,
             timeout: float) -> dict:
+        # Cleared first: a call refused before its spawn must not leave the last call's report
+        # for a guard to observe again (`worker.guard._GuardedRunner`).
         self.answered = False
+        self.limits = None
         if prompt.lstrip().startswith("/"):
             raise ValueError("a prompt that starts with '/' would run a command")
         if not self.command:
@@ -820,7 +823,6 @@ class CliRunner(ModelRunner):
         # Encoded before the spawn: a lone surrogate (a JSON escape cut in half) is sent as
         # `?` rather than failing after the child started.
         data = prompt.encode("utf-8", "replace")
-        self.limits = None
         argv = print_mode_argv(self.command, model, effort, schema)
         kwargs = {}  # type: Dict[str, Any]
         if os.name == "nt":
