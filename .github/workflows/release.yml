@@ -52,9 +52,14 @@ jobs:
             echo "The release $TAG must be a draft that targets $GITHUB_SHA; it reads: $state" >&2
             exit 1
           fi
-          # Empty while the tag does not exist yet; a lookup that fails stops the run.
-          tagged=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" \
-            --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .object.sha")
+          # Empty while the tag does not exist yet; a lookup that fails stops the run. An existing
+          # tag, annotated or not, is resolved to the commit it names.
+          ref=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" \
+            --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .ref")
+          tagged=""
+          if [ -n "$ref" ]; then
+            tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
+          fi
           if [ -n "$tagged" ] && [ "$tagged" != "$GITHUB_SHA" ]; then
             echo "The tag $TAG already names $tagged, not $GITHUB_SHA." >&2
             exit 1
@@ -67,8 +72,7 @@ jobs:
           sha256sum install.sh > install.sh.sha256
           gh release upload "$TAG" install.sh install.sh.sha256 --clobber --repo "$GITHUB_REPOSITORY"
           gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
-          tagged=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG" \
-            --jq ".[] | select(.ref == \"refs/tags/$TAG\") | .object.sha")
+          tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
           if [ "$tagged" != "$GITHUB_SHA" ]; then
             echo "The published tag $TAG names ${tagged:-nothing}, not $GITHUB_SHA." >&2
             exit 1

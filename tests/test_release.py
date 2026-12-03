@@ -9,18 +9,30 @@ import unittest
 
 from tests.helpers import ROOT, temp_env
 
-# The gh calls the workflow makes, answered from the environment: DRAFT is what the release reads
-# (draft flag and target), TAGGED the commit the tag names before publishing ("fail": the lookup
-# fails). Uploading and publishing leave marker files; a published tag names the run's commit.
+# The gh calls the workflow makes, answered from the environment. DRAFT is what the release reads
+# (draft flag and target). TAGGED names the tag before publishing: empty while it does not exist,
+# "fail" when the lookup fails, else "<object type> <object sha> <commit>". Ref lookups run the
+# workflow's own filter through jq. Uploading and publishing leave marker files; a published tag
+# names the run's commit.
 FAKE_GH = """
     sha256sum() { :; }
+    refs() {
+        if [ -f published ]; then set -- commit "$GITHUB_SHA"
+        elif [ -n "$TAGGED" ]; then set -- $TAGGED
+        else echo "[]"; return; fi
+        printf '[{"ref": "refs/tags/%s0", "object": {"type": "commit", "sha": "x"}},' "$TAG"
+        printf ' {"ref": "refs/tags/%s", "object": {"type": "%s", "sha": "%s"}}]' "$TAG" "$1" "$2"
+    }
     gh() {
         case "$1 $2" in
             "release view") echo "$DRAFT" ;;
             "api repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$TAG")
+                [ "$TAGGED" != fail ] || [ -f published ] || return 1
+                refs | jq -r "$4" ;;
+            "api repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG")
                 if [ -f published ]; then echo "$GITHUB_SHA"
-                elif [ "$TAGGED" = fail ]; then return 1
-                else echo "$TAGGED"; fi ;;
+                elif [ -n "$TAGGED" ] && [ "$TAGGED" != fail ]; then set -- $TAGGED; echo "$3"
+                else return 1; fi ;;
             "release upload") : > uploaded ;;
             "release edit") : > published ;;
             *) return 2 ;;
@@ -39,10 +51,12 @@ class ReleaseTests(unittest.TestCase):
         script = textwrap.dedent(FAKE_GH) + textwrap.dedent(check) + textwrap.dedent(publish)
         cases = {  # (draft, tag before publishing): whether it may publish
             ("true run", ""): True,
-            ("true run", "run"): True,
+            ("true run", "commit run run"): True,
+            ("true run", "tag object run"): True,  # an annotated tag naming the run's commit
             ("true other", ""): False,
             ("false run", ""): False,
-            ("true run", "other"): False,
+            ("true run", "commit other other"): False,
+            ("true run", "tag object other"): False,
             ("true run", "fail"): False,
         }
         with temp_env() as env:
