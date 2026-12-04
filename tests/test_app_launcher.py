@@ -343,7 +343,9 @@ class LauncherTest(unittest.TestCase):
         secret = "hunter" + "2"
         for url, named in (("https://someone:%s@example.test/org/claudalyst.git" % secret,
                             "example.test/org/claudalyst.git"),
-                           ("https://someone:%s@[example.test/repo.git" % secret, "<unreadable URL>")):
+                           ("https://someone:%s@[example.test/repo.git" % secret, "<unreadable URL>"),
+                           ("ssh://someone:%s@example.test/org/claudalyst.git" % secret,
+                            "ssh://example.test/org/claudalyst.git")):
             with self.subTest(url=url), temp_env() as t:
                 path = launcher.install(t.home, t.env)
                 (t.home / ".claude/plugins").mkdir(parents=True)

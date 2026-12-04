@@ -227,11 +227,11 @@ def plan(root, key, off):
 
 
 def redact(value):
-    # A value as it may be printed: an HTTP(S) URL loses its credentials.
+    # A value as it may be printed: a URL of any scheme loses its credentials.
     from urllib.parse import urlsplit, urlunsplit
     try:
         split = urlsplit(value)
-        if "@" in split.netloc and split.scheme in ("http", "https"):
+        if "@" in split.netloc and split.scheme:
             return urlunsplit(split._replace(netloc=split.netloc.rpartition("@")[2]))
     except ValueError:
         return "<unreadable URL>" if "@" in value else value
