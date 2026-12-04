@@ -266,6 +266,15 @@ def offer(root, off):
         print("Claudalyst is turned off for %s by %s. Set enabledPlugins %s to true there, "
               "or remove that entry." % (folder, tilde(str(name)), key), file=sys.stderr)
         sys.exit(1)
+    inventory = root / "plugins/installed_plugins.json"
+    record = read_json(inventory)
+    if os.path.lexists(str(inventory)) and not (
+            isinstance(record, dict) and isinstance(record.get("plugins"), dict)):
+        # An inventory that cannot be read says nothing about what is installed: offer nothing.
+        print("Claudalyst cannot tell whether it is installed for %s, since %s cannot be read. "
+              "Check that file, or install it with /plugin install in Claude Code."
+              % (folder, tilde(str(inventory))), file=sys.stderr)
+        sys.exit(1)
     run_in = off[3] if off else None
     custom = bool(os.environ.get("CLAUDE_CONFIG_DIR"))
     prefix = ""

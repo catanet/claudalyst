@@ -366,6 +366,17 @@ class LauncherTest(unittest.TestCase):
                                  in shown, named == hidden)
 
     @unittest.skipIf(os.name == "nt", "POSIX terminals")
+    def test_an_unreadable_inventory_is_not_taken_for_no_install(self):
+        with temp_env() as t:
+            path = launcher.install(t.home, t.env)
+            (t.home / ".claude-new/plugins").mkdir(parents=True)
+            (t.home / ".claude-new/plugins/installed_plugins.json").write_text("{", encoding="utf-8")
+            code, shown = _run_on_terminal(path, t.home, t.env, "y\n", "--dir", "claude-new")
+            self.assertEqual(code, 1)
+            self.assertIn("cannot be read", shown)
+            self.assertNotIn("[Y/n]", shown)
+
+    @unittest.skipIf(os.name == "nt", "POSIX terminals")
     def test_a_marketplace_whose_source_cannot_be_shown_is_not_installed_from(self):
         with temp_env() as t:
             path = launcher.install(t.home, t.env)
