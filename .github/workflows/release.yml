@@ -17,8 +17,10 @@ on:
 permissions:
   contents: read
 
+# One run at a time for every tag: each marks its release latest, so overlapping runs could leave
+# an older release as the one the installer URL serves.
 concurrency:
-  group: release-${{ inputs.tag }}
+  group: release
   cancel-in-progress: false
 
 jobs:

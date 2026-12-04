@@ -73,3 +73,9 @@ class ReleaseTests(unittest.TestCase):
                     self.assertEqual((env.home / "uploaded").exists(), allowed)
                     self.assertEqual((env.home / "published").exists(), allowed)
         self.assertRegex(workflow, r"(?m)^\s+ref: \$\{\{\s*github\.sha\s*\}\}\s*$")
+
+    def test_runs_for_any_tags_take_turns(self):
+        # Each run marks its release latest, so runs for two tags must not overlap: one group for all.
+        workflow = (ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+        [group] = re.findall(r"(?m)^concurrency:\n  group: (.+)$", workflow)
+        self.assertNotIn("${{", group)
