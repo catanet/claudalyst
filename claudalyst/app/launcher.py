@@ -292,7 +292,8 @@ def offer(root, off):
         if source is None:
             source, seen = source_of(root, market)
         where = " (as %s has it)" % tilde(seen) if seen else ""
-        if not source or redact(source) != source:
+        hides = "<source not shown>" in commands  # what runs, read once with the steps
+        if not source or redact(source) != source or hides:
             # A source that cannot be shown, or may hold credentials, is never installed from unseen.
             # Listed in the Claude folder that holds it, named even when it is ~/.claude, since
             # the shell may set CLAUDE_CONFIG_DIR to another; this one's own prefix otherwise.
@@ -301,8 +302,7 @@ def offer(root, off):
                 held = tilde(seen)
                 held = "~/" + shlex.quote(held[2:]) if held.startswith("~/") else shlex.quote(held)
                 check = "CLAUDE_CONFIG_DIR=" + held + " "
-            fill = (" with that source in place of <source not shown>"
-                    if "<source not shown>" in commands else "")
+            fill = " with that source in place of <source not shown>" if hides else ""
             print("Claudalyst is not installed for %s, and the source of its %s marketplace%s "
                   "cannot be shown. Check it with %sclaude plugin marketplace list, then run "
                   "these%s:\\n%s" % (folder, market, where, check, fill, commands), file=sys.stderr)
