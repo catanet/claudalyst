@@ -700,6 +700,7 @@ def queue_screen(ui, ctx):
         if view.lock_reason:
             caption += "  ·  " + explain.reason(view.lock_reason)
         actions = [("run", "Run queued jobs now")] if pending else []
+        actions.append(("capture", "Capture the current session now"))
         return rows, options(*actions, ("limit", "Change hourly limit"), BACK), caption
 
     def preview(key, columns):
@@ -718,7 +719,8 @@ def queue_screen(ui, ctx):
     while True:
         rows, actions, caption = snapshot()
         action = ui.table_menu("Queue and runs", QUEUE_COLUMNS, rows, actions, initial,
-                               shortcuts=(("r", "run", "Run now"), ("l", "limit", "Hourly limit")),
+                               shortcuts=(("r", "run", "Run now"), ("c", "capture", "Capture"),
+                                          ("l", "limit", "Hourly limit")),
                                caption=caption, find=find, preview=preview, refresh=snapshot, live=True)
         if action == "back":
             return
@@ -726,6 +728,12 @@ def queue_screen(ui, ctx):
             if action == "run":
                 data.run_now(ctx, shown)
                 ui.line(launch(ctx).message)
+            elif action == "capture":
+                try:
+                    data.capture_now(ctx)
+                    ui.line("Queued what the current session wrote since its last checkpoint.")
+                except review.Refused as exc:
+                    ui.line(explain.reason(exc.code))
             elif action == "limit":
                 set_value(ui, ctx, "hourly_job_budget")
             else:

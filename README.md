@@ -137,7 +137,7 @@ Either way, start Claude Code, or run `/reload-plugins` in a running session. Le
 On Home, `b` opens Browse, `r` opens Queue and runs, `s` opens Settings, `p` pauses or resumes learning here, `l` learns from past sessions, and `q` quits. Press `?` on any screen for its keys. In menus, Right acts as Enter and Left as Esc. Set `NO_COLOR=1` for monochrome.
 
 - **Browse learnings.** Find with `/`, filter with `f`, sort with `s`, page with `[` and `]`. Space marks rows for bulk actions; Enter opens a learning with the words that taught it. A learning new or changed since you last saw it is tagged `New` or `Changed`.
-- **Queue and runs.** Waiting jobs and recent runs. `r` runs queued jobs now; open a job to read its log.
+- **Queue and runs.** Waiting jobs and recent runs. `r` runs queued jobs now, `c` queues what the current session wrote since its last checkpoint, and opening a job shows its log.
 - **Settings.** Every setting with its purpose. `/` finds one.
 
 ### Review what it learned

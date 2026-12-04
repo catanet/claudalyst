@@ -1,4 +1,5 @@
 """Store reads shared by screens and plain commands."""
+import io
 import json
 import math
 import os
@@ -579,6 +580,15 @@ def retry(ctx, job_id, shown=None):
     if not jobs.retry_now(ctx.paths, job_id, now):
         raise review.Refused("not-pending")
     _end_cooldown(ctx, view if shown is None else shown)
+
+
+def capture_now(ctx) -> str:
+    """Queue the recent part of this repository's latest session, as `claudalyst capture`
+    does, and start a worker; the queued job's id. Refused as the command is."""
+    from ..cli.capture import _capture
+    out = io.StringIO()
+    _capture([], ctx, out)
+    return out.getvalue().strip().rpartition(" ")[2]
 
 
 def run_now(ctx, shown=None) -> int:

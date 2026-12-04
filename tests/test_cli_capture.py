@@ -55,6 +55,22 @@ class CaptureTest(MoreCase):
         self.assertEqual(len(self.spawned), 1)
         self.assertIn("worker", self.spawned[0].argv)
 
+    def test_the_app_captures_as_the_command_does(self):
+        from claudalyst import explain, review
+        from claudalyst.app import data
+        repo, repo_id = self.repo()
+        builder, path = self.known_session(repo, repo_id)
+        self.cwd = str(repo)
+        ctx = cli._Context(self.te.env)
+        job_id = data.capture_now(ctx)
+        [job] = self.pending()
+        self.assertEqual((job["id"], job["start_offset"], job["end_offset"]),
+                         (job_id, 0, complete_size(path)))
+        self.assertEqual(len(self.spawned), 1)
+        with self.assertRaises(review.Refused) as again:  # nothing new since that checkpoint
+            data.capture_now(ctx)
+        self.assertNotEqual(explain.reason(again.exception.code), again.exception.code)
+
     def test_a_second_capture_never_overlaps_the_first(self):
         repo, repo_id = self.repo()
         builder, path = self.known_session(repo, repo_id)

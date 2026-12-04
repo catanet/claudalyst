@@ -42,6 +42,8 @@ REASONS = {
     "shrink-pending": "The session file is being rewritten", "cap-reached": "The skill limit is reached",
     "retries-exhausted": "It failed on every attempt", "bad-payload": "The job file is damaged",
     "not-in-scope": "The learning is no longer in this repository",
+    "no-session": "No session of this repository is recorded on this account yet",
+    "nothing-queued": "The session wrote nothing new since its last checkpoint",
     "removed-there": "You removed this learning in that repository",
     "target-paused": "Learning is paused in the repository the lesson is about",
     "target-excluded": "The repository the lesson is about is excluded",
