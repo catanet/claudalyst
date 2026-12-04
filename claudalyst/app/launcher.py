@@ -153,6 +153,16 @@ def resolve(root):
     return (max(choices)[1] if choices else None), (off[1] if off else None)
 
 
+def of_key(root, key, script):
+    # True when `script` is the entry script of an installation of `key`.
+    record = read_json(root / "plugins/installed_plugins.json")
+    plugins = record.get("plugins") if isinstance(record, dict) else None
+    found = plugins.get(key) if isinstance(plugins, dict) else None
+    return any(isinstance(e, dict) and isinstance(e.get("installPath"), str)
+               and str(Path(e["installPath"]) / "hooks/launch.sh") == script
+               for e in (found if isinstance(found, list) else ()))
+
+
 def settle(root):
     try:
         return resolve(root)
@@ -227,14 +237,20 @@ def plan(root, key, off):
 
 
 def redact(value):
-    # A value as it may be printed: a URL of any scheme loses its credentials.
+    # A value as it may be printed. A URL loses its credentials and shows only that it has a
+    # query or a fragment (either can carry a token); a scp-style "user:secret@host:path"
+    # keeps what follows its "@"; one that cannot be parsed and could hold either is hidden.
     from urllib.parse import urlsplit, urlunsplit
     try:
         split = urlsplit(value)
-        if "@" in split.netloc and split.scheme:
-            return urlunsplit(split._replace(netloc=split.netloc.rpartition("@")[2]))
     except ValueError:
-        return "<unreadable URL>" if "@" in value else value
+        return "<unreadable URL>" if any(c in value for c in "@?#") else value
+    if split.scheme and split.netloc:
+        return urlunsplit((split.scheme, split.netloc.rpartition("@")[2], split.path,
+                           "<hidden>" if split.query else "",
+                           "<hidden>" if split.fragment else ""))
+    if ":" in value.rpartition("@")[0]:
+        return value.rpartition("@")[2]
     return value
 
 
@@ -300,6 +316,7 @@ def offer(root, off):
         env = dict(os.environ)
         if custom:
             env["CLAUDE_CONFIG_DIR"] = str(root)
+        code = 0
         for step in steps:
             # Quiet, as install.sh runs it: Claude Code can print a private fetch URL.
             try:
@@ -313,7 +330,9 @@ def offer(root, off):
     except (EOFError, KeyboardInterrupt):
         print()
         sys.exit(1)
-    script = settle(root)[0]
+    script = settle(root)[0] if code == 0 else None
+    if script is not None and not of_key(root, key, script):
+        script = None  # another installation became eligible, not the one approved
     if script is None:
         print("Claude Code could not %s Claudalyst for %s. Run these to see why:\\n%s"
               % (verb.lower(), folder, commands), file=sys.stderr)

@@ -430,8 +430,17 @@ class _Excluded(Exception):
     """The exclusion settings changed and withhold the rest of the job."""
 
 
-class _TargetExcluded(_Paused):
-    """The exclusion settings now withhold the other repository a group is filed under."""
+class _TargetClosed(_Paused):
+    """The other repository a group is filed under closed while the group ran: only that
+    group ends. A pause of the segment's own repository stays a plain `_Paused`."""
+
+
+class _TargetPaused(_TargetClosed):
+    """That repository is paused for the job, or a pause of it covers a record."""
+
+
+class _TargetExcluded(_TargetClosed):
+    """The exclusion settings now withhold that repository."""
 
 
 @dataclass
@@ -483,6 +492,7 @@ class _Segment:
         log(self.deps.paths, event, segment=self.ref, job=self.job.id, repo=self.repo.id, **fields)
 
     routed = False  # True for a copy that writes for another repository (`_for`)
+    source = None  # type: Any  # the segment that copy came from
 
     def _hold_gate(self) -> None:
         """Raise `_Paused` when the pauses on record now (`pause_windows`) withhold a
@@ -873,11 +883,15 @@ class _Segment:
         """Raise `_Paused` when the repository is paused for the job (`paused_for`) or a pause
         recorded since the gate covers a record (`_hold_gate`). The apply calls it inside its
         write transaction, so no pause commits between this check and the stored result."""
+        if self.routed:
+            self.source._hold_apply()
+            if self._paused():
+                raise _TargetPaused()
+            self._target_gate()
+            return
         if self._paused():
             raise _Paused()
         self._hold_gate()
-        if self.routed:
-            self._hold_target()
 
     def _run(self) -> SegmentResult:
         deps, cfg = self.deps, self.cfg
@@ -912,15 +926,21 @@ class _Segment:
         child.job = dataclasses.replace(self.job, repo_id=repo.id)
         child.runner = _GatedRunner(child._target_gate, self.deps.runner)
         child.routed = True
+        child.source = self
         child.row = refresh_profile(self.deps.conn, repo)
         child.tags = list(child.row.tags)
         child.elsewhere = []
         return child
 
     def _target_gate(self) -> None:
-        """Before each model call for another repository: its pauses (`_hold_gate`) and its
-        exclusion (`_hold_target`)."""
-        self._hold_gate()
+        """Before each model call for another repository: the pauses of the segment's own
+        repository (its `source`), which end the segment, then that repository's pauses
+        (`_hold_gate`) and its exclusion (`_hold_target`), which end only its group."""
+        self.source._hold_gate()
+        try:
+            self._hold_gate()
+        except _Paused:
+            raise _TargetPaused()
         self._hold_target()
 
     def _hold_target(self) -> None:
@@ -1010,9 +1030,7 @@ class _Segment:
         for segment, group, ref in self._groups(kept):
             try:
                 done = segment._apply_group(group, ref)
-            except _Paused as closed:
-                if segment is self:
-                    raise
+            except _TargetClosed as closed:
                 # Another repository closed while its group ran: only that group is dropped.
                 reason = ("target-excluded" if isinstance(closed, _TargetExcluded)
                           else "target-paused")

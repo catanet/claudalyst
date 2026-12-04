@@ -205,6 +205,22 @@ class WorkspaceFilingTest(PipelineCase):
         self.assertIn("target-excluded", json.dumps(self.log_records()))
 
 
+    def test_a_pause_of_the_job_repository_stops_a_routed_group(self):
+        builder = self.session_in_app()
+        path = self.session(builder)
+        db.session_seen(self.conn, builder.session_id, "t.jsonl", "recorded-elsewhere",
+                        "default", 1.0)
+        n = self.line_of(path, CORRECTION)
+        deps = self.deps([])
+        deps.runner = PausingRunner([screen_answer(candidate(CORRECTION, [n])),
+                                     write_answer(create_op())],
+                                    lambda: self.conn.execute(
+                                        "UPDATE repos SET paused = 1 WHERE id = ?",
+                                        (self.repo.id,)))
+        pipeline.process_job(self.job(builder, path, cwd=str(self.work)), deps)
+        self.assertEqual(items.in_scope(self.conn, self.app_id, kind="rule"), [])
+
+
 class SiblingFilingTest(PipelineCase):
     def test_a_lesson_taught_in_a_neighboring_repository_is_filed_there(self):
         other = fake_repo(self.env.home / "other", remote="https://example.test/org/other.git")

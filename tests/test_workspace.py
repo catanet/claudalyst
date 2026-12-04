@@ -100,6 +100,13 @@ class DiscoverTest(unittest.TestCase):
         self.assertEqual(timeouts[2 * per:], [0.5])
 
 
+    def test_a_repository_without_an_origin_is_kept_under_a_short_budget(self) -> None:
+        self.repo_at("plain")
+        found = workspace.discover(folder_repo(self.root), self.env.home, 5.0, fake_git,
+                                   clock=lambda: 0.0, budget=1.0)
+        self.assertEqual([m.label for m in found], ["plain"])
+
+
 class MemberSectionsTest(unittest.TestCase):
     def setUp(self) -> None:
         cm = temp_env()

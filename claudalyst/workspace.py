@@ -92,8 +92,10 @@ def candidates(root: str, max_depth: int = MAX_DEPTH,
 
 class Deadline:
     """`git` held to a deadline: each call gets at most the time left, and none starts once it
-    has passed. `cut` records a call that was refused, or cut short and failed, since a
-    repository resolved from part of its answers could take another identity."""
+    has passed. `cut` records a call that was refused, or that failed once it had run for all
+    the shortened time it was given (a timeout), since a repository resolved from part of its
+    answers could take another identity. A call that fails sooner (a repository with no
+    `origin`) is an ordinary answer."""
 
     def __init__(self, git: Callable[..., Optional[str]], clock: Callable[[], float],
                  deadline: float) -> None:
@@ -105,8 +107,10 @@ class Deadline:
         if left <= 0:
             self.cut = True
             return None
-        out = self.git(cwd, *args, timeout=min(timeout, left))
-        if out is None and left < timeout:
+        limit = min(timeout, left)
+        start = self.clock()
+        out = self.git(cwd, *args, timeout=limit)
+        if out is None and limit < timeout and self.clock() - start >= limit:
             self.cut = True
         return out
 

@@ -345,7 +345,11 @@ class LauncherTest(unittest.TestCase):
                             "example.test/org/claudalyst.git"),
                            ("https://someone:%s@[example.test/repo.git" % secret, "<unreadable URL>"),
                            ("ssh://someone:%s@example.test/org/claudalyst.git" % secret,
-                            "ssh://example.test/org/claudalyst.git")):
+                            "ssh://example.test/org/claudalyst.git"),
+                           ("https://example.test/org/claudalyst.git?token=%s#%s" % (secret, secret),
+                            "https://example.test/org/claudalyst.git?<hidden>#<hidden>"),
+                           ("someone:%s@example.test:org/claudalyst.git" % secret,
+                            "example.test:org/claudalyst.git")):
             with self.subTest(url=url), temp_env() as t:
                 path = launcher.install(t.home, t.env)
                 (t.home / ".claude/plugins").mkdir(parents=True)
@@ -411,6 +415,26 @@ class LauncherTest(unittest.TestCase):
             self.assertIn(prefix + "install claudalyst@claudalyst", result.stderr)
 
     @unittest.skipIf(os.name == "nt", "POSIX terminals")
+    @unittest.skipIf(os.name == "nt", "POSIX terminals")
+    def test_setup_runs_only_the_installation_it_was_approved_for(self):
+        with temp_env() as t:
+            path = launcher.install(t.home, t.env)
+            _plugin(t.home / "plug", "plug")
+            staged = t.home / "staged"  # another installation turns up while the step fails
+            _record(staged, {"claudalyst@other": [{"scope": "user", "installPath": str(t.home / "plug")}]})
+            (t.home / ".claude-muse").mkdir()
+            fake = t.home / "fake-bin"
+            fake.mkdir()
+            (fake / "claude").write_text(
+                '#!/bin/sh\n[ "$2" = install ] || exit 0\n'
+                'cp -R "' + str(staged) + '/." "$CLAUDE_CONFIG_DIR"\nexit 1\n', encoding="utf-8")
+            (fake / "claude").chmod(0o755)
+            env = dict(t.env, PATH=str(fake) + os.pathsep + t.env["PATH"])
+            code, shown = _run_on_terminal(path, t.home, env, "\n", "--dir", "claude-muse", "status")
+            self.assertEqual(code, 1)
+            self.assertNotIn("plug status", shown)
+            self.assertIn("could not install", shown)
+
     def test_on_a_terminal_the_launcher_installs_or_turns_on_and_runs_the_app(self):
         with temp_env() as t:
             path = launcher.install(t.home, t.env)
