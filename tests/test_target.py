@@ -3,13 +3,17 @@
 import json
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest import mock
 
-from claudalyst import db, items, pipeline
+from claudalyst import db, deliver, items, pipeline
 from claudalyst.identity import Repo, resolve_repo
 from claudalyst.target import Owners, route
 from claudalyst.transcript import Event
 from tests.fixtures.sessions import CORRECTION, SessionBuilder
-from tests.helpers import fake_repo
+from claudalyst.worker import loop
+from tests.helpers import fake_repo, temp_env
 from tests.test_pipeline_transcript import stamp
 from tests.pipeline_support import (PausingRunner, PipelineCase, candidate, create_op,
                                     screen_answer, write_answer)
@@ -250,6 +254,22 @@ class SiblingFilingTest(PipelineCase):
         pipeline.process_job(job, deps)
         self.assertEqual(len(self.rules()), 1)
         self.assertNotIn("candidates-routed", self.log_text())
+
+
+class DeliveryTest(unittest.TestCase):
+    def test_a_checkout_that_took_over_the_path_gets_nothing(self) -> None:
+        with temp_env() as t:
+            root = fake_repo(t.home / "app", remote="https://example.com/org/app.git")
+            here = resolve_repo(str(root))
+            deps = SimpleNamespace(cfg=None, paths=None, conn=None, home=str(t.home))  # type: Any
+            job = SimpleNamespace(env_tag="os:linux")  # type: Any
+            materialize = loop._delivery(deps, job, "acct")
+            with mock.patch.object(loop, "_current_choices"), \
+                    mock.patch.object(deliver, "deliver_safely") as delivered:
+                materialize(Repo("before-id", "remote", here.identity, here.root, None))
+                delivered.assert_not_called()
+                materialize(here)
+                delivered.assert_called_once()
 
 
 if __name__ == "__main__":

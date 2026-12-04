@@ -11,7 +11,7 @@ from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 from .. import accounts, db, deliver, jobs, lifetime, pipeline, polish, upkeep
 from ..config import CHOICES, Config, ConfigUnreadable, load_config
-from ..identity import Repo
+from ..identity import Repo, resolve_repo
 from ..locks import Lock
 from ..log import log
 from ..paths import StorePaths, ensure_dirs, home_from_env
@@ -48,8 +48,12 @@ def _current_choices(cfg: Config, paths: StorePaths) -> Config:
 def _delivery(deps: pipeline.Deps, job: jobs.Job, account: str) -> Callable[[Repo], None]:
     """What the pipeline calls after it changed the store: bring the repository's skill
     folders up to date, the way a session start does, under the settings as they are now. A
-    failure is logged and does not fail the job; the next session start delivers again."""
+    failure is logged and does not fail the job; the next session start delivers again. A
+    folder that no longer resolves to the repository (another checkout took its path while the
+    model ran) gets nothing: its own sessions deliver what belongs there."""
     def materialize(repo: Repo) -> None:
+        if resolve_repo(repo.root).id != repo.id:
+            return
         cfg = _current_choices(deps.cfg, deps.paths)
         deliver.deliver_safely(deps.conn, deps.paths, repo, cfg, Path(deps.home), account,
                                job.env_tag, "worker")
