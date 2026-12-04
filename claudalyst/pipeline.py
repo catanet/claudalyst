@@ -896,19 +896,27 @@ class _Segment:
     def _for(self, repo: Repo) -> "_Segment":
         """This segment as it writes for `repo`, another repository the session worked in:
         that repository's profile and items, its pause and exclusions, and nothing offered from
-        elsewhere. The events, the condensed text, the runner and the dropped list are shared."""
+        elsewhere. Its job names `repo`, so the pause history that gates it (`pause_windows`,
+        before each model call and under the apply's write lock) includes that repository's
+        pauses. The events, the condensed text and the dropped list are shared."""
         child = copy.copy(self)
         child.repo = repo
+        child.job = dataclasses.replace(self.job, repo_id=repo.id)
+        child.runner = _GatedRunner(child._hold_gate, self.deps.runner)
         child.row = refresh_profile(self.deps.conn, repo)
         child.tags = list(child.row.tags)
         child.elsewhere = []
         return child
 
     def _closed(self, repo: Repo) -> Optional[str]:
-        """Why nothing may be learned for another repository now ("paused" or "excluded"),
-        else None."""
-        row = db.repo_get(self.deps.conn, repo.id)
-        paused = row is not None and paused_for(self.deps.conn, repo.id, row.paused, self.job)
+        """Why nothing may be learned for another repository now, else None: "excluded", or
+        "paused" when it is paused for the job or a pause of it on record covers a record of
+        the segment (`pause_windows`), so nothing written while it was paused reaches it."""
+        conn = self.deps.conn
+        row = db.repo_get(conn, repo.id)
+        job = dataclasses.replace(self.job, repo_id=repo.id)
+        paused = (row is not None and paused_for(conn, repo.id, row.paused, job)
+                  or len(unpaused(self.events, pause_windows(conn, job))) < len(self.events))
         return skip_reason({}, None, repo, paused, self.cfg.exclude_globs)
 
     def _groups(self, kept: List[Candidate]) -> List[Tuple["_Segment", List[Candidate], str]]:

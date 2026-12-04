@@ -338,6 +338,35 @@ class LauncherTest(unittest.TestCase):
                     self.assertEqual((result.returncode, result.stdout.strip()),
                                      (0, "plug arg with spaces") if ran else (1, ""))
 
+    def test_the_settings_that_decide_here_count_local_over_project_over_user(self):
+        with temp_env() as t:
+            path = launcher.install(t.home, t.env)
+            _plugin(t.home / "plug", "plug")
+            key = "claudalyst@claudalyst"
+            config, proj = t.home / ".claude", t.home / "proj"
+            _record(config, {key: [{"scope": "user", "installPath": str(t.home / "plug")}]})
+            _enable(proj / ".claude/settings.json", key, on=False)
+            result = _run(path, proj, t.env)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("proj/.claude/settings.json", result.stderr)  # named, not reinstalled
+            self.assertNotIn("install", result.stderr.replace("installation", ""))
+            _enable(proj / ".claude/settings.local.json", key)
+            self.assertEqual(_run(path, proj, t.env).stdout.strip(), "plug arg with spaces")
+
+    def test_a_project_installation_turned_off_is_turned_on_in_its_scope(self):
+        with temp_env() as t:
+            path = launcher.install(t.home, t.env)
+            _plugin(t.home / "plug", "plug")
+            key = "claudalyst@claudalyst"
+            proj = t.home / "proj"
+            proj.mkdir()
+            _record(t.home / ".claude", {key: [{"scope": "project", "installPath": str(t.home / "plug"),
+                                                "projectPath": str(proj)}]}, enable=False)
+            _enable(proj / ".claude/settings.json", key, on=False)
+            result = _run(path, proj, t.env)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("plugin enable " + key + " --scope project", result.stderr)
+
     def test_without_a_terminal_the_message_names_the_folder_and_the_commands(self):
         with temp_env() as t:
             path = launcher.install(t.home, t.env)
@@ -382,7 +411,7 @@ class LauncherTest(unittest.TestCase):
                     ("declined", "claude-muse", "n\n", []),
                     ("installed", "claude-muse", "\n", [str(muse) + "|plugin marketplace add " + str(source),
                                                          str(muse) + "|plugin install " + key + " --scope user"]),
-                    ("turned on", "claude-off", "y\n", [str(off) + "|plugin enable " + key])):
+                    ("turned on", "claude-off", "y\n", [str(off) + "|plugin enable " + key + " --scope user"])):
                 with self.subTest(name):
                     calls.unlink(missing_ok=True)
                     code, shown = _run_on_terminal(path, t.home, env, answer, "--dir", folder, "status")
@@ -391,3 +420,5 @@ class LauncherTest(unittest.TestCase):
                     self.assertEqual(code, 0 if expected else 1)
                     self.assertEqual("plug status" in shown, bool(expected))
                     self.assertNotIn("private-fetch-url", shown)
+                    if name == "installed":  # the source is named before the question
+                        self.assertLess(shown.index(str(source)), shown.index("[Y/n]"))

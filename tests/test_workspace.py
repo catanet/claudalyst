@@ -80,11 +80,32 @@ class DiscoverTest(unittest.TestCase):
         for rel in ("a", "b", "c"):
             self.repo_at(rel)
         self.assertEqual(self.labels(max_members=2), ["a", "b"])
-        ticks = iter(range(100))
-        self.assertEqual(self.labels(clock=lambda: float(next(ticks)), budget=2.5), ["a", "b"])
+        now, timeouts = [0.0], []
+
+        def slow_git(cwd, *args, timeout=0.0):
+            timeouts.append(timeout)
+            now[0] += 1.0  # each git call takes a second
+            return fake_git(cwd, *args, timeout=timeout)
+
+        def run(budget):
+            now[0], timeouts[:] = 0.0, []
+            found = workspace.discover(folder_repo(self.root), self.env.home, 5.0, slow_git,
+                                       clock=lambda: now[0], budget=budget)
+            return [m.label for m in found]
+        self.assertEqual(run(100.0), ["a", "b", "c"])
+        per = len(timeouts) // 3
+        # c starts half a second before the deadline: its first call gets that half second,
+        # no call starts after it, and the half-resolved folder is left out.
+        self.assertEqual(run(2 * per + 0.5), ["a", "b"])
+        self.assertEqual(timeouts[2 * per:], [0.5])
 
 
 class MemberSectionsTest(unittest.TestCase):
+    def setUp(self) -> None:
+        cm = temp_env()
+        cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+
     def context(self, members, repo_rules=(), cfg=None):
         return session_context([], list(repo_rules), cfg or Config(), None, env_tag="os:linux",
                                repo_id="folder", members=members)
@@ -175,6 +196,14 @@ class WorkspaceBrowseTest(unittest.TestCase):
         self.assertEqual([t.repo_id for t in items.tombstones_for(self.conn, self.app_id)
                           if t.item_id == member.id], [self.app_id])
         self.assertEqual(data.item_detail(self.ctx, member.id)["removal_scope"], self.app_id)
+
+    def test_the_opened_row_decides_which_removal_details_show(self) -> None:
+        both = make(repos=[self.folder_id, self.app_id], origin_repo=self.folder_id)
+        items.put(self.conn, both)
+        items.tombstone(self.conn, both, self.app_id)
+        removed = data.item_detail(self.ctx, both.id, owner=self.app_id)
+        self.assertEqual((removed["removed"], removed["removal_scope"]), (True, self.app_id))
+        self.assertFalse(data.item_detail(self.ctx, both.id)["removed"])
 
     def test_a_folder_learning_moves_to_the_repository_it_is_about(self):
         own = make(repos=[self.folder_id], origin_repo=self.folder_id)

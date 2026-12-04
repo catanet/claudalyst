@@ -1,9 +1,12 @@
 """Install the optional launcher, which resolves the installation at each invocation.
 
-An installation counts only when Claude Code loads it: its plugin key is turned on in the
-settings of its scope, or it is managed. When none counts, the launcher names the folder and the
-`claude plugin` commands that fix it; on a terminal it offers to run them, with argument lists
-and quiet output, and runs the app once the folder resolves.
+An installation counts only when Claude Code loads it: it is managed, or its plugin key is
+turned on by the settings that decide it here, local over project over user. When none counts,
+the launcher names the folder and the `claude plugin` commands that fix it (installing, or
+turning on the installation in the scope whose setting turned it off); on a terminal it shows
+them, with the marketplace source, offers to run them with argument lists and quiet output, and
+runs the app once the folder resolves. An installation turned off by a setting of another scope
+than its own gets no command: the message names that settings file.
 """
 import os
 import shlex
@@ -78,23 +81,30 @@ def read_json(target):
         return None
 
 
-def enabled(key, scope, project, root):
-    # Whether Claude Code loads an installation: its key is turned on in the settings of its
-    # scope. A managed installation is always loaded; unreadable settings turn nothing on.
+def setting_files(base, root):
+    # The settings that decide a plugin here, as Claude Code ranks them: local, project, user.
+    return [("local", base / ".claude/settings.local.json"),
+            ("project", base / ".claude/settings.json"), ("user", root / "settings.json")]
+
+
+def decide(key, scope, base, root):
+    # Whether Claude Code loads an installation, and the scope of the setting that decides it:
+    # the first of `setting_files` that names its key, else its own scope. A managed
+    # installation is always loaded; unreadable settings turn nothing on.
     if scope == "managed":
-        return True
-    if scope == "user":
-        settings = read_json(root / "settings.json")
-    else:
-        name = "settings.json" if scope == "project" else "settings.local.json"
-        settings = read_json(project / ".claude" / name)
-    chosen = settings.get("enabledPlugins") if isinstance(settings, dict) else None
-    return isinstance(chosen, dict) and chosen.get(key) is True
+        return True, None
+    for where, target in setting_files(base, root):
+        settings = read_json(target)
+        chosen = settings.get("enabledPlugins") if isinstance(settings, dict) else None
+        if isinstance(chosen, dict) and key in chosen:
+            return chosen[key] is True, where
+    return False, scope
 
 
 def resolve(root):
-    # The entry script of the loaded installation that applies here, and the key of a user
-    # installation that is turned off (each None when there is none).
+    # The entry script of the loaded installation that applies here, and the installation
+    # that is turned off, as (key, its scope, the deciding scope, its project folder), the
+    # most specific first (each None when there is none).
     record = read_json(root / "plugins/installed_plugins.json")
     plugins = record.get("plugins") if isinstance(record, dict) else None
     if not isinstance(plugins, dict):
@@ -131,14 +141,16 @@ def resolve(root):
                     continue
             except (OSError, RuntimeError, ValueError):
                 continue
-            if not enabled(key, scope, p, root):
-                if scope == "user" and off is None:
-                    off = key
-                continue
+            base = p or cwd
+            on, where = decide(key, scope, base, root)
             updated = entry.get("lastUpdated")
             rank = (depth, updated if isinstance(updated, str) else "")
+            if not on:
+                if off is None or rank > off[0]:
+                    off = (rank, (key, scope, where, str(base)))
+                continue
             choices.append((rank, str(script)))
-    return (max(choices)[1] if choices else None), off
+    return (max(choices)[1] if choices else None), (off[1] if off else None)
 
 
 def settle(root):
@@ -156,9 +168,23 @@ def tilde(path):
     return path
 
 
+def source_value(entry):
+    # A marketplace record's source as a person types it, or None. A value that could read as
+    # an option is never used.
+    source = entry.get("source") if isinstance(entry, dict) else None
+    if not isinstance(source, dict):
+        return None
+    field = {"github": "repo", "git": "url", "directory": "path"}.get(source.get("source"))
+    value = source.get(field) if field else None
+    if (isinstance(value, str) and value and value == value.strip() and value.isprintable()
+            and not value.startswith("-") and (field != "path" or os.path.isabs(value))):
+        return value
+    return None
+
+
 def source_of(root, market):
     # The source another Claude Code folder added this marketplace from, ~/.claude first; this
-    # repository when none did. A value that could read as an option is never used.
+    # repository when none did.
     folders = []
     if home:
         folders.append(os.path.join(home, ".claude"))
@@ -172,26 +198,31 @@ def source_of(root, market):
         if os.path.normpath(folder) == os.path.normpath(str(root)):
             continue
         known = read_json(Path(folder) / "plugins/known_marketplaces.json")
-        entry = known.get(market) if isinstance(known, dict) else None
-        source = entry.get("source") if isinstance(entry, dict) else None
-        if not isinstance(source, dict):
-            continue
-        field = {"github": "repo", "git": "url", "directory": "path"}.get(source.get("source"))
-        value = source.get(field) if field else None
-        if (isinstance(value, str) and value and value == value.strip() and value.isprintable()
-                and not value.startswith("-") and (field != "path" or os.path.isabs(value))):
+        value = source_value(known.get(market) if isinstance(known, dict) else None)
+        if value:
             return value
     return "catanet/claudalyst"
 
 
-def plan(root, key, off):
-    # The `claude plugin` argument lists that install, or turn on, `key` for `root`.
-    market = key.partition("@")[2] or "claudalyst"
+def registered(root, market):
+    # The source `root` itself has this marketplace from: None when it has none, "" when it
+    # has one whose source cannot be shown.
     known = read_json(root / "plugins/known_marketplaces.json")
-    steps = []
     if not (isinstance(known, dict) and market in known):
+        return None
+    return source_value(known.get(market)) or ""
+
+
+def plan(root, key, off):
+    # The `claude plugin` argument lists that install `key` for `root`, or turn on the
+    # installation `off` in its own scope.
+    if off:
+        return [["enable", key, "--scope", off[1]]]
+    market = key.partition("@")[2] or "claudalyst"
+    steps = []
+    if registered(root, market) is None:
         steps.append(["marketplace", "add", source_of(root, market)])
-    steps.append(["enable", key] if off else ["install", key, "--scope", "user"])
+    steps.append(["install", key, "--scope", "user"])
     return steps
 
 
@@ -216,8 +247,16 @@ def offer(root, off):
     # Claudalyst for it, and on a terminal offer to run them. Returns the entry script once
     # the folder resolves to one; otherwise exits.
     import shlex, shutil, subprocess
-    key = off or "claudalyst@claudalyst"
+    key = off[0] if off else "claudalyst@claudalyst"
     folder = tilde(str(root))
+    if off and off[2] != off[1]:
+        # Turned off by a setting of another scope than the installation's own: no command
+        # turns it on without changing what that setting says, so name the file.
+        name = dict(setting_files(Path(off[3]), root))[off[2]]
+        print("Claudalyst is turned off for %s by %s. Set enabledPlugins %s to true there, "
+              "or remove that entry." % (folder, tilde(str(name)), key), file=sys.stderr)
+        sys.exit(1)
+    run_in = off[3] if off else None
     custom = bool(os.environ.get("CLAUDE_CONFIG_DIR"))
     prefix = ""
     if custom:
@@ -238,6 +277,13 @@ def offer(root, off):
               % (state, folder, commands), file=sys.stderr)
         sys.exit(1)
     print("Claudalyst is %s for %s, so Claude Code sessions there do not load it." % (state, folder))
+    if not off:
+        market = key.partition("@")[2] or "claudalyst"
+        source = registered(root, market)
+        if source is None:
+            source = source_of(root, market)
+        print("It comes from the %s marketplace (%s)." % (market, source or "registered source"))
+    print("This runs:\\n%s" % commands)
     try:
         if input("%s Claudalyst for %s? [Y/n] " % (verb, folder)).strip().lower() not in ("", "y", "yes"):
             sys.exit(1)
@@ -247,8 +293,9 @@ def offer(root, off):
         for step in steps:
             # Quiet, as install.sh runs it: Claude Code can print a private fetch URL.
             try:
-                code = subprocess.call([claude, "plugin", *step], env=env, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                code = subprocess.call([claude, "plugin", *step], env=env, cwd=run_in,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
             except OSError:
                 code = 1
             if code != 0:

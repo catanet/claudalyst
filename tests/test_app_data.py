@@ -1,5 +1,6 @@
 import io
 import json
+import shlex
 import sqlite3
 import time
 import unittest
@@ -50,6 +51,14 @@ class AppDataTest(unittest.TestCase):
         self.assertEqual(data.home(self.ctx, queue_view=data.queue(self.ctx, 0.0))["new"], 2)
         self.assertEqual(hook._notice(self.conn, [self.repo.id], True),
                          "2 new or changed since the last review (run claudalyst)")
+
+    def test_the_install_command_quotes_a_folder_a_shell_would_split(self):
+        home = self.env.home
+        plain, spaced = str(home / ".claude-work"), str(home / ".claude work")
+        self.assertEqual(data._install_command(plain, home),
+                         "CLAUDE_CONFIG_DIR=~/.claude-work claude plugin install claudalyst@claudalyst")
+        self.assertEqual(shlex.split(data._install_command(spaced, home))[0],
+                         "CLAUDE_CONFIG_DIR=" + spaced)
 
     def test_home_notes_a_claude_code_folder_no_session_has_run_from(self):
         home = data.home(self.ctx, queue_view=data.queue(self.ctx, 0.0))

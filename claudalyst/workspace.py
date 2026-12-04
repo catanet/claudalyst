@@ -90,6 +90,27 @@ def candidates(root: str, max_depth: int = MAX_DEPTH,
     return found
 
 
+class Deadline:
+    """`git` held to a deadline: each call gets at most the time left, and none starts once it
+    has passed. `cut` records a call that was refused, or cut short and failed, since a
+    repository resolved from part of its answers could take another identity."""
+
+    def __init__(self, git: Callable[..., Optional[str]], clock: Callable[[], float],
+                 deadline: float) -> None:
+        self.git, self.clock, self.deadline = git, clock, deadline
+        self.cut = False
+
+    def __call__(self, cwd: str, *args: str, timeout: float = 5.0) -> Optional[str]:
+        left = self.deadline - self.clock()
+        if left <= 0:
+            self.cut = True
+            return None
+        out = self.git(cwd, *args, timeout=min(timeout, left))
+        if out is None and left < timeout:
+            self.cut = True
+        return out
+
+
 def discover(repo: Repo, home: Optional[Path], timeout: float,
              git: Callable[..., Optional[str]] = run_git,
              clock: Callable[[], float] = time.monotonic,
@@ -97,18 +118,19 @@ def discover(repo: Repo, home: Optional[Path], timeout: float,
              max_members: int = MAX_MEMBERS) -> List[Member]:
     """The Git repositories inside the workspace `repo`, sorted by label; none when it cannot
     hold any (`eligible`). A folder is kept only when git names it as its own top folder; two
-    folders of one repository (two clones of a remote) keep the first. Git is not asked again
-    once `budget` seconds have passed."""
+    folders of one repository (two clones of a remote) keep the first. Git gets `budget`
+    seconds in all (`Deadline`); a folder whose resolution it cut short is left out."""
     if not eligible(repo, home):
         return []
     members = []  # type: List[Member]
     seen = {repo.id}
-    started = clock()
+    held = Deadline(git, clock, clock() + budget)
     for path, label in candidates(repo.root):
-        if len(members) >= max_members or clock() - started > budget:
+        if len(members) >= max_members or clock() >= held.deadline:
             break
-        found = resolve_repo(path, git, timeout=timeout)
-        if not found.git_top or found.id in seen or not inside(found.root, path):
+        held.cut = False
+        found = resolve_repo(path, held, timeout=timeout)
+        if held.cut or not found.git_top or found.id in seen or not inside(found.root, path):
             continue
         if not _same(found.root, path):
             continue  # a folder inside a repository whose top folder is elsewhere

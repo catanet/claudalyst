@@ -2,6 +2,7 @@
 import json
 import math
 import os
+import shlex
 import time
 from collections import Counter
 from contextlib import closing, nullcontext
@@ -286,15 +287,17 @@ class ItemDetail(TypedDict):
     evidence: List[str]
 
 
-def item_detail(ctx, item_id, *, opened=False) -> ItemDetail:
+def item_detail(ctx, item_id, *, opened=False, owner: Optional[str] = None) -> ItemDetail:
+    """The learning as Browse shows it. In a workspace one learning can be live in one
+    repository and removed in another: `owner` names the repository of the row that was
+    opened, so its removal (and Restore) is the one shown; without it, a live one wins."""
     where = scope(ctx)
     with closing(ctx.connect()) as conn, (db.transaction(conn) if opened else nullcontext()):
-        live = _visible(conn, where, False)
-        removed = _visible(conn, where, True)
-        item, owner = next(((i, o) for i, o in live + removed if i.id == item_id), (None, ""))
-        if item is None:
+        found = ([(i, o, False) for i, o in _visible(conn, where, False) if i.id == item_id]
+                 + [(i, o, True) for i, o in _visible(conn, where, True) if i.id == item_id])
+        if not found:
             raise review.Refused("not-in-scope")
-        removed_now = not any(i.id == item_id for i, _ in live)
+        item, owner, removed_now = next((f for f in found if f[1] == owner), found[0])
         detail = ItemDetail(evidence=[], id=item.id, created=item.created, updated=item.updated,
                       status="removed" if removed_now else "held" if item.user_pending else item.status,
                       title=_title(item), kind=item.kind, text=item.body if item.kind == "skill" else item.text,
@@ -477,8 +480,20 @@ def home(ctx, *, queue_view=None) -> Home:
                 used=view.used, left=view.left, limit=view.limit, last_run=view.recent[0] if view.recent else None,
                 plan=explain.plan_usage(view.usage, time.time(), resets=False), paused=paused, initialized=settings.initialized(ctx.paths.config),
                 unseen_folder=unseen_folder,
-                install_command=("" if key == DEFAULT else "CLAUDE_CONFIG_DIR=%s " % unseen_folder)
-                + "claude plugin install claudalyst@claudalyst")
+                install_command=_install_command(key, ctx.home))
+
+
+def _install_command(key: str, home) -> str:
+    """The command that installs Claudalyst for the account's folder, as a person types it:
+    `~/...` when that needs no quoting, else the quoted absolute path."""
+    command = "claude plugin install claudalyst@claudalyst"
+    if key == DEFAULT:
+        return command
+    folder = str(config_root_for(key, home))
+    shown = tilde(folder, home)
+    plain = shown.startswith("~/") and shlex.quote(shown[2:]) == shown[2:]
+    typed = shown if plain else shlex.quote(folder)
+    return "CLAUDE_CONFIG_DIR=%s %s" % (typed, command)
 
 
 def _end_cooldown(ctx, view) -> None:

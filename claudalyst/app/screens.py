@@ -354,7 +354,7 @@ def _browse(ui, ctx, shown):
                 proposed_edits(ui, ctx)
             else:
                 initial = pick
-                item(ui, ctx, pick)
+                item(ui, ctx, pick, next((r.owner for r in all_rows if r.id == pick), None))
         all_rows, needs_details = data.browse_rows(ctx, filters, sort)
         total = data.filter_counts(ctx, filters).total
         has_proposals = bool(data.proposals(ctx, 1)[0])
@@ -481,8 +481,8 @@ def show_detail(ui, detail: data.ItemDetail) -> None:
         ui.note("Evidence dates", detail["dates"])
 
 
-def item(ui, ctx, item_id):
-    detail = data.item_detail(ctx, item_id, opened=True)
+def item(ui, ctx, item_id, owner=None):
+    detail = data.item_detail(ctx, item_id, opened=True, owner=owner)
     _learning_text(ui, detail)
     ui.note("", [learning_facts(detail)])
     if detail["evidence_count"]:

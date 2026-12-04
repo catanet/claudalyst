@@ -10,6 +10,7 @@ from claudalyst.target import Owners, route
 from claudalyst.transcript import Event
 from tests.fixtures.sessions import CORRECTION, SessionBuilder
 from tests.helpers import fake_repo
+from tests.test_pipeline_transcript import stamp
 from tests.pipeline_support import PipelineCase, candidate, create_op, screen_answer, write_answer
 
 APP = Repo("app-id", "remote", "/work/app", "/work/app", None)
@@ -54,6 +55,13 @@ class RouteTest(unittest.TestCase):
         moved = [user(), say("/work"), user("/work/api"), say("/work/api"), user()]
         self.assertEqual(self.pick(inside), "api")
         self.assertIsNone(self.pick(moved))  # part of the exchange ran at the workspace itself
+
+    def test_each_cited_exchange_must_agree(self):
+        events = [user(), edit("/work/app/x.py"), user(), say("/work"), user(),
+                  say("/work/api"), user("/work/api"), say("/work/api"), user()]
+        self.assertIsNone(self.pick(events, cited=(1, 4)))  # edits in app, work only in api
+        self.assertEqual(self.pick(events, cited=(1,)), "app")
+        self.assertEqual(self.pick(events, cited=(4,)), "api")
 
     def test_only_the_cited_exchange_counts(self):
         events = [user(), edit("/work/api/z.py"), user(), edit("/work/app/x.py"), user(),
@@ -119,6 +127,20 @@ class WorkspaceFilingTest(PipelineCase):
                                                           root=str(self.app), common_dir=None))
         self.conn.execute("UPDATE repos SET paused = 1 WHERE id = ?", (self.app_id,))
         self.run_job(self.session_in_app())
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 0)
+        self.assertIn("target-paused", json.dumps(self.log_records()))
+
+
+    def test_a_pause_of_the_repository_that_ended_still_keeps_what_it_covered(self):
+        builder = self.session_in_app()
+        when = 1_700_000_150.0
+        for row in builder.rows:
+            row["timestamp"] = stamp(when)
+        db.session_seen(self.conn, builder.session_id, "t.jsonl", self.repo.id, "default",
+                        when - 150)
+        db.pause_begin(self.conn, self.app_id, lambda: (when - 50, None))
+        db.pause_end(self.conn, self.app_id, lambda: (when + 50, None))
+        self.run_job(builder)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 0)
         self.assertIn("target-paused", json.dumps(self.log_records()))
 
