@@ -102,7 +102,14 @@ class DiscoverTest(unittest.TestCase):
 
     def test_a_repository_without_an_origin_is_kept_under_a_short_budget(self) -> None:
         self.repo_at("plain")
-        found = workspace.discover(folder_repo(self.root), self.env.home, 5.0, fake_git,
+
+        def no_origin(cwd, *args, timeout=0.0):
+            if args == ("remote", "get-url", "origin"):
+                return None  # fails at once, well inside the shortened limit
+            if args[:1] == ("rev-list",):
+                return "0" * 40
+            return fake_git(cwd, *args, timeout=timeout)
+        found = workspace.discover(folder_repo(self.root), self.env.home, 5.0, no_origin,
                                    clock=lambda: 0.0, budget=1.0)
         self.assertEqual([m.label for m in found], ["plain"])
 

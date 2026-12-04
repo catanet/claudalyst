@@ -238,19 +238,27 @@ def plan(root, key, off):
 
 def redact(value):
     # A value as it may be printed. A URL loses its credentials and shows only that it has a
-    # query or a fragment (either can carry a token); a scp-style "user:secret@host:path"
-    # keeps what follows its "@"; one that cannot be parsed and could hold either is hidden.
-    from urllib.parse import urlsplit, urlunsplit
+    # query or a fragment (either can carry a token), with or without a host; a scp-style
+    # "user:secret@host:path" keeps what follows its "@", and its query and fragment are hidden
+    # too; one that cannot be parsed and could hold either is hidden.
+    from urllib.parse import urlsplit
     try:
         split = urlsplit(value)
     except ValueError:
         return "<unreadable URL>" if any(c in value for c in "@?#") else value
-    if split.scheme and split.netloc:
-        return urlunsplit((split.scheme, split.netloc.rpartition("@")[2], split.path,
-                           "<hidden>" if split.query else "",
-                           "<hidden>" if split.fragment else ""))
-    if ":" in value.rpartition("@")[0]:
-        return value.rpartition("@")[2]
+    if len(split.scheme) > 1:  # not a drive letter
+        slashes = "//" if value[len(split.scheme) + 1:].startswith("//") else ""
+        path = split.path if split.netloc else split.path.rpartition("@")[2]
+        return (split.scheme + ":" + slashes + split.netloc.rpartition("@")[2] + path
+                + ("?<hidden>" if split.query else "") + ("#<hidden>" if split.fragment else ""))
+    if "@" in value:
+        head, at, rest = value.rpartition("@")
+        if ":" in head:
+            head, at = "", ""
+        for mark in "?#":
+            if mark in rest:
+                rest = rest.partition(mark)[0] + mark + "<hidden>"
+        return head + at + rest
     return value
 
 

@@ -349,7 +349,11 @@ class LauncherTest(unittest.TestCase):
                            ("https://example.test/org/claudalyst.git?token=%s#%s" % (secret, secret),
                             "https://example.test/org/claudalyst.git?<hidden>#<hidden>"),
                            ("someone:%s@example.test:org/claudalyst.git" % secret,
-                            "example.test:org/claudalyst.git")):
+                            "example.test:org/claudalyst.git"),
+                           ("https:/example.test/org/claudalyst.git?token=%s" % secret,
+                            "https:/example.test/org/claudalyst.git?<hidden>"),
+                           ("someone@example.test:org/claudalyst.git?token=%s" % secret,
+                            "someone@example.test:org/claudalyst.git?<hidden>")):
             with self.subTest(url=url), temp_env() as t:
                 path = launcher.install(t.home, t.env)
                 (t.home / ".claude/plugins").mkdir(parents=True)
@@ -415,7 +419,6 @@ class LauncherTest(unittest.TestCase):
             self.assertIn(prefix + "install claudalyst@claudalyst", result.stderr)
 
     @unittest.skipIf(os.name == "nt", "POSIX terminals")
-    @unittest.skipIf(os.name == "nt", "POSIX terminals")
     def test_setup_runs_only_the_installation_it_was_approved_for(self):
         with temp_env() as t:
             path = launcher.install(t.home, t.env)
@@ -435,6 +438,7 @@ class LauncherTest(unittest.TestCase):
             self.assertNotIn("plug status", shown)
             self.assertIn("could not install", shown)
 
+    @unittest.skipIf(os.name == "nt", "POSIX terminals")
     def test_on_a_terminal_the_launcher_installs_or_turns_on_and_runs_the_app(self):
         with temp_env() as t:
             path = launcher.install(t.home, t.env)
