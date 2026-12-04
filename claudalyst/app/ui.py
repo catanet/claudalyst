@@ -55,6 +55,7 @@ class Menu:
     find: Optional[Find] = None
     finding: bool = False
     filtering: bool = False  # the filter panel has focus
+    drawn: Optional[Callable[[List[str]], None]] = None  # told the row keys on screen after a frame
 
     @property
     def inset(self):
@@ -137,7 +138,7 @@ class Ui:
         yield
 
     def learning_menu(self, rows, actions, *, initial=None, caption="", markable=False, marked=None,
-                      navigate=None, find=None, search=None, facets=None):
+                      navigate=None, find=None, search=None, facets=None, drawn=None):
         while True:
             if caption:
                 self.line(caption)
@@ -337,9 +338,9 @@ class InteractiveUi(Ui):
         })
 
     def learning_menu(self, rows, actions, *, initial=None, caption="", markable=False, marked=None,
-                      navigate=None, find=None, search=None, facets=None):
+                      navigate=None, find=None, search=None, facets=None, drawn=None):
         menu = self._learning_rows(rows, actions, caption, markable)
-        menu.find = find
+        menu.find, menu.drawn = find, drawn
         if marked is not None:
             menu.marked = marked
         return self._ask("select", "Browse learnings", menu=menu, cells=display.learning_cells,
@@ -538,6 +539,23 @@ class InteractiveUi(Ui):
 
         window = Window(FormattedTextControl(lines, focusable=True, show_cursor=False), cursorline=True,
                         height=Dimension(min=1))
+        if menu.drawn is not None:
+            # The rows on screen after each frame, those the cursor scrolled into view included,
+            # told again whenever the rows are reloaded, as a reloaded row may carry a newer
+            # change. Rows come first, one line each, so a visible line number is a row's index.
+            reported: List[Optional[Tuple[dict, List[str]]]] = [None]
+
+            def report(current_app):
+                info = window.render_info
+                if info is None or current_app.is_done:
+                    return
+                visible = menu.options[info.first_visible_line():info.last_visible_line() + 1]
+                keys = [key for key, _, _ in visible if key in menu.rows]
+                last = reported[0]
+                if (last is None or last[0] is not menu.rows or last[1] != keys) and menu.drawn is not None:
+                    reported[0] = (menu.rows, keys)
+                    menu.drawn(keys)
+            app.after_render += report
         return window, lambda: control.get_pointed_at().value, replace
 
     def _find_field(self, menu, bindings, search, focus, selected, replace):

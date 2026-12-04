@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import AbstractSet, Any, Callable, Dict, Iterator, List, Optional, Tuple
 
-from claudalyst.fsutil import atomic_write_text
+from claudalyst.fsutil import atomic_write_text, rename_noreplace
 from claudalyst.locks import Lock
 from claudalyst.log import log
 from claudalyst.paths import StorePaths
@@ -266,9 +266,12 @@ def _publish(src: Path, target: Path, held: bool = False) -> bool:
     """Make src's content appear as target without replacing an existing target.
     False when target exists. Every publisher holds a lock named for target (`_publish_lock`),
     so two publishers of one name never both succeed, even when only one can make hard links.
-    Without them it checks for target and then uses os.replace; the source is consumed then.
-    OSError, with nothing published, when that lock stays busy; with `held`, the caller holds
-    it already (`_hold_publish`). Otherwise the source stays and the caller removes it."""
+    Without them it renames with the system's no-replace rename (`rename_noreplace`), so even
+    a 0.2.0 or 0.3.0 publisher, which takes no lock, keeps a file it wrote first; where the
+    system has none, it checks for target and then uses os.replace. The source is consumed
+    by either rename. OSError, with nothing published, when that lock stays busy; with
+    `held`, the caller holds it already (`_hold_publish`). Otherwise the source stays and the
+    caller removes it."""
     lock = None if held else _hold_publish(target)
     try:
         try:
@@ -278,6 +281,9 @@ def _publish(src: Path, target: Path, held: bool = False) -> bool:
             return False
         except OSError:
             pass
+        renamed = rename_noreplace(src, target)
+        if renamed is not None:
+            return renamed
         if target.exists():
             return False
         os.replace(str(src), str(target))

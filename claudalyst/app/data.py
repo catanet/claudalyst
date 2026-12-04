@@ -87,13 +87,14 @@ def _pool(ctx):
         return _pairs(conn, repo)
 
 
-def unseen(conn, repo_id: str) -> Dict[str, Tuple[str, int]]:
+def unseen(conn, repo) -> Dict[str, Tuple[str, int]]:
     """Each learning with a change the person has not seen, by id: "new" when it was never
-    marked seen, else "changed", with its newest change id. The same review marks as the
-    session-start count (`db.review_pending`), so the two always agree."""
+    marked seen, else "changed", with its newest change id. The same review marks and, outside
+    Git, the same personal-only audience as Browse (`_visible`) and the session-start count
+    (`db.review_pending`), so the three always agree."""
     return {row["item_id"]: ("changed" if db.review_mark(conn, row["item_id"]) else "new",
                              row["newest"])
-            for row in db.review_pending(conn, repo_id)}
+            for row in db.review_pending(conn, repo.id, personal_only=not repo.git_top)}
 
 
 def mark_shown(ctx, shown: Dict[str, int]) -> None:
@@ -122,7 +123,7 @@ def browse_rows(ctx, filters: Dict[str, str], sort: str) -> Tuple[List[ItemRow],
     now = time.time()
     repo = cli._target(ctx).repo
     with closing(ctx.connect()) as conn, worker.snapshot(conn):  # tags of the rows as shown
-        pool, fresh = _pairs(conn, repo), unseen(conn, repo.id)
+        pool, fresh = _pairs(conn, repo), unseen(conn, repo)
     matching = sorted(((i, removed) for i, removed in pool if _fits(i, removed, filters)),
                       key=lambda pair: keys[sort](pair[0]))
     rows = [ItemRow(i.id, "removed" if removed else "held" if i.user_pending else i.status,
@@ -361,7 +362,7 @@ def home(ctx, *, queue_view=None) -> Home:
     repo = cli._target(ctx).repo
     with closing(ctx.connect()) as conn:
         counts = Counter((i.kind, i.status) for i in _visible(conn, repo, False))
-        tags = Counter(tag for tag, _ in unseen(conn, repo.id).values())
+        tags = Counter(tag for tag, _ in unseen(conn, repo).values())
         row = db.repo_get(conn, repo.id)
         pending = sum(p.repo_id == repo.id for p in db.proposals(conn))
         paused = cli.effectively_paused(conn, repo.id, row)

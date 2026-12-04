@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import AbstractSet, Any, Dict, List, Tuple
 from unittest import mock
 
-from claudalyst import jobs, locks
+from claudalyst import fsutil, jobs, locks
 from claudalyst.paths import StorePaths
 from tests.helpers import temp_env
 
@@ -1547,6 +1547,25 @@ class JobTests(unittest.TestCase):
                         jobs._publish(second, other)
             finally:
                 held.release()
+
+    def test_a_publish_without_hard_links_never_replaces_a_file_written_after_its_check(self):
+        # A publisher that takes no publish lock (0.2.0 or 0.3.0) writes the name between this
+        # publisher's check and its rename: the check is made to miss that file.
+        with temp_env() as t:
+            t.paths.jobs_pending.mkdir(parents=True, exist_ok=True)
+            probe = t.paths.jobs_pending / "probe"
+            probe.write_text("", encoding="utf-8")
+            if fsutil.rename_noreplace(probe, probe.with_name("probed")) is None:
+                self.skipTest("this system offers no no-replace rename, so the check-and-replace stays")
+            src = t.paths.jobs_pending / "a.tmp"
+            src.write_text("mine", encoding="utf-8")
+            target = t.paths.jobs_pending / "e1.json"
+            target.write_text("theirs", encoding="utf-8")
+            with mock.patch.object(jobs.os, "link", side_effect=PermissionError(1, "no links")), \
+                    mock.patch.object(Path, "exists", return_value=False):
+                published = jobs._publish(src, target)
+            self.assertFalse(published)
+            self.assertEqual(target.read_text(encoding="utf-8"), "theirs")
 
     def test_a_retry_refused_by_a_busy_publish_lock_changes_nothing(self):
         with temp_env() as t:

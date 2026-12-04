@@ -808,6 +808,17 @@ class ReviewMarkTests(unittest.TestCase):
         finally:
             conn.close()
 
+    def test_outside_git_only_the_personal_learnings_browse_shows_count(self):
+        from claudalyst import items
+        folder = self.item()  # learned in the plain folder repo-a, for that folder
+        personal = items.Item(id=items.new_id("rule"), kind="rule", status="unconfirmed",
+                              user_scope=True, repos=[], requirements=[],
+                              origin_repo="repo-a", text="A personal rule.")
+        items.put(self.conn, personal)
+        self.assertEqual(set(self.pending("repo-a")), {folder, personal.id})
+        outside = db.review_pending(self.conn, "repo-a", personal_only=True)
+        self.assertEqual([row["item_id"] for row in outside], [personal.id])
+
     def test_pending_is_ordered_by_commit_order_not_by_time(self):
         from claudalyst import items
         first, second = self.item(), self.item()

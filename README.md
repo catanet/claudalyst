@@ -8,7 +8,7 @@
 </p>
 
 <p>
-  <a href="./README.md"><img src="https://img.shields.io/badge/Claudalyst-v0.3.1%20%C2%B7%20Claude%20Code%20plugin%20%C2%B7%20Python%203.9%2B%20%C2%B7%20Terminal%20app%20%C2%B7%20MIT-C1121F?style=for-the-badge&labelColor=0B0B0B" alt="Claudalyst v0.3.1 · Claude Code plugin · Python 3.9+ · Terminal app · MIT"></a>
+  <a href="./README.md"><img src="https://img.shields.io/badge/Claudalyst-v0.3.2%20%C2%B7%20Claude%20Code%20plugin%20%C2%B7%20Python%203.9%2B%20%C2%B7%20Terminal%20app%20%C2%B7%20MIT-C1121F?style=for-the-badge&labelColor=0B0B0B" alt="Claudalyst v0.3.2 · Claude Code plugin · Python 3.9+ · Terminal app · MIT"></a>
 </p>
 
 <p>
