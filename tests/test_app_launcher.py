@@ -341,26 +341,14 @@ class LauncherTest(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX terminals")
     def test_a_source_is_named_without_its_credentials(self):
         secret = "hunter" + "2"
-        for url, named in (("https://someone:%s@example.test/org/claudalyst.git" % secret,
-                            "example.test/org/claudalyst.git"),
-                           ("https://someone:%s@[example.test/repo.git" % secret, "<unreadable URL>"),
-                           ("ssh://someone:%s@example.test/org/claudalyst.git" % secret,
-                            "ssh://example.test/org/claudalyst.git"),
-                           ("https://example.test/org/claudalyst.git?token=%s#%s" % (secret, secret),
-                            "https://example.test/org/claudalyst.git?<hidden>#<hidden>"),
-                           ("someone:%s@example.test:org/claudalyst.git" % secret,
-                            "example.test:org/claudalyst.git"),
-                           ("https:/example.test/org/claudalyst.git?token=%s" % secret,
-                            "https:/example.test/org/claudalyst.git?<hidden>"),
-                           ("someone@example.test:org/claudalyst.git?token=%s" % secret,
-                            "someone@example.test:org/claudalyst.git?<hidden>"),
-                           ("abc%s:x@example.test/org/claudalyst.git" % secret,
-                            "example.test/org/claudalyst.git"),
-                           ("git@example.test:org/claudalyst.git?email=a@b&token=%s" % secret,
-                            "(<hidden>"),
-                           ("a@b.test:%s@example.test:org/claudalyst.git" % secret,
-                            "example.test:org/claudalyst.git"),
-                           ("someone:pa?%s@example.test:org/claudalyst.git" % secret, "<hidden>")):
+        hidden = "<source not shown>"
+        for url, named in (("git@example.test:org/claudalyst.git", "git@example.test:org/claudalyst.git"),
+                           ("https://someone:%s@example.test/org/claudalyst.git" % secret, hidden),
+                           ("https://someone:pa/%s@example.test/org/claudalyst.git" % secret, hidden),
+                           ("https://example.test/org/claudalyst.git?token=%s" % secret, hidden),
+                           ("someone:%s@example.test:org/claudalyst.git" % secret, hidden),
+                           ("abc%s:x@example.test/org/claudalyst.git" % secret, hidden),
+                           ("a@b.test:%s@example.test:org/claudalyst.git" % secret, hidden)):
             with self.subTest(url=url), temp_env() as t:
                 path = launcher.install(t.home, t.env)
                 (t.home / ".claude/plugins").mkdir(parents=True)

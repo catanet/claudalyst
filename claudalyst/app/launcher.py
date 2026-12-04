@@ -237,37 +237,19 @@ def plan(root, key, off):
 
 
 def redact(value):
-    # A value as it may be printed. Only a "scheme://" URL is read as one: it loses the
-    # credentials of its authority and shows only that it has a query or a fragment (either
-    # can carry a token). Any other value with a ":" before its last "@" (as
-    # "user:secret@host:path", or a secret read as a scheme) keeps only what follows that "@",
-    # or is hidden when a "?" or "#" comes before it; then its query and fragment are hidden.
-    # One that cannot be parsed is hidden.
-    from urllib.parse import urlsplit
-    try:
-        split = urlsplit(value)
-    except ValueError:
-        return "<unreadable URL>" if any(c in value for c in "@?#") else value
-    if len(split.scheme) > 1 and value[len(split.scheme) + 1:].startswith("//"):
-        return (split.scheme + "://" + split.netloc.rpartition("@")[2] + split.path
-                + ("?<hidden>" if split.query else "") + ("#<hidden>" if split.fragment else ""))
-    if not ("@" in value or len(split.scheme) > 1):
-        return value
-    last = value.rfind("@")
-    if last >= 0 and ":" in value[:last]:
-        # Credentials may run up to the last "@": keep what follows it, unless a "?" or "#"
-        # before it leaves unclear where they end.
-        if any(m in value[:last] for m in "?#"):
-            return "<hidden>"
-        value = value[last + 1:]
-    cut = min([value.index(m) for m in "?#" if m in value] or [len(value)])
-    return value[:cut] + (value[cut] + "<hidden>" if cut < len(value) else "")
+    # A marketplace source as it may be printed: whole when it has no "?" or "#" (a query or
+    # fragment can carry a token) and at most one "@", with only a user name before it (as
+    # "git@host:org/repo"). Credentials can sit anywhere in any other form, so it is not shown.
+    import re
+    return value if re.match(r"(?:[\\w.-]+@)?[^@?#]*\\Z", value) else "<source not shown>"
 
 
 def shown(step):
-    # A step as a person types it. A URL's credentials are never printed.
+    # A step as a person types it, with its marketplace source as `redact` prints it.
     import shlex
-    return " ".join(shlex.quote(redact(part)) for part in step)
+    if step[:2] == ["marketplace", "add"]:
+        step = step[:2] + [redact(step[2])] + step[3:]
+    return " ".join(shlex.quote(part) for part in step)
 
 
 def offer(root, off):
