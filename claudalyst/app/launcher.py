@@ -239,9 +239,9 @@ def plan(root, key, off):
 def redact(value):
     # A value as it may be printed. Only a "scheme://" URL is read as one: it loses the
     # credentials of its authority and shows only that it has a query or a fragment (either
-    # can carry a token). Any other value drops all before its last "@" when that part has a
-    # ":" (as "user:secret@host:path", or a secret read as a scheme), and hides its query and
-    # fragment first when it has a scheme or an "@". One that cannot be parsed is hidden.
+    # can carry a token). Any other value with a ":" before its first "@" (as
+    # "user:secret@host:path", or a secret read as a scheme) keeps only what follows its last
+    # "@"; then its query and fragment are hidden. One that cannot be parsed is hidden.
     from urllib.parse import urlsplit
     try:
         split = urlsplit(value)
@@ -252,10 +252,15 @@ def redact(value):
                 + ("?<hidden>" if split.query else "") + ("#<hidden>" if split.fragment else ""))
     if not ("@" in value or len(split.scheme) > 1):
         return value
+    first, last = value.find("@"), value.rfind("@")
+    if first >= 0 and ":" in value[:first]:
+        # Credentials before the "@": keep what follows it, unless a "?" or "#" before the
+        # last "@" leaves unclear where they end.
+        if any(m in value[:last] for m in "?#"):
+            return "<hidden>"
+        value = value[last + 1:]
     cut = min([value.index(m) for m in "?#" if m in value] or [len(value)])
-    base, tail = value[:cut], value[cut:cut + 1] + "<hidden>" if cut < len(value) else ""
-    head, _, rest = base.rpartition("@")  # the query and fragment are already hidden
-    return (rest if ":" in head else base) + tail
+    return value[:cut] + (value[cut] + "<hidden>" if cut < len(value) else "")
 
 
 def shown(step):

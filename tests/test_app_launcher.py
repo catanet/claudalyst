@@ -357,7 +357,8 @@ class LauncherTest(unittest.TestCase):
                            ("abc%s:x@example.test/org/claudalyst.git" % secret,
                             "example.test/org/claudalyst.git"),
                            ("git@example.test:org/claudalyst.git?email=a@b&token=%s" % secret,
-                            "git@example.test:org/claudalyst.git?<hidden>")):
+                            "git@example.test:org/claudalyst.git?<hidden>"),
+                           ("someone:pa?%s@example.test:org/claudalyst.git" % secret, "<hidden>")):
             with self.subTest(url=url), temp_env() as t:
                 path = launcher.install(t.home, t.env)
                 (t.home / ".claude/plugins").mkdir(parents=True)
