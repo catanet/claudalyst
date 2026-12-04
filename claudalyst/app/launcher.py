@@ -237,29 +237,27 @@ def plan(root, key, off):
 
 
 def redact(value):
-    # A value as it may be printed. A URL loses its credentials and shows only that it has a
-    # query or a fragment (either can carry a token), with or without a host; a scp-style
-    # "user:secret@host:path" keeps what follows its "@", and its query and fragment are hidden
-    # too; one that cannot be parsed and could hold either is hidden.
+    # A value as it may be printed. Only a "scheme://" URL is read as one: it loses the
+    # credentials of its authority and shows only that it has a query or a fragment (either
+    # can carry a token). Any other value drops all before its last "@" when that part has a
+    # ":" (as "user:secret@host:path", or a secret read as a scheme), and hides its query and
+    # fragment when it has a scheme or an "@". One that cannot be parsed is hidden.
     from urllib.parse import urlsplit
     try:
         split = urlsplit(value)
     except ValueError:
         return "<unreadable URL>" if any(c in value for c in "@?#") else value
-    if len(split.scheme) > 1:  # not a drive letter
-        slashes = "//" if value[len(split.scheme) + 1:].startswith("//") else ""
-        path = split.path if split.netloc else split.path.rpartition("@")[2]
-        return (split.scheme + ":" + slashes + split.netloc.rpartition("@")[2] + path
+    if len(split.scheme) > 1 and value[len(split.scheme) + 1:].startswith("//"):
+        return (split.scheme + "://" + split.netloc.rpartition("@")[2] + split.path
                 + ("?<hidden>" if split.query else "") + ("#<hidden>" if split.fragment else ""))
-    if "@" in value:
-        head, at, rest = value.rpartition("@")
-        if ":" in head:
-            head, at = "", ""
-        for mark in "?#":
-            if mark in rest:
-                rest = rest.partition(mark)[0] + mark + "<hidden>"
-        return head + at + rest
-    return value
+    head, at, rest = value.rpartition("@")
+    if not (at or len(split.scheme) > 1):
+        return value
+    shown = rest if ":" in head else value
+    for mark in "?#":
+        if mark in shown:
+            shown = shown.partition(mark)[0] + mark + "<hidden>"
+    return shown
 
 
 def shown(step):
