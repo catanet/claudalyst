@@ -1,0 +1,158 @@
+"""Lessons of a workspace session are filed under the repository they worked in."""
+
+import json
+import unittest
+from pathlib import Path
+
+from claudalyst import db, items, pipeline
+from claudalyst.identity import Repo, resolve_repo
+from claudalyst.target import Owners, route
+from claudalyst.transcript import Event
+from tests.fixtures.sessions import CORRECTION, SessionBuilder
+from tests.helpers import fake_repo
+from tests.pipeline_support import PipelineCase, candidate, create_op, screen_answer, write_answer
+
+APP = Repo("app-id", "remote", "/work/app", "/work/app", None)
+API = Repo("api-id", "remote", "/work/api", "/work/api", None)
+
+
+def owner(path):
+    """The repository of a path as git would name it: /work/app and /work/api only."""
+    return next((r for r in (APP, API) if path == r.root or path.startswith(r.root + "/")), None)
+
+
+def user(cwd="/work"):
+    return Event("user", None, src="typed", cwd=cwd)
+
+
+def edit(path, cwd="/work"):
+    return Event("edit", None, path=path, cwd=cwd)
+
+
+def say(cwd):
+    return Event("assistant", None, text="ok", cwd=cwd)
+
+
+class RouteTest(unittest.TestCase):
+    def pick(self, events, cited=(2,)):
+        numbers = {n + 1: i for n, i in enumerate(i for i, e in enumerate(events) if e.kind == "user")}
+        found = route(events, numbers, list(cited), owner)
+        return found.root.rsplit("/", 1)[-1] if found else None
+
+    def test_the_files_edited_around_the_correction_decide(self):
+        events = [user(), edit("/work/app/x.py"), user(), edit("/work/app/y.py"), user()]
+        self.assertEqual(self.pick(events), "app")
+
+    def test_edits_in_two_repositories_or_outside_them_keep_the_workspace(self):
+        two = [user(), edit("/work/app/x.py"), user(), edit("/work/api/y.py"), user()]
+        root = [user(), edit("/work/notes.md"), user(), edit("/work/app/y.py"), user()]
+        self.assertIsNone(self.pick(two))
+        self.assertIsNone(self.pick(root))
+
+    def test_without_edits_the_working_folders_decide(self):
+        inside = [user(), say("/work/api"), user("/work/api"), say("/work/api"), user("/work/api")]
+        moved = [user(), say("/work"), user("/work/api"), say("/work/api"), user()]
+        self.assertEqual(self.pick(inside), "api")
+        self.assertIsNone(self.pick(moved))  # part of the exchange ran at the workspace itself
+
+    def test_only_the_cited_exchange_counts(self):
+        events = [user(), edit("/work/api/z.py"), user(), edit("/work/app/x.py"), user(),
+                  edit("/work/app/y.py"), user()]
+        self.assertEqual(self.pick(events, cited=(3,)), "app")
+        self.assertIsNone(self.pick(events, cited=(9,)))  # a line not in the segment
+
+    def test_owners_resolve_each_folder_once_within_their_limits(self):
+        calls = []
+
+        def git(cwd, *args, timeout=0.0):
+            calls.append(cwd)
+            return None  # outside Git
+        owners = Owners(0.1, 10.0, git=git, max_folders=1)
+        here = str(Path(__file__).parent)
+        self.assertIsNone(owners(here + "/gone/deeper/file.py"))  # its nearest folder that exists
+        self.assertIsNone(owners(here + "/other.py"))
+        self.assertEqual(calls, [here])
+        self.assertIsNone(owners("relative/path.py"))
+        self.assertIsNone(owners(str(Path(__file__).parent.parent / "claudalyst" / "x.py")))
+        self.assertEqual(calls, [here])  # over the folder limit: not resolved
+
+
+class WorkspaceFilingTest(PipelineCase):
+    def setUp(self):
+        super().setUp()
+        self.work = self.env.home / "work"
+        self.app = fake_repo(self.work / "app", remote="https://example.test/org/app.git")
+        self.repo = resolve_repo(str(self.work))  # the session's start folder, outside Git
+        self.app_id = resolve_repo(str(self.app)).id
+
+    def session_in_app(self):
+        b = SessionBuilder(str(self.work))
+        b.user("open the app and write a helper that lists the config files")
+        b.cwd = str(self.app)
+        b.say("I will use os.path.join to build each path.")
+        b.edit("src/files.py")
+        b.user(CORRECTION)
+        b.say("Understood, I switched the helper to pathlib.")
+        b.edit("src/files.py")
+        b.user("good, now add a test for it")
+        b.say("Added the test.")
+        return b
+
+    def run_job(self, builder):
+        path = self.session(builder)
+        n = self.line_of(path, CORRECTION)
+        deps = self.deps([screen_answer(candidate(CORRECTION, [n])), write_answer(create_op())])
+        return pipeline.process_job(self.job(builder, path, cwd=str(self.work)), deps)
+
+    def test_a_lesson_about_a_repository_is_filed_there(self):
+        self.run_job(self.session_in_app())
+        [rule] = items.in_scope(self.conn, self.app_id, kind="rule")
+        self.assertEqual((rule.origin_repo, rule.repos), (self.app_id, [self.app_id]))
+        self.assertEqual(items.in_scope(self.conn, self.repo.id, kind="rule"), [])
+        self.assertEqual([r.root for r in self.materialized], [str(self.app)])
+        self.assertTrue(items.segment_applied(self.conn, items.evidence_for(self.conn, rule.id)[0].segment_ref))
+
+    def test_a_paused_repository_gets_nothing_and_the_workspace_does_not_take_it(self):
+        with db.transaction(self.conn):
+            db.repo_insert_if_absent(self.conn, db.RepoRow(id=self.app_id, kind="remote",
+                                                          identity="example.test/org/app",
+                                                          root=str(self.app), common_dir=None))
+        self.conn.execute("UPDATE repos SET paused = 1 WHERE id = ?", (self.app_id,))
+        self.run_job(self.session_in_app())
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 0)
+        self.assertIn("target-paused", json.dumps(self.log_records()))
+
+
+class SiblingFilingTest(PipelineCase):
+    def test_a_lesson_taught_in_a_neighboring_repository_is_filed_there(self):
+        other = fake_repo(self.env.home / "other", remote="https://example.test/org/other.git")
+        b = SessionBuilder(str(self.proj))
+        b.user("switch to the other repository and write a helper that lists the config files")
+        b.cwd = str(other)
+        b.say("I will use os.path.join to build each path.")
+        b.edit("src/files.py")
+        b.user(CORRECTION)
+        b.say("Understood, I switched the helper to pathlib.")
+        b.edit("src/files.py")
+        b.user("good, now add a test for it")
+        b.say("Added the test.")
+        path = self.session(b)
+        n = self.line_of(path, CORRECTION)
+        deps = self.deps([screen_answer(candidate(CORRECTION, [n])), write_answer(create_op())])
+        pipeline.process_job(self.job(b, path), deps)
+        other_id = resolve_repo(str(other)).id
+        [rule] = items.in_scope(self.conn, other_id, kind="rule")
+        self.assertEqual(rule.origin_repo, other_id)
+        self.assertEqual(self.rules(), [])
+
+    def test_a_lesson_in_its_own_repository_stays(self):
+        builder, path, job, deps, quote = self.correction_run([])
+        n = self.line_of(path, quote)
+        deps = self.deps([screen_answer(candidate(quote, [n])), write_answer(create_op())])
+        pipeline.process_job(job, deps)
+        self.assertEqual(len(self.rules()), 1)
+        self.assertNotIn("candidates-routed", self.log_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

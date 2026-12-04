@@ -10,15 +10,70 @@ from claudalyst.app import launcher
 from tests.helpers import temp_env
 
 
-def _record(config, plugins):
+def _enable(settings, key, on=True):
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        data = json.loads(settings.read_text(encoding="utf-8"))
+    except OSError:
+        data = {}
+    data.setdefault("enabledPlugins", {})[key] = on
+    settings.write_text(json.dumps(data), encoding="utf-8")
+
+
+def _record(config, plugins, enable=True):
+    """Write the install record and, unless `enable` is False, turn each entry on in the
+    settings of its scope, as Claude Code does on install."""
     record = config / "plugins/installed_plugins.json"
     record.parent.mkdir(parents=True, exist_ok=True)
     record.write_text(json.dumps({"version": 2, "plugins": plugins}), encoding="utf-8")
+    for key, entries in plugins.items() if enable else ():
+        for entry in entries if isinstance(entries, list) else ():
+            scope = entry.get("scope") if isinstance(entry, dict) else None
+            project = entry.get("projectPath") if isinstance(entry, dict) else None
+            if scope == "user":
+                _enable(config / "settings.json", key)
+            elif scope in ("project", "local") and project and "\0" not in project:
+                name = "settings.json" if scope == "project" else "settings.local.json"
+                _enable(Path(project) / ".claude" / name, key)
 
 
-def _run(path, cwd, env):
-    return subprocess.run(["sh", str(path), "arg with spaces"], cwd=cwd,
+def _plugin(root, name):
+    (root / "hooks").mkdir(parents=True)
+    (root / "hooks/launch.sh").write_text('echo "' + name + ' $*"', encoding="utf-8")
+
+
+def _run(path, cwd, env, *args):
+    return subprocess.run(["sh", str(path), *(args or ("arg with spaces",))], cwd=cwd,
                           env=env, text=True, capture_output=True, timeout=5)
+
+
+def _run_on_terminal(path, cwd, env, answer, *args):
+    """Run the launcher with a terminal for stdin and stdout, typing `answer`; returns the
+    exit code and everything the terminal showed."""
+    import pty
+    import select
+    main, other = pty.openpty()
+    try:
+        os.write(main, answer.encode("utf-8"))
+        with subprocess.Popen(["sh", str(path), *args], cwd=cwd, env=env, stdin=other,
+                              stdout=other, stderr=other) as done:
+            os.close(other)
+            other = -1
+            shown = b""
+            while True:
+                ready, _, _ = select.select([main], [], [], 5)
+                try:
+                    chunk = os.read(main, 4096) if ready else b""
+                except OSError:  # EIO once every writer is gone
+                    chunk = b""
+                if not chunk:
+                    break
+                shown += chunk
+            return done.wait(timeout=5), shown.decode("utf-8", "replace")
+    finally:
+        os.close(main)
+        if other != -1:
+            os.close(other)
 
 
 class LauncherTest(unittest.TestCase):
@@ -257,3 +312,82 @@ class LauncherTest(unittest.TestCase):
                     mock.patch.object(os, "link", concurrent(os.link)), self.assertRaises(review.Refused):
                 launcher.install(t.home, t.env)
             self.assertEqual(target.read_bytes(), b"")
+
+    def test_only_an_installation_claude_code_loads_counts(self):
+        with temp_env() as t:
+            path = launcher.install(t.home, t.env)
+            _plugin(t.home / "plug", "plug")
+            config = t.home / ".claude"
+            key = "claudalyst@claudalyst"
+            _record(config, {key: [{"scope": "user", "installPath": str(t.home / "plug")}]}, enable=False)
+            settings = config / "settings.json"
+            shared = t.home / "shared-settings.json"
+            for how in ("missing", "malformed", "off", "on through a link"):
+                with self.subTest(how=how):
+                    if settings.exists() or settings.is_symlink():
+                        settings.unlink()
+                    if how == "malformed":
+                        settings.write_text("{", encoding="utf-8")
+                    elif how == "off":
+                        _enable(settings, key, on=False)
+                    elif how == "on through a link":
+                        _enable(shared, key)
+                        settings.symlink_to(shared)
+                    result = _run(path, t.home, t.env)
+                    ran = how == "on through a link"
+                    self.assertEqual((result.returncode, result.stdout.strip()),
+                                     (0, "plug arg with spaces") if ran else (1, ""))
+
+    def test_without_a_terminal_the_message_names_the_folder_and_the_commands(self):
+        with temp_env() as t:
+            path = launcher.install(t.home, t.env)
+            (t.home / ".claude-muse").mkdir()
+            result = _run(path, t.home, t.env, "--dir", "claude-muse")
+            self.assertEqual((result.returncode, result.stdout), (1, ""))
+            self.assertIn("~/.claude-muse", result.stderr)
+            prefix = "CLAUDE_CONFIG_DIR=~/.claude-muse claude plugin "
+            self.assertIn(prefix + "marketplace add catanet/claudalyst", result.stderr)
+            self.assertIn(prefix + "install claudalyst@claudalyst", result.stderr)
+
+    @unittest.skipIf(os.name == "nt", "POSIX terminals")
+    def test_on_a_terminal_the_launcher_installs_or_turns_on_and_runs_the_app(self):
+        with temp_env() as t:
+            path = launcher.install(t.home, t.env)
+            _plugin(t.home / "plug", "plug")
+            key = "claudalyst@claudalyst"
+            entry = {"scope": "user", "installPath": str(t.home / "plug")}
+            # What Claude Code writes on install, for the fake claude to copy in.
+            staged = t.home / "staged"
+            _record(staged, {key: [entry]})
+            source = t.home / "checkout"
+            listed = json.dumps({"claudalyst": {"source": {"source": "directory", "path": str(source)}}})
+            for folder in (".claude", ".claude-off"):
+                (t.home / folder / "plugins").mkdir(parents=True)
+                (t.home / folder / "plugins/known_marketplaces.json").write_text(listed, encoding="utf-8")
+            off = t.home / ".claude-off"
+            _record(off, {key: [entry]}, enable=False)
+            muse = t.home / ".claude-muse"
+            muse.mkdir()
+            fake = t.home / "fake-bin"
+            fake.mkdir()
+            calls = t.home / "calls"
+            (fake / "claude").write_text(
+                '#!/bin/sh\nprintf "%s|%s\\n" "$CLAUDE_CONFIG_DIR" "$*" >> "' + str(calls) + '"\n'
+                'echo private-fetch-url\necho private-fetch-url >&2\n'
+                '[ "$2" = install ] || [ "$2" = enable ] || exit 0\n'
+                'cp -R "' + str(staged) + '/." "$CLAUDE_CONFIG_DIR"\n', encoding="utf-8")
+            (fake / "claude").chmod(0o755)
+            env = dict(t.env, PATH=str(fake) + os.pathsep + t.env["PATH"])
+            for name, folder, answer, expected in (
+                    ("declined", "claude-muse", "n\n", []),
+                    ("installed", "claude-muse", "\n", [str(muse) + "|plugin marketplace add " + str(source),
+                                                         str(muse) + "|plugin install " + key + " --scope user"]),
+                    ("turned on", "claude-off", "y\n", [str(off) + "|plugin enable " + key])):
+                with self.subTest(name):
+                    calls.unlink(missing_ok=True)
+                    code, shown = _run_on_terminal(path, t.home, env, answer, "--dir", folder, "status")
+                    made = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+                    self.assertEqual(made, expected)
+                    self.assertEqual(code, 0 if expected else 1)
+                    self.assertEqual("plug status" in shown, bool(expected))
+                    self.assertNotIn("private-fetch-url", shown)

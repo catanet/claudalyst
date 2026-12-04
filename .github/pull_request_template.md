@@ -28,4 +28,4 @@ Write "None" when it touches none. Reviewers read these changes line by line.
 - [ ] New behavior has tests that pin its invariants, and a fix has a test that failed before it.
 - [ ] Hook and worker imports stay within the standard library; vendored UI updates include wheel hashes and license files.
 - [ ] No file holds a personal name, a machine path, a real transcript line or a token-shaped literal.
-- [ ] User-visible changes are reflected in the README, DEV.md and the learn skill.
+- [ ] User-visible changes are reflected in the README and the learn skill.

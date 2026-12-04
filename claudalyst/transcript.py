@@ -120,6 +120,9 @@ class Event:
     picked: List[str] = field(default_factory=list)
     answers: List[Answer] = field(default_factory=list)
     stamps: List[Optional[str]] = field(default_factory=list)
+    # The working folder its record names (an absolute path), None when it names none: where
+    # Claude was when it happened, which can change during a session (`target.route`).
+    cwd: Optional[str] = field(default=None, compare=False)
 
 
 @dataclass
@@ -531,6 +534,7 @@ class _State:
         # Unpaired prompts per channel and text, oldest first: (sequence number, the event added for it).
         self.pending: Dict[Tuple[str, bytes], List[Tuple[int, Optional[Event]]]] = {}
         self.classes: Counter = Counter()
+        self.cwd: Optional[str] = None  # the working folder of the record being read
 
     def restart_output(self) -> None:
         """Forget the events, counts and metadata so far; keep the tool calls and the pairing state."""
@@ -540,6 +544,7 @@ class _State:
         self.classes = Counter()
 
     def add(self, kind: str, ts, rid, **kw) -> None:
+        kw.setdefault("cwd", self.cwd)
         self.events.append(Event(kind=kind, ts=ts, record_id=rid, **kw))
 
     def human_prompt(self, channel: str, text: str, ts, rid, src: str,
@@ -838,6 +843,9 @@ def _record(st: _State, d: dict) -> None:
     meta = st.meta
     if meta.cwd is None and isinstance(d.get("cwd"), str) and d["cwd"]:
         meta.cwd = d["cwd"]
+    cwd = d.get("cwd")
+    st.cwd = (cwd if isinstance(cwd, str) and cwd and "\x00" not in cwd and os.path.isabs(cwd)
+              else None)
     if isinstance(d.get("version"), str) and d["version"]:
         meta.versions.add(d["version"])
     if isinstance(d.get("entrypoint"), str) and d["entrypoint"]:

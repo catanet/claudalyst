@@ -36,19 +36,30 @@ class AppDataTest(unittest.TestCase):
         for item in (shared, local):
             items.put(self.conn, item)
         items.tombstone(self.conn, shared, self.repo.id)
-        self.assertEqual(data.item_rows(self.ctx, "all", "updated"), [])
+        self.assertEqual([row.id for row in data.item_rows(self.ctx, "all", "updated")], [local.id])
         self.assertEqual([row.id for row in data.item_rows(self.ctx, "removed", "updated")], [shared.id])
         self.assertEqual(data.item_detail(self.ctx, shared.id)["removal_scope"], self.repo.id)
         items.tombstone(self.conn, shared, None)
         self.assertIsNone(data.item_detail(self.ctx, shared.id)["removal_scope"])
 
-    def test_plain_folder_counts_only_the_learnings_browse_shows(self):
+    def test_plain_folder_shows_and_counts_its_own_learnings(self):
         items.put(self.conn, make(user_scope=True))
         items.put(self.conn, make(repos=[self.repo.id], origin_repo=self.repo.id))
         shown = data.item_rows(self.ctx, "all", "updated")
-        self.assertEqual(data.home(self.ctx, queue_view=data.queue(self.ctx, 0.0))["new"], len(shown))
-        self.assertEqual(hook._notice(self.conn, self.repo.id, True, personal_only=True),
-                         "%d new or changed since the last review (run claudalyst)" % len(shown))
+        self.assertEqual(len(shown), 2)
+        self.assertEqual(data.home(self.ctx, queue_view=data.queue(self.ctx, 0.0))["new"], 2)
+        self.assertEqual(hook._notice(self.conn, [self.repo.id], True),
+                         "2 new or changed since the last review (run claudalyst)")
+
+    def test_home_notes_a_claude_code_folder_no_session_has_run_from(self):
+        home = data.home(self.ctx, queue_view=data.queue(self.ctx, 0.0))
+        self.assertEqual(home["unseen_folder"], "~/.claude")
+        self.assertEqual(home["install_command"], "claude plugin install claudalyst@claudalyst")
+        self.assertIn(home["install_command"], "\n".join(screens.unseen_folder_lines(home)))
+        db.session_seen(self.conn, "s1", "/t.jsonl", self.repo.id, "default", 1.0)
+        home = data.home(self.ctx, queue_view=data.queue(self.ctx, 0.0))
+        self.assertIsNone(home["unseen_folder"])
+        self.assertEqual(screens.unseen_folder_lines(home), [])
 
     def test_empty_rule_title_displays_first_clause_without_saving_it(self):
         rule = make(user_scope=True, text="Run tests. Check coverage.")

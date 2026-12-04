@@ -852,7 +852,10 @@ class InteractiveUi(Ui):
                 current.append(("↑↓ / jk", "Move cursor"))
                 if cells is not None:
                     current.append(("Home/End", "Jump to ends"))
-                current.append(("Enter", "Marked actions" if marked else "Open" if menu.rows else "Select"))
+                current.append(("Enter / →" if method == "select" else "Enter",
+                                "Marked actions" if marked else "Open" if menu.rows else "Select"))
+                if method == "select" and not self._root(shortcuts):
+                    current.append(("←", "Back"))
                 if menu.markable and menu.rows:
                     current.append(("Space", "Toggle mark"))
                 if marked and menu.rows:
@@ -1024,6 +1027,20 @@ class InteractiveUi(Ui):
         """The home screen: the only one with a quit shortcut, and the one Escape never leaves."""
         return any(action == "quit" for _, action, _ in shortcuts)
 
+    def _arrow_keys(self, bindings, shortcuts):
+        """In a menu, Left goes back as Escape does (never off the home screen) and Right opens
+        the focused entry as Enter does. Text fields and yes-or-no questions keep the arrows."""
+        from prompt_toolkit.filters import Condition
+        from prompt_toolkit.key_binding.key_processor import KeyPress
+        from prompt_toolkit.keys import Keys
+        free = Condition(lambda: not self.show_keys)
+        if not self._root(shortcuts):
+            bindings.add("left", filter=free, eager=True)(lambda event: event.app.exit(exception=Back()))
+
+        @bindings.add("right", filter=free, eager=True)
+        def forward(event):
+            event.app.key_processor.feed(KeyPress(Keys.ControlM, "\r"), first=True)
+
     @staticmethod
     def _available(menu, action):
         return menu is not None and (action in menu.shortcut_actions or any(key == action for key, _, _ in menu.options))
@@ -1050,6 +1067,8 @@ class InteractiveUi(Ui):
         bindings = KeyBindings()
         if not self._root(shortcuts):
             bindings.add("escape", eager=True)(lambda event: event.app.exit(exception=Back()))
+        if method == "select":
+            self._arrow_keys(bindings, shortcuts)
         if self.ctx is not None:
             from . import data
             self._layout(question.application, method, message, menu, cells, data.home(self.ctx),

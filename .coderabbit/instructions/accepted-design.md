@@ -141,7 +141,7 @@ in what replaced them.
   mirrored when a worker's usage guard starts (`mirror_hold`), unless a 0.2.0 wait is still to
   be adopted. A 0.3.0 worker sharing the store may adopt that cooldown as a 0.2.0 wait, and the
   account then makes one call an hour until the pause ends under `use`; a 0.3.0 wait or Run
-  may also clear it, letting 0.2.0 bill: DEV.md states both and the upgrade order. A worker's
+  may also clear it, letting 0.2.0 bill. The README asks to update every folder that shares the store, which closes both. A worker's
   account lock
   carries an OS lock (POSIX `flock`), so a live holder is never taken over for the age of its
   file (a machine asleep), only once its process ends: a hung worker blocks its account until it
@@ -195,7 +195,7 @@ in what replaced them.
   offers one it never replaces a queue file; where it offers none, it checks and then renames
   over, as before. A 0.2.0 or 0.3.0 publisher, which always checks and then renames over, can
   still replace one this version wrote. A 0.3.0 `status` reads only the store-wide file-locking record
-  and does not show a failure this version records per account. DEV.md states both.
+  and does not show a failure this version records per account. Both are accepted for a mixed-version store, which the README asks to avoid.
 - **Pause.** The pause gate and its accepted limits are in the accepted-pause instruction
   (`.coderabbit/instructions/accepted-pause.md`).
 - **Delivery and versions.** A failed delivery after a successful apply is retried at the next
@@ -216,7 +216,7 @@ items' counts.
   updates it through its registered marketplace and does not compare that marketplace's source
   with the requested one. The source check guards a fresh install.
 - **Updates are not transactional.** `update` applies Claude Code operations one at a time and
-  stops at the first failure without undoing earlier ones. DEV.md says to rerun it before
+  stops at the first failure without undoing earlier ones. The README says to rerun it before
   opening a session.
 
 The interactive app may load pinned, vendored UI libraries. Hooks and workers use only the standard library. A model-written rule has a title of at most 160 characters and 16 words, one imperative rule sentence up to 200 characters, and a reason up to 160 characters. Retry makes a pending job due now, with the earlier parts of its session, while preserving its attempts, and refuses while an earlier part waits under another account (`earlier-elsewhere`), whose jobs it leaves as they are; `run` makes every waiting job due the same way. Both end a usage-limit wait and leave a credits pause in force.

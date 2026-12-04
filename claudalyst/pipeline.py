@@ -8,9 +8,11 @@ here touches the ledger in that case.
 
 `run_segment` steps: gate; condense; screen each chunk (at most the candidate cap across all
 chunks); provenance check; write once when candidates remain; code checks on every operation;
-one rewrite for form failures; trigger test of each new skill; apply; materialize; count the
+one rewrite for form failures; trigger test of each new skill; apply; materialize (write to
+apply once per repository the lessons are filed under, `_groups`); count the
 loads of learned skills. At most three model calls per single-chunk segment before the trigger
-tests (the screen, the write and one rewrite), plus one trigger call per surviving `CreateSkill`.
+tests (the screen, the write and one rewrite; a write and one rewrite more for each other
+repository its lessons are filed under), plus one trigger call per surviving `CreateSkill`.
 
 Three candidate gates decide what reaches the writer. `QUOTED_TYPES` is the rule-path gate: a
 candidate of these types carries a quote the provenance check verified, and only such a candidate
@@ -84,6 +86,7 @@ Everything that is logged is a fixed reason code, a number or an id. Quotes, les
 transcript text, paths and model output never reach the log.
 """
 
+import copy
 import dataclasses
 import datetime
 import math
@@ -113,6 +116,7 @@ from .prompts import (ScreenInput, WriteInput, build_screen_prompt, build_write_
 from .runner import ModelRunner
 from .schemas import SCREEN_SCHEMA, WRITE_SCHEMA
 from .scrub import find_secret, has_home_path, scrub
+from .target import Owners, route
 from .trigger import trigger_test
 from .transcript import Event, complete_size, parse, split_at_compactions, valid_record_id
 from .validate import (QUOTED_TYPES, OpContext, Verdict, check_candidates, check_operation,
@@ -307,6 +311,11 @@ _FEEDBACK_HELP_ORIGIN = {
 
 def _op_name(op: Operation) -> str:
     return _OP_NAMES.get(type(op), type(op).__name__.lower())
+
+
+# Asking git which repository a lesson's evidence worked in, in the worker (`_Segment._groups`).
+ROUTE_GIT_TIMEOUT_S = 2.0
+ROUTE_BUDGET_S = 15.0
 
 
 def _repo_row(conn: Any, repo: Repo) -> db.RepoRow:
@@ -882,34 +891,101 @@ class _Segment:
             self._log("segment-skipped", reason="paused")
             return SegmentResult("skipped", "paused", dropped=self.dropped)
 
-    def _learn(self) -> SegmentResult:
-        """Screen, write, check and apply the condensed segment. A pause found by the apply
-        under its write lock (`paused_for`), or one recorded since the gate that covers a
-        record it let through (`_hold_gate`, right before each model call, and under the write
-        lock of the purpose write and the apply), ends it as `paused`."""
+    # ------------------------------------------------------------ targets
+
+    def _for(self, repo: Repo) -> "_Segment":
+        """This segment as it writes for `repo`, another repository the session worked in:
+        that repository's profile and items, its pause and exclusions, and nothing offered from
+        elsewhere. The events, the condensed text, the runner and the dropped list are shared."""
+        child = copy.copy(self)
+        child.repo = repo
+        child.row = refresh_profile(self.deps.conn, repo)
+        child.tags = list(child.row.tags)
+        child.elsewhere = []
+        return child
+
+    def _closed(self, repo: Repo) -> Optional[str]:
+        """Why nothing may be learned for another repository now ("paused" or "excluded"),
+        else None."""
+        row = db.repo_get(self.deps.conn, repo.id)
+        paused = row is not None and paused_for(self.deps.conn, repo.id, row.paused, self.job)
+        return skip_reason({}, None, repo, paused, self.cfg.exclude_globs)
+
+    def _groups(self, kept: List[Candidate]) -> List[Tuple["_Segment", List[Candidate], str]]:
+        """The candidates split by the repository they are filed under, each with the segment
+        that writes for it and the reference its apply claims. A new lesson (no `target`, not
+        a share) whose evidence worked in one other Git repository goes there
+        (`target.route`); the rest stay with the segment's own repository, written last under
+        the segment's own reference, so a replay after a partial run finishes it. A lesson for
+        a paused or excluded repository is dropped, never filed elsewhere."""
+        owners = Owners(ROUTE_GIT_TIMEOUT_S, ROUTE_BUDGET_S)
+        own = []  # type: List[Candidate]
+        routed = {}  # type: Dict[str, Tuple[Repo, List[Candidate]]]
+        for c in kept:
+            repo = None
+            if not c.target and c.type not in SHARE_TYPES:
+                repo = route(self.events, self.condensed.user_events, c.evidence, owners)
+            if repo is None or repo.id == self.repo.id:
+                own.append(c)
+            else:
+                routed.setdefault(repo.id, (repo, []))[1].append(c)
+        out = []  # type: List[Tuple[_Segment, List[Candidate], str]]
+        for repo, group in routed.values():
+            reason = self._closed(repo)
+            if reason is not None:
+                for c in group:
+                    self._log("candidate-dropped", stage="route", chunk=c.chunk, reason="target-" + reason)
+                    self.dropped.append("route:%s" % ("target-" + reason))
+                continue
+            self._log("candidates-routed", target=repo.id, count=len(group))
+            out.append((self._for(repo), group, "%s@%s" % (self.ref, repo.id)))
+        if own:
+            out.append((self, own, self.ref))
+        return out
+
+    def _apply_group(self, kept: List[Candidate], ref: str) -> Optional[List[Applied]]:
+        """Write, check and apply the candidates for this segment's repository under `ref`;
+        None when no operation and no covering skip came of them."""
         deps, cfg = self.deps, self.cfg
-        kept = self._screen()
-        if not kept:
-            self._log("segment-finished", status="nothing", reason="no-candidates")
-            return SegmentResult("nothing", "no-candidates", dropped=self.dropped)
         ops, skips = self._write_and_validate(kept)
         # Only a quote-checked candidate confirms the item it says covers it.
         skips = [s if kept[s.candidate].type in QUOTED_TYPES
                  else dataclasses.replace(s, covered_by=None) for s in skips]
         ops = self._trigger_test(ops)
         if not ops and not any(s.covered_by for s in skips):
-            self._log("segment-finished", status="nothing", reason="no-operations")
-            return SegmentResult("nothing", "no-operations", dropped=self.dropped)
+            return None
         applied = apply_operations(
             ApplyContext(conn=deps.conn, paths=deps.paths, repo_id=self.repo.id,
-                         session_id=str(self.job.session_id), segment_ref=self.ref,
+                         session_id=str(self.job.session_id), segment_ref=ref,
                          at=deps.clock(), candidates=kept,
                          user_lines=dict(self.condensed.user_lines), home=deps.home,
                          max_skills=cfg.max_skills_per_repo, prefix=cfg.prefix,
                          job_id=self.job.id, check=self._hold_apply), ops, skips)
-        changed = [a for a in applied if a.action != "ignored"]
-        if changed:
+        if any(a.action != "ignored" for a in applied):
             deps.materialize(self.repo)
+        return applied
+
+    def _learn(self) -> SegmentResult:
+        """Screen, write, check and apply the condensed segment, each lesson for the repository
+        it is filed under (`_groups`). A pause found by an apply under its write lock
+        (`paused_for`), or one recorded since the gate that covers a record it let through
+        (`_hold_gate`, right before each model call, and under the write lock of the purpose
+        write and the apply), ends it as `paused`."""
+        kept = self._screen()
+        if not kept:
+            self._log("segment-finished", status="nothing", reason="no-candidates")
+            return SegmentResult("nothing", "no-candidates", dropped=self.dropped)
+        applied = []  # type: List[Applied]
+        wrote = False
+        for segment, group, ref in self._groups(kept):
+            done = segment._apply_group(group, ref)
+            if done is not None:
+                wrote = True
+                applied.extend(done)
+        if not wrote:
+            self._log("segment-finished", status="nothing", reason="no-operations")
+            return SegmentResult("nothing", "no-operations", dropped=self.dropped)
+        changed = [a for a in applied if a.action != "ignored"]
         status = "applied" if changed else "nothing"
         self._log("segment-finished", status=status, applied=len(changed),
                   dropped=len(self.dropped))

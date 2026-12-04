@@ -9,7 +9,10 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple, TypedDict
 
 from .. import (cli, config, db, explain, hook, items, jobs, lifecycle, polish, review, settings,
-               worker)
+               worker, workspace)
+from ..accounts import DEFAULT, config_root_for
+from ..identity import Repo
+from ..rules import tilde
 from ..log import LOG_NAME
 
 
@@ -31,6 +34,7 @@ class ItemRow:
     revision: int
     seen: str = ""  # "new" (never shown), "changed" (changed since it was seen) or "" (`unseen`)
     through: int = 0  # the newest change id when tagged: what showing the row marks as seen
+    owner: str = ""  # the repository whose scope holds it, where a removal here applies
 
 
 @dataclass
@@ -58,43 +62,129 @@ SORTS = {"updated": "Recently updated", "scope": "Scope (repo first)",
          "newest": "Newest first", "oldest": "Oldest first"}
 
 
-def _visible(conn, repo, removed):
-    key = repo.id
-    if not removed:
-        return [item for item in items.in_scope(conn, key) if repo.git_top or item.user_scope]
-    found = {}
-    for tomb in items.tombstones_for(conn, key):
-        item = items.get(conn, tomb.item_id)
-        if item and (item.user_scope or repo.git_top and
-                     (tomb.repo_id == key or key in item.repos or key == item.origin_repo)):
-            found[item.id] = item
+SCOPE_TTL_S = 30.0  # how long a workspace's repositories, once found, are reused
+
+
+@dataclass(frozen=True)
+class Scope:
+    """What Browse covers: the current folder's repository and, for a workspace (a folder
+    outside Git, `workspace.discover`), the Git repositories inside it."""
+
+    repo: Repo
+    members: Tuple[workspace.Member, ...] = ()
+
+    @property
+    def ids(self) -> List[str]:
+        return [self.repo.id] + [m.repo.id for m in self.members]
+
+    def label(self, repo_id: str) -> str:
+        """How a learning of the repository reads in Browse: "this repository", or a
+        workspace repository's folder."""
+        return next((m.label for m in self.members if m.repo.id == repo_id), "this repository")
+
+    @property
+    def name(self) -> str:
+        """The header's name for the place: the repository, a workspace, or a plain folder."""
+        if self.repo.git_top:
+            return self.repo.identity
+        if self.members:
+            return "Multiple repositories (%d)" % len(self.members)
+        return "Outside a repository"
+
+
+def scope(ctx) -> Scope:
+    """The current folder's scope. A workspace's repositories are found again only after
+    `SCOPE_TTL_S`, as Browse reads its scope on every refresh."""
+    repo = cli._target(ctx).repo
+    cached = getattr(ctx, "_scope", None)
+    now = time.monotonic()
+    if cached is not None and cached[0] == repo.id and now - cached[1] < SCOPE_TTL_S:
+        return Scope(repo, cached[2])
+    members = tuple(workspace.discover(repo, ctx.home, cli.GIT_TIMEOUT_S))
+    ctx._scope = (repo.id, now, members)
+    return Scope(repo, members)
+
+
+def _visible(conn, where: Scope, removed: bool) -> List[Tuple[items.Item, str]]:
+    """Each learning in scope, or each one removed here, with the repository it belongs to
+    here: the folder's own repository for its learnings and the `user` ones, else the
+    workspace repository that holds it."""
+    found = {}  # type: Dict[str, Tuple[items.Item, str]]
+    for n, key in enumerate(where.ids):
+        if not removed:
+            for item in items.in_scope(conn, key):
+                if n == 0 or not item.user_scope:
+                    found.setdefault(item.id, (item, key))
+            continue
+        for tomb in items.tombstones_for(conn, key):
+            item = items.get(conn, tomb.item_id)
+            if item and ((n == 0 and item.user_scope) or tomb.repo_id == key or key in item.repos
+                         or key == item.origin_repo):
+                found.setdefault(item.id, (item, key))
     return list(found.values())
+
+
+def move_item(ctx, item_id: str, revision: int, to: str) -> str:
+    """Move a learning of this workspace folder to one of the repositories inside it, for a
+    lesson filed under the folder that is about that repository: it leaves the folder and
+    belongs to the repository, which becomes its origin when the folder was. Refused when the
+    learning changed since it was shown (`stale`), is not the folder's own (`not-in-scope`),
+    was removed in that repository (`removed-there`), or is a skill that the repository has no
+    room for (`cap-reached`). Returns the repository's label."""
+    where = scope(ctx)
+    member = next((m for m in where.members if m.repo.id == to), None)
+    if member is None:
+        raise review.Refused("not-in-scope")
+    with closing(ctx.connect()) as conn, db.transaction(conn):
+        item = items.get(conn, item_id)
+        if item is None or item.revision != revision:
+            raise review.Refused("stale")
+        if item.user_scope or where.repo.id not in item.repos or item.status == "removed":
+            raise review.Refused("not-in-scope")
+        if any(t.item_id == item_id and t.repo_id == to for t in items.tombstones_for(conn, to)):
+            raise review.Refused("removed-there")
+        if item.kind == "skill" and item.created_by_claudalyst and sum(
+                1 for i in items.in_scope(conn, to, "skill")
+                if i.created_by_claudalyst and i.id != item_id) >= ctx.cfg.max_skills_per_repo:
+            raise review.Refused("cap-reached")
+        db.repo_insert_if_absent(conn, db.RepoRow(
+            id=member.repo.id, kind=member.repo.kind, identity=member.repo.stored_identity,
+            root=member.repo.stored_root, common_dir=member.repo.stored_common_dir))
+        item.repos = [r for r in item.repos if r != where.repo.id] + [to]
+        if item.origin_repo == where.repo.id:
+            item.origin_repo = to
+        items.put(conn, item)
+    return member.label
+
+
+def move_targets(ctx) -> List[Tuple[str, str]]:
+    """`(repository id, label)` of each repository a folder learning can move to."""
+    return [(m.repo.id, m.label) for m in scope(ctx).members]
 
 
 def _title(item: items.Item) -> str:
     return item.title or (item.name if item.kind == "skill" else db.derive_title(item.text) or "Untitled rule")
 
 
-def _pairs(conn, repo):
-    return ([(i, False) for i in _visible(conn, repo, False)]
-            + [(i, True) for i in _visible(conn, repo, True)])
+def _pairs(conn, where: Scope) -> List[Tuple[items.Item, bool, str]]:
+    return ([(i, False, owner) for i, owner in _visible(conn, where, False)]
+            + [(i, True, owner) for i, owner in _visible(conn, where, True)])
 
 
 def _pool(ctx):
-    """Every learning Browse can show, each with whether it was removed here."""
-    repo = cli._target(ctx).repo
+    """Every learning Browse can show, each with whether it was removed here and the
+    repository it belongs to here."""
+    where = scope(ctx)
     with closing(ctx.connect()) as conn:
-        return _pairs(conn, repo)
+        return _pairs(conn, where)
 
 
-def unseen(conn, repo) -> Dict[str, Tuple[str, int]]:
+def unseen(conn, where: Scope) -> Dict[str, Tuple[str, int]]:
     """Each learning with a change the person has not seen, by id: "new" when it was never
-    marked seen, else "changed", with its newest change id. The same review marks and, outside
-    Git, the same personal-only audience as Browse (`_visible`) and the session-start count
-    (`db.review_pending`), so the three always agree."""
-    return {row["item_id"]: ("changed" if db.review_mark(conn, row["item_id"]) else "new",
-                             row["newest"])
-            for row in db.review_pending(conn, repo.id, personal_only=not repo.git_top)}
+    marked seen, else "changed", with its newest change id. The same review marks and the same
+    repositories as the session-start count (`db.review_pending_in`), so the two agree."""
+    return {item_id: ("changed" if db.review_mark(conn, item_id) else "new", newest)
+            for item_id, newest in db.review_pending_in(conn, where.ids)}
 
 
 def mark_shown(ctx, shown: Dict[str, int]) -> None:
@@ -121,18 +211,18 @@ def browse_rows(ctx, filters: Dict[str, str], sort: str) -> Tuple[List[ItemRow],
     keys = {"updated": lambda i: (-i.updated, i.id), "scope": lambda i: (i.user_scope, -i.updated, i.id),
             "newest": lambda i: (-i.created, i.id), "oldest": lambda i: (i.created, i.id)}
     now = time.time()
-    repo = cli._target(ctx).repo
+    where = scope(ctx)
     with closing(ctx.connect()) as conn, worker.snapshot(conn):  # tags of the rows as shown
-        pool, fresh = _pairs(conn, repo), unseen(conn, repo)
-    matching = sorted(((i, removed) for i, removed in pool if _fits(i, removed, filters)),
-                      key=lambda pair: keys[sort](pair[0]))
+        pool, fresh = _pairs(conn, where), unseen(conn, where)
+    matching = sorted(((i, removed, owner) for i, removed, owner in pool if _fits(i, removed, filters)),
+                      key=lambda triple: keys[sort](triple[0]))
     rows = [ItemRow(i.id, "removed" if removed else "held" if i.user_pending else i.status,
                     _title(i),
-                    "everywhere" if i.user_scope else "this repository", i.kind,
+                    "everywhere" if i.user_scope else where.label(owner), i.kind,
                     max(0, int((now - i.created) / cli.DAY_S)), i.revision,
-                    *fresh.get(i.id, ("", 0)))
-            for i, removed in matching]
-    return rows, any(polish.eligible(i) for i, removed in matching if not removed)
+                    *fresh.get(i.id, ("", 0)), owner=owner)
+            for i, removed, owner in matching]
+    return rows, any(polish.eligible(i) for i, removed, _ in matching if not removed)
 
 
 def browse_items(ctx, filter: str, sort: str) -> Tuple[List[ItemRow], bool]:
@@ -151,9 +241,9 @@ class FilterCounts:
 def filter_counts(ctx, filters: Dict[str, str]) -> FilterCounts:
     pool = _pool(ctx)
     removed_view = filters.get("state") == "removed"
-    return FilterCounts({(facet, value): sum(_fits(i, removed, {**filters, facet: value}) for i, removed in pool)
+    return FilterCounts({(facet, value): sum(_fits(i, removed, {**filters, facet: value}) for i, removed, _ in pool)
                          for facet, values in FACETS.items() for value in values},
-                        sum(removed == removed_view for _, removed in pool))
+                        sum(removed == removed_view for _, removed, _ in pool))
 
 
 def item_rows(ctx, filter: str, sort: str) -> List[ItemRow]:
@@ -188,6 +278,7 @@ class ItemDetail(TypedDict):
     shared: bool
     removed: bool
     removal_scope: Optional[str]
+    owner: str  # the repository whose scope holds it here (`ItemRow.owner`)
     revision: int
     versions: List[int]
     evidence_count: int
@@ -196,21 +287,22 @@ class ItemDetail(TypedDict):
 
 
 def item_detail(ctx, item_id, *, opened=False) -> ItemDetail:
-    repo = cli._target(ctx).repo
+    where = scope(ctx)
     with closing(ctx.connect()) as conn, (db.transaction(conn) if opened else nullcontext()):
-        live = _visible(conn, repo, False)
-        removed = _visible(conn, repo, True)
-        item = next((i for i in live + removed if i.id == item_id), None)
+        live = _visible(conn, where, False)
+        removed = _visible(conn, where, True)
+        item, owner = next(((i, o) for i, o in live + removed if i.id == item_id), (None, ""))
         if item is None:
             raise review.Refused("not-in-scope")
-        removed_now = item in removed
+        removed_now = not any(i.id == item_id for i, _ in live)
         detail = ItemDetail(evidence=[], id=item.id, created=item.created, updated=item.updated,
                       status="removed" if removed_now else "held" if item.user_pending else item.status,
                       title=_title(item), kind=item.kind, text=item.body if item.kind == "skill" else item.text,
                       files=item.files, description=item.description, why=item.why,
-                      scope="everywhere" if item.user_scope else "this repository",
+                      scope="everywhere" if item.user_scope else where.label(owner),
                       shared=item.user_scope or len(item.repos) > 1, removed=removed_now,
-                      removal_scope=repo.id if removed_now and item.status != "removed" else None,
+                      removal_scope=owner if removed_now and item.status != "removed" else None,
+                      owner=owner,
                       revision=item.revision, versions=[r[0] for r in conn.execute(
                           "SELECT version FROM versions WHERE item_id=? ORDER BY version", (item.id,))] + [item.version],
                       evidence_count=item.evidence_count, dates=[explain.clock(r[0]) for r in conn.execute(
@@ -356,25 +448,37 @@ class Home(TypedDict):
     plan: Optional[str]
     paused: bool
     initialized: bool
+    # The Claude Code folder of this shell, shown with `~`, when no session from it was ever
+    # recorded: its sessions may not load the plugin. None once one was.
+    unseen_folder: Optional[str]
+    install_command: str  # the command that installs the plugin for that folder
 
 
 def home(ctx, *, queue_view=None) -> Home:
-    repo = cli._target(ctx).repo
+    where = scope(ctx)
+    repo = where.repo
     with closing(ctx.connect()) as conn:
-        counts = Counter((i.kind, i.status) for i in _visible(conn, repo, False))
-        tags = Counter(tag for tag, _ in unseen(conn, repo).values())
+        counts = Counter((i.kind, i.status) for i, _ in _visible(conn, where, False))
+        tags = Counter(tag for tag, _ in unseen(conn, where).values())
         row = db.repo_get(conn, repo.id)
-        pending = sum(p.repo_id == repo.id for p in db.proposals(conn))
+        pending = sum(p.repo_id in where.ids for p in db.proposals(conn))
         paused = cli.effectively_paused(conn, repo.id, row)
+        key = account(ctx).key
+        recorded = conn.execute("SELECT 1 FROM sessions WHERE account = ? LIMIT 1",
+                                (db.account_value(key),)).fetchone() is not None
     view = queue_view if queue_view is not None else queue(ctx, time.time())
-    return Home(repository=repo.identity if repo.git_top else "Outside a repository",
+    unseen_folder = None if recorded else tilde(str(config_root_for(key, ctx.home)), ctx.home)
+    return Home(repository=where.name,
                 version=lifecycle.version(),
                 learnings={" ".join(k): n for k, n in counts.items()}, proposals=pending,
                 new=tags["new"], changed=tags["changed"],
                 unconfirmed=sum(n for (_, status), n in counts.items() if status != "confirmed"),
                 waiting=sum(r["state"] == "pending" for r in view.rows), running=sum(r["state"] == "running" for r in view.rows),
                 used=view.used, left=view.left, limit=view.limit, last_run=view.recent[0] if view.recent else None,
-                plan=explain.plan_usage(view.usage, time.time(), resets=False), paused=paused, initialized=settings.initialized(ctx.paths.config))
+                plan=explain.plan_usage(view.usage, time.time(), resets=False), paused=paused, initialized=settings.initialized(ctx.paths.config),
+                unseen_folder=unseen_folder,
+                install_command=("" if key == DEFAULT else "CLAUDE_CONFIG_DIR=%s " % unseen_folder)
+                + "claude plugin install claudalyst@claudalyst")
 
 
 def _end_cooldown(ctx, view) -> None:
@@ -493,9 +597,9 @@ def job_log(ctx, job_id):
 
 
 def proposals(ctx, page):
-    repo = cli._target(ctx).repo
+    ids = scope(ctx).ids
     with closing(ctx.connect()) as conn:
-        return review.proposal_lines(conn, page, repo.id)
+        return review.proposal_lines(conn, page, ids)
 
 
 @dataclass
