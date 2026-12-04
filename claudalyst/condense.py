@@ -62,6 +62,8 @@ class Condensed:
     chunks: List[str] = field(default_factory=list)
     skill_loads: Dict[str, int] = field(default_factory=dict)
     user_lines: Dict[int, str] = field(default_factory=dict)
+    # Each USER line's number mapped to the index of its event in the events condensed.
+    user_events: Dict[int, int] = field(default_factory=dict)
 
 
 def _strip_format(text: str) -> str:
@@ -246,6 +248,7 @@ def condense(events: List[Event], repo_root: Optional[str], home: str, limits: L
     out: List[str] = []
     skill_loads: Dict[str, int] = {}
     user_lines: Dict[int, str] = {}
+    user_events: Dict[int, int] = {}
     edited: List[str] = []
     run = 0  # commands in the current run of consecutive command events
     unit = 0
@@ -264,7 +267,7 @@ def condense(events: List[Event], repo_root: Optional[str], home: str, limits: L
             out.append("[...] %d more commands" % (run - limits.command_run))
         run = 0
 
-    for e in events:
+    for index, e in enumerate(events):
         if e.kind != "edit":
             flush_edits()
         if e.kind != "command":
@@ -292,6 +295,7 @@ def condense(events: List[Event], repo_root: Optional[str], home: str, limits: L
             line = _join(*parts)
             out.append(line)
             user_lines[unit] = _typed_field(typed, home)
+            user_events[unit] = index
         elif e.kind == "assistant":
             body = _field(e.text, home, limits.reply)
             if body:
@@ -324,7 +328,7 @@ def condense(events: List[Event], repo_root: Optional[str], home: str, limits: L
             lines.extend(_wrap(line))
     text = "\n".join(lines)
     return Condensed(text=text, chunks=chunk(text, limits.chunk), skill_loads=skill_loads,
-                     user_lines=user_lines)
+                     user_lines=user_lines, user_events=user_events)
 
 
 def chunk(text: str, limit: int) -> List[str]:

@@ -105,8 +105,20 @@ def summary(ui, ctx):
         "Limits     %d of %d jobs left this hour" % (home["left"], home["limit"]) +
         ("  ·  Plan " + home["plan"] if home["plan"] else ""),
         "Learning   " + ("Paused" if home["paused"] else "On") +
-        (" | Settings chosen" if home["initialized"] else " | Setup available")])
+        (" | Settings chosen" if home["initialized"] else " | Setup available")]
+        + unseen_folder_lines(home))
     return home
+
+
+def unseen_folder_lines(home):
+    """The note shown while no session from this shell's Claude Code folder has run Claudalyst:
+    a folder that shares another's plugin list can still not load the plugin."""
+    folder = home.get("unseen_folder")
+    if not folder:
+        return []
+    return ["Sessions   None from %s has run Claudalyst yet. If /claudalyst:learn is missing "
+            "in its sessions, install it there:" % folder,
+            "           " + home["install_command"]]
 
 
 HOME_KEYS = (("b", "browse", "Browse"), ("r", "queue", "Runs"), ("s", "settings", "Settings"),
@@ -342,20 +354,32 @@ def _browse(ui, ctx, shown):
                 proposed_edits(ui, ctx)
             else:
                 initial = pick
-                item(ui, ctx, pick)
+                item(ui, ctx, pick, next((r.owner for r in all_rows if r.id == pick), None))
         all_rows, needs_details = data.browse_rows(ctx, filters, sort)
         total = data.filter_counts(ctx, filters).total
         has_proposals = bool(data.proposals(ctx, 1)[0])
 
 
+def _in_scope(conn, where):
+    """Each learning in the scope, once, with the repository it is filled for: the folder's own
+    for its learnings and the `user` ones, else the workspace repository that holds it."""
+    found = {}
+    for n, member in enumerate([where.repo] + [m.repo for m in where.members]):
+        for i in items.in_scope(conn, member.id):
+            if n == 0 or not i.user_scope:
+                found.setdefault(i.id, (i, member))
+    return list(found.values())
+
+
 def polish_learnings(ui, ctx):
-    repo = cli._target(ctx).repo
+    where = data.scope(ctx)
+    repo = where.repo
     acct = data.account(ctx)
     with closing(ctx.connect()) as conn:
         reason = polish.blocked(conn, repo, config.read_config(ctx.paths.config, strict=True))
         if reason:
             raise review.Refused(reason)
-        selected = {i.id: i.revision for i in items.in_scope(conn, repo.id) if polish.eligible(i)}
+        selected = {i.id: i.revision for i, _ in _in_scope(conn, where) if polish.eligible(i)}
         if not selected:
             ui.line("All in-scope learnings have a title and description.")
             ui.acknowledge()
@@ -371,9 +395,12 @@ def polish_learnings(ui, ctx):
             reason = polish.blocked(conn, repo, config.read_config(ctx.paths.config, strict=True))
             if reason:
                 raise review.Refused(reason)
-            current = [i for i in items.in_scope(conn, repo.id)
-                       if i.revision == selected.get(i.id) and polish.eligible(i)]
-            count = polish.enqueue(ctx.paths, acct.key, repo, current)
+            by_repo = {}
+            for i, owner in _in_scope(conn, where):
+                if i.revision == selected.get(i.id) and polish.eligible(i):
+                    by_repo.setdefault(owner.id, (owner, []))[1].append(i)
+            count = sum(polish.enqueue(ctx.paths, acct.key, owner, current)
+                        for owner, current in by_repo.values())
     if count:
         ui.line("Filling details for %d learnings. %s They update in Browse when it finishes."
                 % (count, launch(ctx).message))
@@ -381,11 +408,16 @@ def polish_learnings(ui, ctx):
         ui.line("These learnings are already queued for details.")
 
 
+def _scope_text(scope):
+    """A learning's reach as Browse shows it: Everywhere, This repo, or a workspace
+    repository's folder."""
+    return {"everywhere": "Everywhere", "this repository": "This repo"}.get(scope, scope)
+
+
 def change(ui, ctx, rows, action):
     repo = cli._target(ctx).repo
     if action == "remove":  # confirming is undone by an edit; a removal is asked about once
-        ui.note("Remove", [r.title + "  ·  " + ("Everywhere" if r.scope == "everywhere" else "This repo")
-                           for r in rows])
+        ui.note("Remove", [r.title + "  ·  " + _scope_text(r.scope) for r in rows])
         if not ui.confirm("Remove %s? Restore brings %s back." % (
                 "this learning" if len(rows) == 1 else "these %d learnings" % len(rows),
                 "it" if len(rows) == 1 else "them")):
@@ -401,7 +433,7 @@ def change(ui, ctx, rows, action):
                 changed = review.confirm(conn, [r.id for r in rows])
             else:
                 for row in rows:
-                    scope = None if row.scope == "everywhere" else repo.id
+                    scope = None if row.scope == "everywhere" else row.owner or repo.id
                     review.remove(conn, ctx.paths, row.id, scope)
             review.mark_seen(conn, [r.id for r in rows])  # acted on: seen as they are now
         if changed:
@@ -424,7 +456,8 @@ def _learning_text(ui, detail: data.ItemDetail):
 
 
 def _learning_scope(detail: data.ItemDetail) -> str:
-    scope = detail["scope"].capitalize()
+    scope = (detail["scope"].capitalize() if detail["scope"] in ("everywhere", "this repository")
+             else "Repository " + detail["scope"])  # a workspace repository's folder keeps its case
     if detail["shared"] and detail["scope"] != "everywhere":
         scope += " and others"
     return scope
@@ -448,29 +481,42 @@ def show_detail(ui, detail: data.ItemDetail) -> None:
         ui.note("Evidence dates", detail["dates"])
 
 
-def item(ui, ctx, item_id):
-    detail = data.item_detail(ctx, item_id, opened=True)
+def item(ui, ctx, item_id, owner=None):
+    detail = data.item_detail(ctx, item_id, opened=True, owner=owner)
     _learning_text(ui, detail)
     ui.note("", [learning_facts(detail)])
     if detail["evidence_count"]:
         ui.note("Evidence (%d)" % detail["evidence_count"], detail["evidence"])
+    targets = []  # the repositories a workspace folder's own learning can move to
     if detail["removed"]:
-        ui.line("Removed everywhere." if detail["removal_scope"] is None else "Removed in this repository.")
+        where = (None if detail["removal_scope"] is None
+                 else data.scope(ctx).label(detail["removal_scope"]))
+        ui.line("Removed everywhere." if where is None else "Removed in %s." % where)
         actions = [("restore", "Restore")]
     else:
         actions = [] if detail["status"] == "confirmed" else [("confirm", "Confirm")]
         actions += [("edit", "Edit"), ("remove", "Remove")]
+        targets = data.move_targets(ctx) if detail["scope"] == "this repository" else []
+        if targets:  # a workspace folder's own learning can go to the repository it is about
+            actions.append(("move", "Move to a repository"))
     action = ui.select("Learning details", options(*actions, BACK),
                        shortcuts=(("c", "confirm", "Confirm"), ("e", "edit", "Edit"),
-                                  ("d", "remove", "Remove"), ("r", "restore", "Restore")))
+                                  ("d", "remove", "Remove"), ("r", "restore", "Restore"),
+                                  ("m", "move", "Move")))
     if action == "back":
         return
     row = data.ItemRow(item_id, detail["status"], detail["title"], detail["scope"], detail["kind"], 0,
-                       detail["revision"])
+                       detail["revision"], owner=detail["owner"])
     if action in ("confirm", "remove"):
         change(ui, ctx, [row], action)
     elif action == "edit":
         edit_item(ui, ctx, item_id)
+    elif action == "move":
+        with suppress(Back):
+            to = ui.select("Move to which repository?", options(*targets, BACK))
+            if to != "back":
+                label = data.move_item(ctx, item_id, detail["revision"], to)
+                ui.line("Moved to %s. Sessions there load it from now on." % label)
     elif action == "restore":
         with closing(ctx.connect()) as conn:
             review.restore(conn, ctx.paths, item_id, detail["removal_scope"], ctx.cfg.max_skills_per_repo,
@@ -654,6 +700,7 @@ def queue_screen(ui, ctx):
         if view.lock_reason:
             caption += "  ·  " + explain.reason(view.lock_reason)
         actions = [("run", "Run queued jobs now")] if pending else []
+        actions.append(("capture", "Capture the current session now"))
         return rows, options(*actions, ("limit", "Change hourly limit"), BACK), caption
 
     def preview(key, columns):
@@ -672,7 +719,8 @@ def queue_screen(ui, ctx):
     while True:
         rows, actions, caption = snapshot()
         action = ui.table_menu("Queue and runs", QUEUE_COLUMNS, rows, actions, initial,
-                               shortcuts=(("r", "run", "Run now"), ("l", "limit", "Hourly limit")),
+                               shortcuts=(("r", "run", "Run now"), ("c", "capture", "Capture"),
+                                          ("l", "limit", "Hourly limit")),
                                caption=caption, find=find, preview=preview, refresh=snapshot, live=True)
         if action == "back":
             return
@@ -680,6 +728,12 @@ def queue_screen(ui, ctx):
             if action == "run":
                 data.run_now(ctx, shown)
                 ui.line(launch(ctx).message)
+            elif action == "capture":
+                try:
+                    data.capture_now(ctx)
+                    ui.line("Queued what the current session wrote since its last checkpoint.")
+                except review.Refused as exc:
+                    ui.line(explain.reason(exc.code))
             elif action == "limit":
                 set_value(ui, ctx, "hourly_job_budget")
             else:
@@ -741,7 +795,13 @@ def pause_resume(ui, ctx):
             "Learning paused in %s. Press p to resume." % home["repository"])
 
 
-BACKFILL_RANGES = (7, 14, 30, 90, 180, 365)
+# Claude Code deletes transcripts older than its `cleanupPeriodDays` setting, 30 days unless
+# changed, so a longer range finds nothing more. `backfill --days` still reaches further back.
+BACKFILL_RANGES = (1, 3, 7, 14, 30)
+
+
+def days_text(days):
+    return "day" if days == 1 else "%d days" % days
 
 
 def backfill(ui, ctx, days=None):
@@ -751,22 +811,23 @@ def backfill(ui, ctx, days=None):
         preview = data.backfill_preview(ctx, days)
         ready = preview.sessions - preview.covered
         if not preview.sessions:
-            ui.note("", ["No sessions of this repository in the last %d days." % days])
+            ui.note("", ["No sessions of this repository in the last %s." % days_text(days)])
         else:
-            ui.note("", ["%d sessions in the last %d days, %d already covered." % (
-                preview.sessions, days, preview.covered)])
+            ui.note("", ["%d %s in the last %s, %d already covered." % (
+                preview.sessions, "session" if preview.sessions == 1 else "sessions",
+                days_text(days), preview.covered)])
             if ready:
                 ui.line("%s of new session text. At your hourly limit this takes about %d %s." % (
                     display.size_text(preview.size), preview.hours, "hour" if preview.hours == 1 else "hours"))
         actions = [("queue", "Learn from %d %s" % (ready, "session" if ready == 1 else "sessions"))] if ready else []
         pick = ui.select("Learn from past sessions",
-                         options(*actions, ("range", "Change range (%d days)" % days), BACK),
+                         options(*actions, ("range", "Change range (%d %s)" % (days, "day" if days == 1 else "days")), BACK),
                          shortcuts=(("c", "range", "Change range"),))
         if pick == "back":
             return
         if pick == "range":
             with suppress(Back):
-                choices = [(str(n), "Last %d days" % n) for n in BACKFILL_RANGES]
+                choices = [(str(n), "Last " + days_text(n)) for n in BACKFILL_RANGES]
                 days = int(ui.select("Range", options(*choices), str(days if days in BACKFILL_RANGES else 30)))
             continue
         queued = cli._queue_backfill(["--days", str(days), "--no-worker"], ctx, io.StringIO())

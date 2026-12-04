@@ -21,6 +21,9 @@ OUTPUT_CAP = 10_000
 USER_HEAD = "## Learned rules: apply everywhere"
 REPO_HEAD = "## Learned rules: this repository"
 SKILL_HEAD = "## Learned skills: available on demand"
+# A workspace session's sections for each repository inside the workspace (`workspace`).
+MEMBER_RULES_HEAD = "## Learned rules: repository"
+MEMBER_SKILLS_HEAD = "## Learned skills: repository"
 
 TEXT_LIMIT = 300
 WHY_LIMIT = 200
@@ -28,9 +31,29 @@ NAME_LIMIT = 80
 NOTICE_LIMIT = 300
 _SEPARATOR = "\n\n"
 _FORBIDDEN = tuple(re.compile(re.escape(p), re.IGNORECASE)
-                   for p in (UNCONFIRMED_LINE, USER_HEAD, REPO_HEAD, SKILL_HEAD))
+                   for p in (UNCONFIRMED_LINE, USER_HEAD, REPO_HEAD, SKILL_HEAD,
+                             MEMBER_RULES_HEAD, MEMBER_SKILLS_HEAD))
 NOTICE_PREFIX = "Claudalyst: "
 _DROPPED = ("Cc", "Cf", "Cs", "Co", "Cn")
+
+
+@dataclass
+class MemberContext:
+    """What a workspace session gets from one repository inside the workspace: its own rules
+    (not the `user` ones) and its skills, read from the store's copies."""
+
+    label: str  # the repository's folder, relative to the workspace
+    repo_id: str
+    rules: List[Item]
+    skills: List[Item]
+
+
+def member_heads(label: str) -> Tuple[str, str]:
+    """The rules and skills headings of a repository inside a workspace, its folder shown on
+    one line without backticks."""
+    shown = "`%s/`" % one_line(label, NAME_LIMIT).replace("`", "")
+    return ("%s %s" % (MEMBER_RULES_HEAD, shown),
+            "%s %s, available on demand" % (MEMBER_SKILLS_HEAD, shown))
 
 
 @dataclass
@@ -226,11 +249,17 @@ def _skill_lines(skills: List[Item], skills_dir: str, budget: int, marker_pendin
 def session_context(user_rules: List[Item], repo_rules: List[Item], cfg: Config,
                     notice: Optional[str], skill_index: Optional[List[Item]] = None,
                     *, env_tag: str, repo_id: str, skills_dir: str = "",
-                    skill_names: Optional[Dict[str, str]] = None) -> ContextResult:
+                    skill_names: Optional[Dict[str, str]] = None,
+                    members: Optional[List[MemberContext]] = None) -> ContextResult:
     """The text printed at session start. `skill_index` lists the skills that could not be
     written into the repository; `skills_dir` is the folder, as shown to the session, that
     holds each one's copy as `<id>/SKILL.md`. `skill_names` maps the name of each skill written
-    into the repository to its folder name, which a rule tied to that skill shows."""
+    into the repository to its folder name, which a rule tied to that skill shows.
+
+    `members`, for a workspace session, adds a section for each repository inside the workspace
+    after the session's own, within the repository budget each and the overall cap. An item
+    already shown, or listed for an earlier repository, is not repeated. A repository whose
+    own budget, not the cap, left items out is reported in `over_budget`."""
     result = ContextResult()
     parts = []  # type: List[str]
     total = 0
@@ -283,6 +312,33 @@ def session_context(user_rules: List[Item], repo_rules: List[Item], cfg: Config,
     if repo_hidden:
         result.over_budget.add(repo_id)
         result.not_shown.extend(i.id for i in repo_hidden)
+
+    listed = user_ids | {i.id for i in repo} | {i.id for i in skills}
+    for member in members or ():
+        rules_head, skills_head = member_heads(member.label)
+        own_rules = [i for i in _live(member.rules, env_tag) if i.id not in listed]
+        own_skills = [i for i in _live(member.skills, env_tag) if i.id not in listed]
+        listed |= {i.id for i in own_rules} | {i.id for i in own_skills}
+        if not own_rules and not own_skills:
+            continue
+        budget = min(cfg.repo_rule_budget, room())
+        text, _shown, hidden, marker_pending = _section(
+            rules_head, own_rules, budget, marker_pending, render_rule)
+        member_hidden = list(hidden)
+        used = len(text)
+        left = budget - used - (len(_SEPARATOR) if used else 0)
+        skill_lines = _skill_lines(own_skills, skills_dir, left - len(skills_head) - 1,
+                                   marker_pending)
+        skill_text, _shown, skill_hidden, marker_pending = _section(
+            skills_head, own_skills, left, marker_pending, lambda item: skill_lines[item.id])
+        member_hidden.extend(skill_hidden)
+        text = _SEPARATOR.join(t for t in (text, skill_text) if t)
+        if text:
+            add(text)
+        if member_hidden:
+            if budget == cfg.repo_rule_budget:
+                result.over_budget.add(member.repo_id)
+            result.not_shown.extend(i.id for i in member_hidden)
 
     result.text = _SEPARATOR.join(parts)
     return result

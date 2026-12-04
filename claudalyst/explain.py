@@ -42,6 +42,11 @@ REASONS = {
     "shrink-pending": "The session file is being rewritten", "cap-reached": "The skill limit is reached",
     "retries-exhausted": "It failed on every attempt", "bad-payload": "The job file is damaged",
     "not-in-scope": "The learning is no longer in this repository",
+    "no-session": "No session of this repository is recorded on this account yet",
+    "nothing-queued": "The session wrote nothing new since its last checkpoint",
+    "removed-there": "You removed this learning in that repository",
+    "target-paused": "Learning is paused in the repository the lesson is about",
+    "target-excluded": "The repository the lesson is about is excluded",
     "ConfigUnreadable": "The settings could not be read",
     "config-unreadable": "The settings could not be read",
     "config-dir-missing": "No Claude Code folder by that name. --dir claude-work names ~/.claude-work.",
@@ -64,7 +69,7 @@ REASONS = {
 WAIT_REASONS = {"checkout": "CheckoutMissing", "unfinished": "UnfinishedRecord", "config": "ConfigUnreadable"}
 KINDS = {"segment": "Learn", "polish": "Details", "merge": "Merge"}
 EVENTS = {
-    "job-enqueued": "Queued", "job-finished": "Finished", "job-requeued": "Requeued",
+    "candidates-routed": "Filed under a workspace repository", "job-enqueued": "Queued", "job-finished": "Finished", "job-requeued": "Requeued",
     "requeued-checkout": "Waiting for the checkout", "job-skipped": "Skipped",
     "job-stopped": "Stopped", "job-error": "Failed", "job-lost": "Lost its queue file",
     "job_dropped": "Dropped", "segment-skipped": "Skipped", "segment-finished": "Session part finished",

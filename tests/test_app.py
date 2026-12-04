@@ -742,6 +742,7 @@ class ActionsTest(unittest.TestCase):
         self.assertEqual(preview.covered, len(found))
         self.assertFalse(jobs.queued_jobs(self.ctx.paths, "default"))
         self.assertNotRegex(ui.buffer.getvalue().lower(), r"\b(?:queued|learned)\b")
+        self.assertIn("Change range (1 day)", ui.buffer.getvalue())
 
     def test_live_queue_offers_run_when_a_pending_job_appears(self):
         from unittest.mock import patch
@@ -1311,8 +1312,10 @@ class ActionsTest(unittest.TestCase):
         self.rule("Local")
         self.rule("Personal", True)
         with patch_shared(cli, "resolve_repo", return_value=replace(self.repo, git_top=False)):
-            self.assertEqual([r.title for r in data.items_page(self.ctx,"all",1).rows], ["Personal"])
-            self.assertTrue(data.home(self.ctx)["repository"])
+            # The folder's own rules load at session start, so Browse shows them too.
+            self.assertEqual(sorted(r.title for r in data.items_page(self.ctx,"all",1).rows),
+                             ["Local", "Personal"])
+            self.assertEqual(data.home(self.ctx)["repository"], "Outside a repository")
 
     def test_home_reports_the_installed_version(self):
         from claudalyst import lifecycle
@@ -1458,7 +1461,7 @@ class ActionsTest(unittest.TestCase):
         items.set_status(self.conn, archived.id, "archived")
         home = data.home(self.ctx)
         self.assertEqual((home["new"], home["changed"]), (0, 0))
-        self.assertIsNone(hook._notice(self.conn, "repo", True))  # the session line agrees
+        self.assertIsNone(hook._notice(self.conn, ["repo"], True))  # the session line agrees
         self.assertEqual([r["item_id"] for r in db.review_pending(self.conn)], [archived.id])
 
     def test_a_measured_page_is_marked_when_browse_is_left(self):
@@ -1657,6 +1660,23 @@ class UiTest(unittest.TestCase):
             picked = ui.select("Home", [("browse", "Browse", ""), ("quit", "Exit", "")],
                                shortcuts=(("q", "quit", "Quit"),))
         self.assertEqual(picked, "quit")
+
+    def test_right_opens_the_focused_entry_and_left_goes_back(self):
+        from claudalyst.app.ui import Back, InteractiveUi
+        ui = InteractiveUi(stdout=io.StringIO())  # puts the pinned UI libraries on the path first
+        from prompt_toolkit.application import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+        menu = [("browse", "Browse", ""), ("runs", "Runs", "")]
+        with create_pipe_input() as keyboard, create_app_session(input=keyboard, output=DummyOutput()):
+            keyboard.send_text("j\x1b[C")
+            self.assertEqual(ui.select("Menu", menu), "runs")
+            keyboard.send_text("\x1b[D")
+            with self.assertRaises(Back):
+                ui.select("Menu", menu)
+            keyboard.send_text("\x1b[Dq")  # Left never leaves the home screen either
+            self.assertEqual(ui.select("Home", menu + [("quit", "Exit", "")],
+                                       shortcuts=(("q", "quit", "Quit"),)), "quit")
 
     def test_letter_shortcuts_ignore_caps_lock(self):
         from claudalyst.app.ui import InteractiveUi

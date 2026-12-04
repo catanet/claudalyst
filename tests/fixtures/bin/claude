@@ -43,6 +43,15 @@ def plugin(args):
         json.dump(record, open(record_path, "w"))
         json.dump(markets, open(markets_path, "w"))
 
+    def turn_on(plugin_id):
+        # As Claude Code does: an install or `enable` turns the plugin on in its scope's settings.
+        base = config if scope == "user" else os.path.join(cwd, ".claude")
+        os.makedirs(base, exist_ok=True)
+        path = os.path.join(base, "settings.local.json" if scope == "local" else "settings.json")
+        settings = load(path, {})
+        settings.setdefault("enabledPlugins", {})[plugin_id] = True
+        json.dump(settings, open(path, "w"))
+
     def matching(plugin_id):
         return [e for e in record["plugins"].get(plugin_id, [])
                 if e["scope"] == scope and (scope == "user" or e.get("projectPath") == cwd)]
@@ -102,6 +111,11 @@ def plugin(args):
         if scope != "user":
             entry["projectPath"] = cwd
         record["plugins"].setdefault(words[1], []).append(entry)
+        turn_on(words[1])
+    elif words[0] == "enable":
+        if not matching(words[1]):
+            return 1
+        turn_on(words[1])
     elif words[0] in ("update", "uninstall"):
         found = matching(words[1])
         if not found:

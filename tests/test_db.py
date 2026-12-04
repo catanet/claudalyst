@@ -808,16 +808,21 @@ class ReviewMarkTests(unittest.TestCase):
         finally:
             conn.close()
 
-    def test_outside_git_only_the_personal_learnings_browse_shows_count(self):
+    def test_pending_in_several_repositories_counts_each_item_once(self):
         from claudalyst import items
-        folder = self.item()  # learned in the plain folder repo-a, for that folder
+        folder = self.item()  # learned in repo-a, for that folder
+        member = items.Item(id=items.new_id("rule"), kind="rule", status="unconfirmed",
+                            user_scope=False, repos=["repo-b"], requirements=[],
+                            origin_repo="repo-b", text="A rule of repo-b.")
         personal = items.Item(id=items.new_id("rule"), kind="rule", status="unconfirmed",
                               user_scope=True, repos=[], requirements=[],
                               origin_repo="repo-a", text="A personal rule.")
+        items.put(self.conn, member)
         items.put(self.conn, personal)
-        self.assertEqual(set(self.pending("repo-a")), {folder, personal.id})
-        outside = db.review_pending(self.conn, "repo-a", personal_only=True)
-        self.assertEqual([row["item_id"] for row in outside], [personal.id])
+        found = db.review_pending_in(self.conn, ["repo-a", "repo-b"])
+        self.assertEqual(sorted(item_id for item_id, _ in found),
+                         sorted([folder, member.id, personal.id]))
+        self.assertEqual([n for _, n in found], sorted((n for _, n in found), reverse=True))
 
     def test_pending_is_ordered_by_commit_order_not_by_time(self):
         from claudalyst import items

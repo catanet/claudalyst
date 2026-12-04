@@ -3,7 +3,10 @@
 Session start brings the repository's learned skill folders up to date (`deliver`), prints
 the learned rules for the session's repository, and starts weekly upkeep in the background
 when it is due. A folder outside the top folder its repository names (`core.worktree`) gets
-the `user` rules only, and its captures are skipped (`root-mismatch`). The capture points
+the `user` rules only, and its captures are skipped (`root-mismatch`). A session in a folder
+outside Git that holds Git repositories (a workspace, `workspace.discover`) also gets each of
+those repositories' own rules and skills, the skills as an index of the store's copies. The
+capture points
 (pre-compact, session-end) enqueue the new part of the transcript and start a detached worker.
 Every handler works within a short budget, reads no more of a transcript than a bounded
 stretch around a line end (`TAIL_SCAN_BYTES`) unless its writer stopped mid-record (the file
@@ -26,7 +29,7 @@ from pathlib import Path
 from typing import (TYPE_CHECKING, Any, Callable, Dict, Iterator, List, Mapping, Optional,
                     TextIO, Tuple)
 
-from claudalyst import db, items, jobs, lifetime, settings, upkeep_due
+from claudalyst import db, items, jobs, lifetime, settings, upkeep_due, workspace
 from claudalyst.accounts import Account, resolve_account, worker_env
 from claudalyst.config import Config, disabled, load_config
 from claudalyst.gate import runs_excluded, skip_reason
@@ -37,7 +40,7 @@ from claudalyst.log import log
 from claudalyst.paths import (StorePaths, current_platform, ensure_dirs, home_from_env,
                               purge_in_progress, store_paths, store_root)
 from claudalyst.profile import environment_tag
-from claudalyst.rules import ContextResult, session_context, tilde
+from claudalyst.rules import ContextResult, MemberContext, session_context, tilde
 from claudalyst.spawn import spawn_detached
 from claudalyst.transcript import TAIL_SCAN_BYTES, complete_size
 
@@ -46,7 +49,8 @@ if TYPE_CHECKING:
 
 OUTPUT_CAP = 10_000
 # Per git call, at most four per folder resolved (the session's own, and with exclude globs set
-# each other folder a caught-up session runs in): a hook never waits long for a repository.
+# each other folder a caught-up session runs in): a hook never waits long for a repository. A
+# workspace's repositories are resolved within `workspace.RESOLVE_BUDGET_S` in all.
 GIT_TIMEOUT_S = 0.25
 BUSY_TIMEOUT_S = 0.2  # a busy store makes the hook skip its work
 CATCH_UP_SESSIONS = 5  # recent sessions a session start looks at for transcript growth
@@ -137,15 +141,14 @@ def _log_enqueued(ctx: HookContext, job: Job, **fields: object) -> None:
         repo=job.repo_id, **fields)
 
 
-def _notice(conn: sqlite3.Connection, repo_id: str, initialized: bool,
-            personal_only: bool = False) -> Optional[str]:
+def _notice(conn: sqlite3.Connection, repo_ids: List[str], initialized: bool) -> Optional[str]:
     """One line for the session start, or None: the settings not yet chosen, and the count of
-    items with changes the person has not reviewed; with `personal_only`, outside Git, only
-    personal items, as Browse there shows only those."""
+    items with changes the person has not reviewed in the repository, or in a workspace and
+    the repositories inside it, as Browse there counts them."""
     parts = []  # type: List[str]
     if not initialized:
         parts.append("settings not chosen yet")
-    changed = db.review_pending(conn, repo_id, personal_only=personal_only)
+    changed = db.review_pending_in(conn, repo_ids)
     if changed:
         parts.append("%d new or changed since the last review" % len(changed))
     if not parts:
@@ -221,7 +224,7 @@ def _record_repo(conn: sqlite3.Connection, repo: Repo) -> None:
 def _record_start(conn: sqlite3.Connection, ctx: HookContext, account: Account,
                   repo: Repo, cwd: str, env_tag: str, session_id: str, transcript: str,
                   in_repo: List[items.Item], result: ContextResult,
-                  not_learned: bool) -> bool:
+                  not_learned: bool, members: Optional[List[MemberContext]] = None) -> bool:
     """The bookkeeping of a session start: the session, the hidden flags and the merge
     jobs. True when a worker should be started.
 
@@ -237,6 +240,10 @@ def _record_start(conn: sqlite3.Connection, ctx: HookContext, account: Account,
             note_paused(conn, session_id, repo.id)
     hidden = set(result.not_shown)
     items.set_not_shown(conn, hidden, [i.id for i in in_repo if i.id not in hidden], repo.id)
+    for member in members or ():
+        own = [i.id for i in member.rules + member.skills]
+        items.set_not_shown(conn, [i for i in own if i in hidden],
+                            [i for i in own if i not in hidden], member.repo_id)
     if account.skip_reason is not None:
         return False
     queued = False
@@ -297,6 +304,22 @@ def _user_rules_only(ctx: HookContext, repo: Repo, env_tag: str) -> str:
     return session_context(user, [], ctx.cfg, None, env_tag=env_tag, repo_id=repo.id).text
 
 
+def _members(conn: sqlite3.Connection, ctx: HookContext,
+             found: List[workspace.Member]) -> List[MemberContext]:
+    """What a workspace session gets from each repository inside it: the repository's own
+    rules and skills, the skills read from the store's copies, which are brought up to date."""
+    out = []  # type: List[MemberContext]
+    for member in found:
+        own = [i for i in items.in_scope(conn, member.repo.id) if not i.user_scope]
+        skills = [i for i in own if i.kind == "skill"]
+        if skills:
+            from claudalyst import deliver  # imported here: a capture point never needs it
+            deliver.refresh_mirrors(conn, ctx.paths, skills)
+        out.append(MemberContext(member.label, member.repo.id,
+                                 [i for i in own if i.kind == "rule"], skills))
+    return out
+
+
 def _session_start(payload: dict, ctx: HookContext) -> str:
     cwd = _text(payload, "cwd")
     if not cwd:
@@ -309,6 +332,7 @@ def _session_start(payload: dict, ctx: HookContext) -> str:
     env_tag = environment_tag(current_platform())
     if not inside(repo.root, cwd):
         return _user_rules_only(ctx, repo, env_tag)
+    found = workspace.discover(repo, ctx.home, GIT_TIMEOUT_S)
     spawn = upkeep = False
     with _store(ctx) as conn:
         report, delivered = _deliver(conn, ctx, account, repo, env_tag)
@@ -319,17 +343,21 @@ def _session_start(payload: dict, ctx: HookContext) -> str:
         # The folders' names as they are on disk: from the run's settings when it wrote them,
         # else from the folders an earlier delivery recorded.
         names = deliver.skill_names(conn, repo, report, delivered, indexed, env_tag)
+        members = _members(conn, ctx, found)
+        notice = _notice(conn, [repo.id] + [m.repo_id for m in members],
+                         settings.initialized(ctx.paths.config))
         result = session_context(
             [i for i in in_repo if i.user_scope], [i for i in in_repo if not i.user_scope],
-            ctx.cfg, _notice(conn, repo.id, settings.initialized(ctx.paths.config), not repo.git_top), skill_index, env_tag=env_tag, repo_id=repo.id,
-            skills_dir=tilde(str(ctx.paths.skills), ctx.home), skill_names=names)
+            ctx.cfg, notice, skill_index, env_tag=env_tag, repo_id=repo.id,
+            skills_dir=tilde(str(ctx.paths.skills), ctx.home), skill_names=names,
+            members=members)
         row = db.repo_get(conn, repo.id)
         not_learned = skip_reason(ctx.env, transcript, repo, bool(row and row.paused),
                                   ctx.cfg.exclude_globs) in _NOT_LEARNED_LATER
         # The rules are read; the bookkeeping can wait for the next start.
         try:
             spawn = _record_start(conn, ctx, account, repo, cwd, env_tag, session_id,
-                                  transcript, in_repo, result, not_learned)
+                                  transcript, in_repo, result, not_learned, members)
             upkeep = (account.skip_reason is None
                       and not upkeep_due.running(ctx.paths, ctx.clock())
                       and upkeep_due.due(conn, ctx.clock(), ctx.cfg.upkeep_interval_days))

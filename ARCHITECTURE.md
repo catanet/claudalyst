@@ -83,6 +83,7 @@ Each model call runs `claude -p` through your own login, in print mode, with no 
 - **Rules** are printed at session start, within fixed budgets: `user_rule_budget` characters for rules about you and `repo_rule_budget` for the repository's rules (4,000 each).
 - **Skills** are written to `.claude/skills/learned-*/` in the repository (the `prefix` setting), at most `max_skills_per_repo` (30) per repository. Unless `git_exclude` is `off`, Claudalyst adds `/.claude/skills/learned-*/` to the local `.git/info/exclude` so git does not show them. When a repository cannot be written to, the session start lists the skills as an index that points to the store's copies.
 - **When.** Skill folders are brought up to date at each session start and after each background job, so a skill learned at a compaction is usable in the same session.
+- **Workspaces.** A session in a folder outside Git (a `path` repository) that holds Git repositories in its subfolders, or one level below them, also gets each repository's own rules and skills (`workspace.py`), in a section per repository within `repo_rule_budget` each and the overall cap. Its skills are listed as an index of the store's copies; nothing is written into those repositories from the workspace. The search skips hidden folders, links, the home folder and the file system root, and asks git within a fixed time budget. Browse, the session-start notice and the New and Changed tags cover the same repositories, and a removal made there applies to the repository that holds the learning. A new lesson of any session is filed under the Git repository it worked in (`target.py`): the files edited in the exchanges around the lines it cites decide, else the working folders the records name, each resolved by git in the worker; mixed evidence, a folder outside Git or no evidence keeps it with the session's own repository. Each repository's lessons are written against that repository's own items, profile, pause, exclusions and removals, and applied under their own segment reference before the session's own (`pipeline._Segment._groups`). A lesson for a paused or excluded repository is dropped, never filed elsewhere. Browse can move an older workspace learning to one of its repositories.
 
 ### Your edits
 
@@ -92,7 +93,7 @@ With `edits_confirm` at `yes`, an imported edit confirms the skill, and deleting
 
 ## Sharing between repositories
 
-The learned items of every repository live in one store. A repository's item reaches another repository only after that repository's own sessions give evidence for it, and a session in one repository never changes another repository's items, except that a shared item's (rule or skill) origin repository can patch it, which changes the one stored item in every repository sharing it. A rule about you applies everywhere once you confirm it, or once a second repository shows the same lesson; `personal_rules` set to `immediate` applies it at once, unconfirmed. [SECURITY.md](SECURITY.md#out-of-scope) states exactly what the screen and write prompts carry across repositories.
+The learned items of every repository live in one store. A repository's item reaches another repository only after that repository's own sessions give evidence for it, and a session in one repository never changes another repository's items, except that a session files a new lesson under the repository its evidence worked in, and that a shared item's (rule or skill) origin repository can patch it, which changes the one stored item in every repository sharing it. A rule about you applies everywhere once you confirm it, or once a second repository shows the same lesson; `personal_rules` set to `immediate` applies it at once, unconfirmed. [SECURITY.md](SECURITY.md#out-of-scope) states exactly what the screen and write prompts carry across repositories.
 
 ## Upkeep
 
@@ -144,7 +145,7 @@ It holds `state.db` (SQLite), the item files, `config.json`, `logs/` and the job
 | Deciding what to learn | `gate.py`, `pipeline.py`, `prompts/`, `schemas.py`, `operations.py`, `validate.py`, `sharing.py`, `trigger.py` |
 | Storing | `db.py`, `items.py`, `apply.py`, `knowledge.py`, `review.py`, `upkeep.py`, `upkeep_due.py` |
 | Writing into repositories | `deliver.py`, `sync.py`, `edits.py`, `materialized.py`, `safedir.py`, `skillfile.py`, `rules.py` |
-| Running safely | `jobs.py`, `locks.py`, `spawn.py`, `runner.py`, `accounts.py`, `identity.py`, `git.py`, `paths.py`, `config.py`, `log.py`, `fsutil.py`, `profile.py` |
+| Running safely | `jobs.py`, `locks.py`, `spawn.py`, `runner.py`, `accounts.py`, `identity.py`, `workspace.py`, `git.py`, `paths.py`, `config.py`, `log.py`, `fsutil.py`, `profile.py` |
 | In-session skill | `skills/learn/SKILL.md` |
 | Platform checks | `spikes/`: what only a live session can confirm |
 | Vendored UI libraries | `claudalyst/vendor/`, refreshed by `scripts/vendor.py` |

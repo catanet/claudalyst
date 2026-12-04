@@ -24,7 +24,7 @@ import sqlite3
 import time
 import unicodedata
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from . import db, edits, items, upkeep
 from .log import log
@@ -134,10 +134,13 @@ def _changes(p: db.Proposal, item: items.Item) -> List[str]:
     return changes
 
 
-def proposal_lines(conn: sqlite3.Connection, page_no: int = 1, repo_id: Optional[str] = None) -> Tuple[List[ProposalLine], int]:
+def proposal_lines(conn: sqlite3.Connection, page_no: int = 1,
+                   repo_id: Union[None, str, Sequence[str]] = None) -> Tuple[List[ProposalLine], int]:
     """The proposals of page `page_no` (MAX_PROPOSALS each, newest first), and how many older
-    ones there are after it."""
-    found = [p for p in db.proposals(conn) if repo_id is None or p.repo_id == repo_id]
+    ones there are after it; with `repo_id`, those of that repository, or of any of several
+    (a workspace and the repositories inside it)."""
+    wanted = None if repo_id is None else {repo_id} if isinstance(repo_id, str) else set(repo_id)
+    found = [p for p in db.proposals(conn) if wanted is None or p.repo_id in wanted]
     start = (max(page_no, 1) - 1) * MAX_PROPOSALS
     lines = []  # type: List[ProposalLine]
     for p in found[start:start + MAX_PROPOSALS]:

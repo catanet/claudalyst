@@ -98,7 +98,8 @@ def learning_cells(row, available):
     the person last saw it shows its tag after the title, or a dot before it when narrow."""
     header = row is None
     state = "State" if header else row.state.capitalize()
-    scope = "Scope" if header else "Everywhere" if row.scope == "everywhere" else "This repo"
+    scope = "Scope" if header else {"everywhere": "Everywhere", "this repository": "This repo"}.get(
+        row.scope, row.scope)  # a workspace repository shows its folder
     when = "Age" if header else age(row.age_days)
     tag, tag_style = ("", "muted") if header else TAGS.get(row.seen, ("", "muted"))
     columns = []
