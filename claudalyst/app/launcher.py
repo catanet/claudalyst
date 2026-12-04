@@ -241,7 +241,7 @@ def redact(value):
     # credentials of its authority and shows only that it has a query or a fragment (either
     # can carry a token). Any other value drops all before its last "@" when that part has a
     # ":" (as "user:secret@host:path", or a secret read as a scheme), and hides its query and
-    # fragment when it has a scheme or an "@". One that cannot be parsed is hidden.
+    # fragment first when it has a scheme or an "@". One that cannot be parsed is hidden.
     from urllib.parse import urlsplit
     try:
         split = urlsplit(value)
@@ -250,14 +250,12 @@ def redact(value):
     if len(split.scheme) > 1 and value[len(split.scheme) + 1:].startswith("//"):
         return (split.scheme + "://" + split.netloc.rpartition("@")[2] + split.path
                 + ("?<hidden>" if split.query else "") + ("#<hidden>" if split.fragment else ""))
-    head, at, rest = value.rpartition("@")
-    if not (at or len(split.scheme) > 1):
+    if not ("@" in value or len(split.scheme) > 1):
         return value
-    shown = rest if ":" in head else value
-    for mark in "?#":
-        if mark in shown:
-            shown = shown.partition(mark)[0] + mark + "<hidden>"
-    return shown
+    cut = min([value.index(m) for m in "?#" if m in value] or [len(value)])
+    base, tail = value[:cut], value[cut:cut + 1] + "<hidden>" if cut < len(value) else ""
+    head, _, rest = base.rpartition("@")  # the query and fragment are already hidden
+    return (rest if ":" in head else base) + tail
 
 
 def shown(step):
