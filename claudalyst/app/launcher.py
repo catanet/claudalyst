@@ -289,18 +289,19 @@ def offer(root, off):
     if not off:
         market = key.partition("@")[2] or "claudalyst"
         source, seen = registered(root, market), None
-        if source == "":
-            # Its marketplace source cannot be shown, so nothing is installed from it unseen.
-            print("Claudalyst is not installed for %s, and its %s marketplace has a source that "
-                  "cannot be shown. Check it with claude plugin marketplace list, then run:\\n%s"
-                  % (folder, market, commands), file=sys.stderr)
-            sys.exit(1)
         if source is None:
             source, seen = source_of(root, market)
+        where = " (as %s has it)" % tilde(seen) if seen else ""
+        if not source or redact(source) != source:
+            # A source that cannot be shown, or may hold credentials, is never installed from unseen.
+            print("Claudalyst is not installed for %s, and the source of its %s marketplace%s "
+                  "cannot be shown. Check it with claude plugin marketplace list, then run:\\n%s"
+                  % (folder, market, where, commands), file=sys.stderr)
+            sys.exit(1)
     print("Claudalyst is %s for %s, so Claude Code sessions there do not load it." % (state, folder))
     if not off:
         print("It comes from the %s marketplace (%s%s)." % (
-            market, redact(source), ", as %s has it" % tilde(seen) if seen else ""))
+            market, source, ", as %s has it" % tilde(seen) if seen else ""))
     print("This runs:\\n%s" % commands)
     try:
         if input("%s Claudalyst for %s? [Y/n] " % (verb, folder)).strip().lower() not in ("", "y", "yes"):

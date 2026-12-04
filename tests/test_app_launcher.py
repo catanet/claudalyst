@@ -360,6 +360,7 @@ class LauncherTest(unittest.TestCase):
                 self.assertIn(named, shown)
                 self.assertIn("as ~/.claude has it", shown)
                 self.assertNotIn(secret, shown)
+                self.assertEqual("[Y/n]" in shown, named != hidden)
 
     @unittest.skipIf(os.name == "nt", "POSIX terminals")
     def test_a_marketplace_whose_source_cannot_be_shown_is_not_installed_from(self):
