@@ -340,17 +340,33 @@ class LauncherTest(unittest.TestCase):
 
     @unittest.skipIf(os.name == "nt", "POSIX terminals")
     def test_a_source_is_named_without_its_credentials(self):
+        secret = "hunter" + "2"
+        for url, named in (("https://someone:%s@example.test/org/claudalyst.git" % secret,
+                            "example.test/org/claudalyst.git"),
+                           ("https://someone:%s@[example.test/repo.git" % secret, "<unreadable URL>")):
+            with self.subTest(url=url), temp_env() as t:
+                path = launcher.install(t.home, t.env)
+                (t.home / ".claude/plugins").mkdir(parents=True)
+                (t.home / ".claude/plugins/known_marketplaces.json").write_text(json.dumps(
+                    {"claudalyst": {"source": {"source": "git", "url": url}}}), encoding="utf-8")
+                (t.home / ".claude-new").mkdir()
+                code, shown = _run_on_terminal(path, t.home, t.env, "n\n", "--dir", "claude-new")
+                self.assertEqual(code, 1)
+                self.assertIn(named, shown)
+                self.assertIn("as ~/.claude has it", shown)
+                self.assertNotIn(secret, shown)
+
+    @unittest.skipIf(os.name == "nt", "POSIX terminals")
+    def test_a_marketplace_whose_source_cannot_be_shown_is_not_installed_from(self):
         with temp_env() as t:
             path = launcher.install(t.home, t.env)
-            private = "https://someone:" + "hunter" + "2@example.test/org/claudalyst.git"
-            (t.home / ".claude/plugins").mkdir(parents=True)
-            (t.home / ".claude/plugins/known_marketplaces.json").write_text(json.dumps(
-                {"claudalyst": {"source": {"source": "git", "url": private}}}), encoding="utf-8")
-            (t.home / ".claude-new").mkdir()
-            code, shown = _run_on_terminal(path, t.home, t.env, "n\n", "--dir", "claude-new")
+            (t.home / ".claude-new/plugins").mkdir(parents=True)
+            (t.home / ".claude-new/plugins/known_marketplaces.json").write_text(json.dumps(
+                {"claudalyst": {"source": {"source": "npm", "package": "x"}}}), encoding="utf-8")
+            code, shown = _run_on_terminal(path, t.home, t.env, "y\n", "--dir", "claude-new")
             self.assertEqual(code, 1)
-            self.assertIn("example.test/org/claudalyst.git", shown)
-            self.assertNotIn("hunter", shown)
+            self.assertIn("cannot be shown", shown)
+            self.assertNotIn("[Y/n]", shown)
 
     def test_the_settings_that_decide_here_count_local_over_project_over_user(self):
         with temp_env() as t:

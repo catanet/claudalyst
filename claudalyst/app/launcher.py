@@ -183,8 +183,8 @@ def source_value(entry):
 
 
 def source_of(root, market):
-    # The source another Claude Code folder added this marketplace from, ~/.claude first; this
-    # repository when none did.
+    # The source another Claude Code folder added this marketplace from, ~/.claude first, and
+    # that folder; this repository and None when none did.
     folders = []
     if home:
         folders.append(os.path.join(home, ".claude"))
@@ -200,8 +200,8 @@ def source_of(root, market):
         known = read_json(Path(folder) / "plugins/known_marketplaces.json")
         value = source_value(known.get(market) if isinstance(known, dict) else None)
         if value:
-            return value
-    return "catanet/claudalyst"
+            return value, folder
+    return "catanet/claudalyst", None
 
 
 def registered(root, market):
@@ -221,7 +221,7 @@ def plan(root, key, off):
     market = key.partition("@")[2] or "claudalyst"
     steps = []
     if registered(root, market) is None:
-        steps.append(["marketplace", "add", source_of(root, market)])
+        steps.append(["marketplace", "add", source_of(root, market)[0]])
     steps.append(["install", key, "--scope", "user"])
     return steps
 
@@ -234,7 +234,7 @@ def redact(value):
         if "@" in split.netloc and split.scheme in ("http", "https"):
             return urlunsplit(split._replace(netloc=split.netloc.rpartition("@")[2]))
     except ValueError:
-        pass
+        return "<unreadable URL>" if "@" in value else value
     return value
 
 
@@ -278,13 +278,21 @@ def offer(root, off):
         print("Claudalyst is %s for %s, and the claude command is not on PATH. Once it is, run:\\n%s"
               % (state, folder, commands), file=sys.stderr)
         sys.exit(1)
-    print("Claudalyst is %s for %s, so Claude Code sessions there do not load it." % (state, folder))
     if not off:
         market = key.partition("@")[2] or "claudalyst"
-        source = registered(root, market)
+        source, seen = registered(root, market), None
+        if source == "":
+            # Its marketplace source cannot be shown, so nothing is installed from it unseen.
+            print("Claudalyst is not installed for %s, and its %s marketplace has a source that "
+                  "cannot be shown. Check it with claude plugin marketplace list, then run:\\n%s"
+                  % (folder, market, commands), file=sys.stderr)
+            sys.exit(1)
         if source is None:
-            source = source_of(root, market)
-        print("It comes from the %s marketplace (%s)." % (market, redact(source) or "registered source"))
+            source, seen = source_of(root, market)
+    print("Claudalyst is %s for %s, so Claude Code sessions there do not load it." % (state, folder))
+    if not off:
+        print("It comes from the %s marketplace (%s%s)." % (
+            market, redact(source), ", as %s has it" % tilde(seen) if seen else ""))
     print("This runs:\\n%s" % commands)
     try:
         if input("%s Claudalyst for %s? [Y/n] " % (verb, folder)).strip().lower() not in ("", "y", "yes"):
