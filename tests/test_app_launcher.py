@@ -338,6 +338,20 @@ class LauncherTest(unittest.TestCase):
                     self.assertEqual((result.returncode, result.stdout.strip()),
                                      (0, "plug arg with spaces") if ran else (1, ""))
 
+    @unittest.skipIf(os.name == "nt", "POSIX terminals")
+    def test_a_source_is_named_without_its_credentials(self):
+        with temp_env() as t:
+            path = launcher.install(t.home, t.env)
+            private = "https://someone:" + "hunter" + "2@example.test/org/claudalyst.git"
+            (t.home / ".claude/plugins").mkdir(parents=True)
+            (t.home / ".claude/plugins/known_marketplaces.json").write_text(json.dumps(
+                {"claudalyst": {"source": {"source": "git", "url": private}}}), encoding="utf-8")
+            (t.home / ".claude-new").mkdir()
+            code, shown = _run_on_terminal(path, t.home, t.env, "n\n", "--dir", "claude-new")
+            self.assertEqual(code, 1)
+            self.assertIn("example.test/org/claudalyst.git", shown)
+            self.assertNotIn("hunter", shown)
+
     def test_the_settings_that_decide_here_count_local_over_project_over_user(self):
         with temp_env() as t:
             path = launcher.install(t.home, t.env)

@@ -430,6 +430,10 @@ class _Excluded(Exception):
     """The exclusion settings changed and withhold the rest of the job."""
 
 
+class _TargetExcluded(_Paused):
+    """The exclusion settings now withhold the other repository a group is filed under."""
+
+
 @dataclass
 class _GatedRunner:
     """A runner that calls `check` right before each model call."""
@@ -477,6 +481,8 @@ class _Segment:
 
     def _log(self, event: str, **fields: Any) -> None:
         log(self.deps.paths, event, segment=self.ref, job=self.job.id, repo=self.repo.id, **fields)
+
+    routed = False  # True for a copy that writes for another repository (`_for`)
 
     def _hold_gate(self) -> None:
         """Raise `_Paused` when the pauses on record now (`pause_windows`) withhold a
@@ -870,6 +876,8 @@ class _Segment:
         if self._paused():
             raise _Paused()
         self._hold_gate()
+        if self.routed:
+            self._hold_target()
 
     def _run(self) -> SegmentResult:
         deps, cfg = self.deps, self.cfg
@@ -902,11 +910,25 @@ class _Segment:
         child = copy.copy(self)
         child.repo = repo
         child.job = dataclasses.replace(self.job, repo_id=repo.id)
-        child.runner = _GatedRunner(child._hold_gate, self.deps.runner)
+        child.runner = _GatedRunner(child._target_gate, self.deps.runner)
+        child.routed = True
         child.row = refresh_profile(self.deps.conn, repo)
         child.tags = list(child.row.tags)
         child.elsewhere = []
         return child
+
+    def _target_gate(self) -> None:
+        """Before each model call for another repository: its pauses (`_hold_gate`) and its
+        exclusion (`_hold_target`)."""
+        self._hold_gate()
+        self._hold_target()
+
+    def _hold_target(self) -> None:
+        """Raise `_TargetExcluded` when the exclusion settings as they read now withhold the
+        other repository this segment writes for; they may have changed since `_closed`."""
+        current = _required_config(self.deps.paths.config, called_model=True).exclude_globs
+        if skip_reason({}, None, self.repo, False, current) == "excluded":
+            raise _TargetExcluded()
 
     def _closed(self, repo: Repo) -> Optional[str]:
         """Why nothing may be learned for another repository now, else None: "excluded", or
@@ -986,7 +1008,18 @@ class _Segment:
         applied = []  # type: List[Applied]
         wrote = False
         for segment, group, ref in self._groups(kept):
-            done = segment._apply_group(group, ref)
+            try:
+                done = segment._apply_group(group, ref)
+            except _Paused as closed:
+                if segment is self:
+                    raise
+                # Another repository closed while its group ran: only that group is dropped.
+                reason = ("target-excluded" if isinstance(closed, _TargetExcluded)
+                          else "target-paused")
+                for c in group:
+                    self._log("candidate-dropped", stage="route", chunk=c.chunk, reason=reason)
+                    self.dropped.append("route:" + reason)
+                continue
             if done is not None:
                 wrote = True
                 applied.extend(done)

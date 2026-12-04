@@ -489,9 +489,9 @@ def item(ui, ctx, item_id, owner=None):
         ui.note("Evidence (%d)" % detail["evidence_count"], detail["evidence"])
     targets = []  # the repositories a workspace folder's own learning can move to
     if detail["removed"]:
-        ui.line("Removed everywhere." if detail["removal_scope"] is None else
-                "Removed in this repository." if detail["scope"] == "this repository" else
-                "Removed in %s." % detail["scope"])
+        where = (None if detail["removal_scope"] is None
+                 else data.scope(ctx).label(detail["removal_scope"]))
+        ui.line("Removed everywhere." if where is None else "Removed in %s." % where)
         actions = [("restore", "Restore")]
     else:
         actions = [] if detail["status"] == "confirmed" else [("confirm", "Confirm")]
@@ -821,7 +821,7 @@ def backfill(ui, ctx, days=None):
                     display.size_text(preview.size), preview.hours, "hour" if preview.hours == 1 else "hours"))
         actions = [("queue", "Learn from %d %s" % (ready, "session" if ready == 1 else "sessions"))] if ready else []
         pick = ui.select("Learn from past sessions",
-                         options(*actions, ("range", "Change range (%s)" % days_text(days)), BACK),
+                         options(*actions, ("range", "Change range (%d %s)" % (days, "day" if days == 1 else "days")), BACK),
                          shortcuts=(("c", "range", "Change range"),))
         if pick == "back":
             return

@@ -11,7 +11,8 @@ from claudalyst.transcript import Event
 from tests.fixtures.sessions import CORRECTION, SessionBuilder
 from tests.helpers import fake_repo
 from tests.test_pipeline_transcript import stamp
-from tests.pipeline_support import PipelineCase, candidate, create_op, screen_answer, write_answer
+from tests.pipeline_support import (PausingRunner, PipelineCase, candidate, create_op,
+                                    screen_answer, write_answer)
 
 APP = Repo("app-id", "remote", "/work/app", "/work/app", None)
 API = Repo("api-id", "remote", "/work/api", "/work/api", None)
@@ -143,6 +144,65 @@ class WorkspaceFilingTest(PipelineCase):
         self.run_job(builder)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM items").fetchone()[0], 0)
         self.assertIn("target-paused", json.dumps(self.log_records()))
+
+
+    def test_a_repository_paused_while_its_group_runs_leaves_the_others_to_finish(self):
+        b = SessionBuilder(str(self.work))
+        b.user("keep the workspace notes short and plain, one line per decision")
+        b.say("Noted.")
+        b.user("now open the app and write a helper that lists the config files")
+        b.cwd = str(self.app)
+        b.say("I will use os.path.join to build each path.")
+        b.edit("src/files.py")
+        b.user(CORRECTION)
+        b.say("Understood, I switched the helper to pathlib.")
+        b.edit("src/files.py")
+        b.user("good, now add a test for it")
+        b.say("Added the test.")
+        path = self.session(b)
+        notes = "keep the workspace notes short and plain, one line per decision"
+        answers = [screen_answer(candidate(notes, [self.line_of(path, notes)], title="Short notes"),
+                                 candidate(CORRECTION, [self.line_of(path, CORRECTION)])),
+                   write_answer(create_op()),
+                   write_answer(create_op(text="Keep workspace notes to one line per decision, "
+                                               "because they are read in passing."))]
+        deps = self.deps([])
+        deps.runner = PausingRunner(answers, lambda: self.conn.execute(
+            "UPDATE repos SET paused = 1 WHERE id = ?", (self.app_id,)))
+        pipeline.process_job(self.job(b, path, cwd=str(self.work)), deps)
+        self.assertEqual(items.in_scope(self.conn, self.app_id, kind="rule"), [])
+        [own] = items.in_scope(self.conn, self.repo.id, kind="rule")
+        self.assertIn("workspace notes", own.text)
+        self.assertIn("target-paused", json.dumps(self.log_records()))
+
+
+    def test_a_repository_excluded_while_its_group_runs_gets_nothing(self):
+        b = SessionBuilder(str(self.work))
+        b.user("keep the workspace notes short and plain, one line per decision")
+        b.say("Noted.")
+        b.user("now write a helper in the app that lists the config files")
+        b.say("I will use os.path.join to build each path.")
+        b.edit(str(self.app / "src/files.py"))
+        b.user(CORRECTION)
+        b.say("Understood, I switched the helper to pathlib.")
+        b.edit(str(self.app / "src/files.py"))
+        b.user("good, now add a test for it")
+        b.say("Added the test.")
+        path = self.session(b)
+        notes = "keep the workspace notes short and plain, one line per decision"
+        answers = [screen_answer(candidate(notes, [self.line_of(path, notes)], title="Short notes"),
+                                 candidate(CORRECTION, [self.line_of(path, CORRECTION)])),
+                   write_answer(create_op()),
+                   write_answer(create_op(text="Keep workspace notes to one line per decision, "
+                                               "because they are read in passing."))]
+        deps = self.deps([])
+        deps.runner = PausingRunner(answers, lambda: self.env.paths.config.write_text(
+            json.dumps({"exclude_globs": [str(self.app)]}), encoding="utf-8"))
+        pipeline.process_job(self.job(b, path, cwd=str(self.work)), deps)
+        self.assertEqual(items.in_scope(self.conn, self.app_id, kind="rule"), [])
+        [own] = items.in_scope(self.conn, self.repo.id, kind="rule")
+        self.assertIn("workspace notes", own.text)
+        self.assertIn("target-excluded", json.dumps(self.log_records()))
 
 
 class SiblingFilingTest(PipelineCase):

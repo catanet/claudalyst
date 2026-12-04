@@ -205,6 +205,14 @@ class WorkspaceBrowseTest(unittest.TestCase):
         self.assertEqual((removed["removed"], removed["removal_scope"]), (True, self.app_id))
         self.assertFalse(data.item_detail(self.ctx, both.id)["removed"])
 
+    def test_an_everywhere_learning_removed_in_a_repository_says_where(self) -> None:
+        personal = make(user_scope=True)
+        items.put(self.conn, personal)
+        items.tombstone(self.conn, personal, self.app_id)
+        ui = ScriptedUi(["back"])
+        screens.item(ui, self.ctx, personal.id, self.app_id)
+        self.assertIn("Removed in app.", ui.buffer.getvalue())
+
     def test_a_folder_learning_moves_to_the_repository_it_is_about(self):
         own = make(repos=[self.folder_id], origin_repo=self.folder_id)
         items.put(self.conn, own)

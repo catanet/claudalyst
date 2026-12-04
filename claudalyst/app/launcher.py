@@ -226,20 +226,22 @@ def plan(root, key, off):
     return steps
 
 
+def redact(value):
+    # A value as it may be printed: an HTTP(S) URL loses its credentials.
+    from urllib.parse import urlsplit, urlunsplit
+    try:
+        split = urlsplit(value)
+        if "@" in split.netloc and split.scheme in ("http", "https"):
+            return urlunsplit(split._replace(netloc=split.netloc.rpartition("@")[2]))
+    except ValueError:
+        pass
+    return value
+
+
 def shown(step):
     # A step as a person types it. A URL's credentials are never printed.
     import shlex
-    from urllib.parse import urlsplit, urlunsplit
-    parts = []
-    for part in step:
-        try:
-            split = urlsplit(part)
-            if "@" in split.netloc and split.scheme in ("http", "https"):
-                part = urlunsplit(split._replace(netloc=split.netloc.rpartition("@")[2]))
-        except ValueError:
-            pass
-        parts.append(shlex.quote(part))
-    return " ".join(parts)
+    return " ".join(shlex.quote(redact(part)) for part in step)
 
 
 def offer(root, off):
@@ -282,7 +284,7 @@ def offer(root, off):
         source = registered(root, market)
         if source is None:
             source = source_of(root, market)
-        print("It comes from the %s marketplace (%s)." % (market, source or "registered source"))
+        print("It comes from the %s marketplace (%s)." % (market, redact(source) or "registered source"))
     print("This runs:\\n%s" % commands)
     try:
         if input("%s Claudalyst for %s? [Y/n] " % (verb, folder)).strip().lower() not in ("", "y", "yes"):

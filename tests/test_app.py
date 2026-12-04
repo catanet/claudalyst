@@ -742,6 +742,7 @@ class ActionsTest(unittest.TestCase):
         self.assertEqual(preview.covered, len(found))
         self.assertFalse(jobs.queued_jobs(self.ctx.paths, "default"))
         self.assertNotRegex(ui.buffer.getvalue().lower(), r"\b(?:queued|learned)\b")
+        self.assertIn("Change range (1 day)", ui.buffer.getvalue())
 
     def test_live_queue_offers_run_when_a_pending_job_appears(self):
         from unittest.mock import patch
