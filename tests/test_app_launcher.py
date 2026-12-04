@@ -362,6 +362,8 @@ class LauncherTest(unittest.TestCase):
                 self.assertNotIn(secret, shown)
                 self.assertEqual("[Y/n]" in shown, named != hidden)
                 self.assertEqual("in place of <source not shown>" in shown, named == hidden)
+                self.assertEqual("CLAUDE_CONFIG_DIR=~/.claude claude plugin marketplace list"
+                                 in shown, named == hidden)
 
     @unittest.skipIf(os.name == "nt", "POSIX terminals")
     def test_a_marketplace_whose_source_cannot_be_shown_is_not_installed_from(self):
