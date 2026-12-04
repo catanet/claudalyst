@@ -50,7 +50,7 @@ Only the latest release receives security fixes.
 - **A process already running as your user.** It can change the store and your repositories directly. The remaining check-then-act windows against it are documented in `claudalyst/safedir.py`.
 - **The model provider and Claude Code.** Claudalyst trusts your `claude` login to run its calls.
 - **A procedure that is wrong but plausible, or a rule that says more than its quote.** Review new items; unconfirmed items say so in every session.
-- **What crosses repositories in prompts.** All repositories share one store. The screen prompt can list up to `candidates_elsewhere_max` of other repositories' eligible items, one line each with its id: a skill's name and description, or a rule's text cut to 120 characters. Never a skill's body or files. When a share candidate citing your words names one, the write prompt receives that item whole. Both calls run under the job's account.
+- **What crosses repositories in prompts.** All repositories share one store. The screen prompt can list up to `candidates_elsewhere_max` of other repositories' eligible items, one line each with its id: a skill's name and description, or a rule's text cut to 120 characters. Never a skill's body or files. When a share candidate citing your words names one, the write prompt receives that item whole. A lesson filed under another repository of a workspace is written with that repository's CLAUDE.md files and rules beside the session's excerpts and memory index. Every call runs under the job's account.
 - **Bugs that need you to run a command with hostile arguments yourself.**
 
 ## Hardening in place

@@ -294,9 +294,18 @@ def offer(root, off):
         where = " (as %s has it)" % tilde(seen) if seen else ""
         if not source or redact(source) != source:
             # A source that cannot be shown, or may hold credentials, is never installed from unseen.
+            # Listed in the Claude folder that holds it, the one named or this one.
+            if seen and os.path.normpath(seen) != os.path.normpath(os.path.join(home, ".claude")):
+                held = tilde(seen)
+                held = "~/" + shlex.quote(held[2:]) if held.startswith("~/") else shlex.quote(held)
+                check = "CLAUDE_CONFIG_DIR=" + held + " "
+            else:
+                check = "" if seen else prefix
+            fill = (" with that source in place of <source not shown>"
+                    if "<source not shown>" in commands else "")
             print("Claudalyst is not installed for %s, and the source of its %s marketplace%s "
-                  "cannot be shown. Check it with claude plugin marketplace list, then run:\\n%s"
-                  % (folder, market, where, commands), file=sys.stderr)
+                  "cannot be shown. Check it with %sclaude plugin marketplace list, then run "
+                  "these%s:\\n%s" % (folder, market, where, check, fill, commands), file=sys.stderr)
             sys.exit(1)
     print("Claudalyst is %s for %s, so Claude Code sessions there do not load it." % (state, folder))
     if not off:
