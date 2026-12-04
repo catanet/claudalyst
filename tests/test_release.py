@@ -10,7 +10,7 @@ import unittest
 from tests.helpers import ROOT, temp_env
 
 # The gh calls the workflow makes, answered from the environment. DRAFT is what the release reads
-# (draft flag and target). TAGGED names the tag before publishing: empty while it does not exist,
+# (draft flag, prerelease flag and target). TAGGED names the tag before publishing: empty while it does not exist,
 # "fail" when the lookup fails, else "<object type> <object sha> <commit>". Ref lookups run the
 # workflow's own filter through jq. Uploading and publishing leave marker files; a published tag
 # names the run's commit.
@@ -49,15 +49,16 @@ class ReleaseTests(unittest.TestCase):
         check = next(block for block in blocks if "gh release view" in block)
         publish = next(block for block in blocks if "gh release upload" in block)
         script = textwrap.dedent(FAKE_GH) + textwrap.dedent(check) + textwrap.dedent(publish)
-        cases = {  # (draft, tag before publishing): whether it may publish
-            ("true run", ""): True,
-            ("true run", "commit run run"): True,
-            ("true run", "tag object run"): True,  # an annotated tag naming the run's commit
-            ("true other", ""): False,
-            ("false run", ""): False,
-            ("true run", "commit other other"): False,
-            ("true run", "tag object other"): False,
-            ("true run", "fail"): False,
+        cases = {  # (draft, prerelease and target; tag before publishing): whether it may publish
+            ("true false run", ""): True,
+            ("true false run", "commit run run"): True,
+            ("true false run", "tag object run"): True,  # an annotated tag naming the run's commit
+            ("true false other", ""): False,
+            ("false false run", ""): False,
+            ("true true run", ""): False,  # a prerelease never becomes the latest release
+            ("true false run", "commit other other"): False,
+            ("true false run", "tag object other"): False,
+            ("true false run", "fail"): False,
         }
         with temp_env() as env:
             for (draft, tagged), allowed in cases.items():

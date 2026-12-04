@@ -46,10 +46,13 @@ jobs:
           fi
       - name: Check the draft targets this commit
         run: |
-          state=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish \
-            --jq '"\(.isDraft) \(.targetCommitish)"')
-          if [ "$state" != "true $GITHUB_SHA" ]; then
-            echo "The release $TAG must be a draft that targets $GITHUB_SHA; it reads: $state" >&2
+          # A full release only: a prerelease never becomes the latest, which the installer URL serves.
+          state=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease,targetCommitish \
+            --jq '"\(.isDraft) \(.isPrerelease) \(.targetCommitish)"')
+          if [ "$state" != "true false $GITHUB_SHA" ]; then
+            echo "The release $TAG must be a draft, not a prerelease, that targets $GITHUB_SHA;" \
+              "it reads (draft, prerelease, target): $state" >&2
             exit 1
           fi
           # Empty while the tag does not exist yet; a lookup that fails stops the run. An existing
@@ -71,7 +74,7 @@ jobs:
         run: |
           sha256sum install.sh > install.sh.sha256
           gh release upload "$TAG" install.sh install.sh.sha256 --clobber --repo "$GITHUB_REPOSITORY"
-          gh release edit "$TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+          gh release edit "$TAG" --draft=false --latest --repo "$GITHUB_REPOSITORY"
           tagged=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$TAG" --jq .sha)
           if [ "$tagged" != "$GITHUB_SHA" ]; then
             echo "The published tag $TAG names ${tagged:-nothing}, not $GITHUB_SHA." >&2
